@@ -1,0 +1,26 @@
+//! gannet desktop GUI: a thin client of the local gannet agent.
+//!
+//! Like the `gannet` CLI it only talks to the agent's local API
+//! (`gannet-api`); it never reads files or talks to peers itself.
+// Denied, not forbidden: the pin (always on top) calls Windows directly,
+// in `pin.rs` alone.
+#![deny(unsafe_code)]
+
+pub mod agent_link;
+pub mod copy_form;
+pub mod drafts;
+pub mod job_detail;
+pub mod jobs_view;
+pub mod model;
+pub mod new_copy;
+pub mod pin;
+pub mod prefs;
+pub mod recent;
+pub mod remote_view;
+pub mod settings_model;
+pub mod settings_view;
+pub mod source_browser;
+pub mod ui;
+
+/// Width of every sheet, in rem so it scales with the interface.
+pub const SHEET_WIDTH: f32 = 36.;

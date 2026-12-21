@@ -1,0 +1,42 @@
+//! Small pieces every form uses, so they look and behave the same.
+
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, h_flex,
+    input::{InputState, Position},
+};
+use gpui_kit::{
+    AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, TestSupportExt as _, Window, div,
+};
+
+/// A field's error under it: the danger color and an icon, as the form
+/// field draws its own, so errors never rest on color alone. `id` lets UI
+/// tests find it.
+pub fn field_error(
+    id: impl Into<SharedString>,
+    text: impl Into<SharedString>,
+    cx: &App,
+) -> AnyElement {
+    h_flex()
+        .id(id.into())
+        .test_support()
+        .min_w_0()
+        .gap_1()
+        .text_xs()
+        .text_color(cx.theme().danger)
+        .child(Icon::new(IconName::CircleX).xsmall())
+        .child(div().min_w_0().child(text.into()))
+        .into_any_element()
+}
+
+/// Put `text` in a path input and show its end, the folder the path names
+/// (a long path otherwise shows only its drive and first folders). Moving
+/// the cursor there also focuses the input, so this is for a path the user
+/// just picked.
+pub fn set_path(input: &Entity<InputState>, text: &str, window: &mut Window, cx: &mut App) {
+    let end = Position::new(0, text.encode_utf16().count() as u32);
+    input.update(cx, |i, cx| {
+        i.set_value(text.to_owned(), window, cx);
+        i.set_cursor_position(end, window, cx);
+    });
+}

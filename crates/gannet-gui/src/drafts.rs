@@ -1,0 +1,282 @@
+//! Drafts: copies that are set up but not started. They live in the window,
+//! not the agent, and are kept on this PC so they survive closing gannet.
+
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+
+use crate::copy_form::{Field, FormValues};
+use crate::model::{JobRow, RowStatus, short_path};
+use gannet_api::copy::ConflictPolicy;
+
+/// Draft row IDs start here, far above any job ID the agent gives out.
+pub const DRAFT_BASE: u64 = 1 << 62;
+
+/// Whether a row ID is a draft's.
+pub fn is_draft(id: u64) -> bool {
+    id >= DRAFT_BASE
+}
+
+/// One draft.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Draft {
+    pub id: u64,
+    pub values: FormValues,
+}
+
+/// The form as kept on disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    text: Vec<String>,
+    on_conflict: String,
+    compare_hash: bool,
+    keep_created: bool,
+    keep_attributes: bool,
+    verify: bool,
+    no_auto_resume: bool,
+    local: bool,
+    local_sources: Vec<String>,
+    move_sources: bool,
+}
+
+impl Saved {
+    fn of(v: &FormValues) -> Self {
+        Self {
+            text: v.text.to_vec(),
+            on_conflict: v.on_conflict.name().to_owned(),
+            compare_hash: v.compare_hash,
+            keep_created: v.keep_created,
+            keep_attributes: v.keep_attributes,
+            verify: v.verify,
+            no_auto_resume: v.no_auto_resume,
+            local: v.local,
+            local_sources: v.local_sources.clone(),
+            move_sources: v.move_sources,
+        }
+    }
+
+    fn values(&self) -> FormValues {
+        let mut v = FormValues {
+            on_conflict: gannet_api::copy::parse_conflict(&self.on_conflict)
+                .unwrap_or(ConflictPolicy::SkipIdentical),
+            compare_hash: self.compare_hash,
+            keep_created: self.keep_created,
+            keep_attributes: self.keep_attributes,
+            verify: self.verify,
+            no_auto_resume: self.no_auto_resume,
+            local: self.local,
+            local_sources: self.local_sources.clone(),
+            move_sources: self.move_sources,
+            ..FormValues::default()
+        };
+        for (i, t) in self.text.iter().enumerate().take(v.text.len()) {
+            v.text[i] = t.clone();
+        }
+        v
+    }
+}
+
+/// The drafts, newest first, and where they are kept.
+#[derive(Debug, Clone, Default)]
+pub struct Drafts {
+    path: Option<PathBuf>,
+    list: Vec<Draft>,
+    next: u64,
+}
+
+impl Drafts {
+    /// Read the drafts kept at `path` (`None`: keep nothing on disk).
+    pub fn load(path: Option<PathBuf>) -> Self {
+        let saved: Vec<Saved> = path
+            .as_deref()
+            .and_then(|p| std::fs::read(p).ok())
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .unwrap_or_default();
+        let list: Vec<Draft> = saved
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Draft {
+                id: DRAFT_BASE + i as u64,
+                values: s.values(),
+            })
+            .collect();
+        let next = list.len() as u64;
+        Self { path, list, next }
+    }
+
+    /// The drafts, newest first.
+    pub fn list(&self) -> &[Draft] {
+        &self.list
+    }
+
+    /// The draft with `id`.
+    pub fn get(&self, id: u64) -> Option<&Draft> {
+        self.list.iter().find(|d| d.id == id)
+    }
+
+    /// Add a draft with `values` as the newest; returns its ID.
+    pub fn add(&mut self, values: FormValues) -> u64 {
+        let id = DRAFT_BASE + self.next;
+        self.next += 1;
+        self.list.insert(0, Draft { id, values });
+        self.save();
+        id
+    }
+
+    /// Change a draft's values (nothing if they are the same).
+    pub fn set(&mut self, id: u64, values: &FormValues) {
+        if let Some(d) = self.list.iter_mut().find(|d| d.id == id)
+            && d.values != *values
+        {
+            d.values = values.clone();
+            self.save();
+        }
+    }
+
+    /// Remove a draft (started, or deleted).
+    pub fn remove(&mut self, id: u64) {
+        let before = self.list.len();
+        self.list.retain(|d| d.id != id);
+        if self.list.len() != before {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = &self.path else { return };
+        let saved: Vec<Saved> = self.list.iter().map(|d| Saved::of(&d.values)).collect();
+        let Ok(json) = serde_json::to_vec_pretty(&saved) else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let tmp = path.with_extension("tmp");
+        if std::fs::write(&tmp, json).is_ok() {
+            let _ = std::fs::rename(tmp, path);
+        }
+    }
+}
+
+/// What a draft still needs, in a few words, or `None` when it can start.
+pub fn missing(v: &FormValues) -> Option<&'static str> {
+    let no_source = if v.local {
+        v.local_sources.is_empty()
+    } else {
+        v.get(Field::Peer).trim().is_empty() || v.get(Field::Export).trim().is_empty()
+    };
+    if no_source {
+        Some("needs files or folders")
+    } else if v.get(Field::Dest).trim().is_empty() {
+        Some("needs a destination")
+    } else if v.spec().is_err() {
+        Some("needs a look")
+    } else {
+        None
+    }
+}
+
+/// A draft's row in the list.
+pub fn row(d: &Draft) -> JobRow {
+    let v = &d.values;
+    let source = if v.local {
+        match v.local_sources.as_slice() {
+            [] => "Nothing yet".to_owned(),
+            [one] => file_name(one),
+            [first, rest @ ..] => format!("{} +{} more", file_name(first), rest.len()),
+        }
+    } else {
+        let export = v.get(Field::Export).trim();
+        let sub = v.get(Field::SubPath).trim();
+        match (export.is_empty(), sub.is_empty()) {
+            (true, _) => "Nothing yet".to_owned(),
+            (false, true) => export.to_owned(),
+            (false, false) => format!("{export}/{sub}"),
+        }
+    };
+    let dest = v.get(Field::Dest).trim().to_owned();
+    let from = if v.local {
+        "This PC".to_owned()
+    } else {
+        v.get(Field::Peer).trim().to_owned()
+    };
+    let verb = if v.local && v.move_sources {
+        "Draft move"
+    } else {
+        "Draft"
+    };
+    JobRow {
+        id: d.id,
+        status: RowStatus::Draft,
+        state: RowStatus::Draft.label(),
+        running: false,
+        resumable: false,
+        can_copy_again: false,
+        cancelling: false,
+        from,
+        source,
+        dest_short: if dest.is_empty() {
+            "No destination".to_owned()
+        } else {
+            short_path(&dest)
+        },
+        dest,
+        files: String::new(),
+        bytes: String::new(),
+        percent: 0.0,
+        show_bar: false,
+        progress: match missing(v) {
+            Some(what) => format!("{verb} · {what}"),
+            None => format!("{verb} · ready to start"),
+        },
+        progress_detail: String::new(),
+        speed: String::new(),
+        streams: String::new(),
+        error: String::new(),
+    }
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drafts_are_kept_and_say_what_they_need() {
+        let tmp = std::env::temp_dir().join(format!("gannet-drafts-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&tmp);
+        let mut drafts = Drafts::load(Some(tmp.clone()));
+        let mut v = FormValues {
+            local: true,
+            local_sources: vec!["/a/reel1".into(), "/a/x.mov".into()],
+            ..FormValues::default()
+        };
+        let id = drafts.add(v.clone());
+        assert!(is_draft(id));
+        let r = row(drafts.get(id).unwrap());
+        assert_eq!(r.source, "reel1 +1 more");
+        assert_eq!(r.progress, "Draft · needs a destination");
+        assert_eq!(r.dest_short, "No destination");
+        v.set(Field::Dest, if cfg!(windows) { r"D:\in" } else { "/in" });
+        v.move_sources = true;
+        drafts.set(id, &v);
+        assert_eq!(
+            row(drafts.get(id).unwrap()).progress,
+            "Draft move · ready to start"
+        );
+
+        let again = Drafts::load(Some(tmp.clone()));
+        assert_eq!(again.list().len(), 1);
+        assert_eq!(again.list()[0].values, v, "kept on disk as it was");
+        drafts.remove(id);
+        assert!(Drafts::load(Some(tmp.clone())).list().is_empty());
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

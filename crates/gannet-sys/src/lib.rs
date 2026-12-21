@@ -1,0 +1,40 @@
+//! Platform layer for gannet: aligned buffers, unbuffered/direct file I/O,
+//! preallocation and (later) completion-based I/O (IOCP on Windows, io_uring
+//! on Linux).
+//!
+//! All `unsafe` code in the workspace is confined to this crate and must carry
+//! a `// SAFETY:` comment (enforced by `clippy::undocumented_unsafe_blocks`).
+
+#[cfg(windows)]
+pub mod access;
+pub mod aligned;
+pub mod direct;
+#[cfg(windows)]
+mod lsa;
+pub mod meta;
+#[cfg(windows)]
+pub mod service;
+
+pub use aligned::{ALIGN, AlignedBuf};
+pub use direct::{DirectFile, IoMode, is_network_path};
+
+/// Name of the platform backend compiled into this build.
+pub const fn platform() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else {
+        "unsupported"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn platform_is_supported() {
+        assert_ne!(super::platform(), "unsupported");
+    }
+}

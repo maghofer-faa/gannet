@@ -1,0 +1,658 @@
+//! Which files of a manifest a job copies: name patterns, frame ranges,
+//! size and modification time.
+//!
+//! The receiver applies the filter to each manifest batch before planning,
+//! so the sender and the wire protocol stay unchanged. Files left out are
+//! counted ([`ReceiveReport::filtered`](crate::receiver::ReceiveReport)) but
+//! never touched: not fetched, not deleted, not journalled.
+
+use std::fmt;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::manifest::{ManifestEntry, UnixNanos};
+
+/// A file passes when it matches any `include` pattern (or there are none),
+/// no `exclude` pattern, and every bound that is set.
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    /// Keep only files matching one of these.
+    pub include: Vec<Glob>,
+    /// Drop files matching any of these (wins over `include`).
+    pub exclude: Vec<Glob>,
+    /// Keep only frames in this inclusive range. Files without a frame
+    /// number are dropped while a range is set.
+    pub frames: Option<FrameRange>,
+    /// Smallest size kept, in bytes.
+    pub min_size: Option<u64>,
+    /// Largest size kept, in bytes.
+    pub max_size: Option<u64>,
+    /// Keep only files modified at or after this time.
+    pub newer_than: Option<UnixNanos>,
+    /// Keep only files modified before this time.
+    pub older_than: Option<UnixNanos>,
+}
+
+impl Filter {
+    /// Whether this filter keeps every file.
+    pub fn is_empty(&self) -> bool {
+        self.include.is_empty()
+            && self.exclude.is_empty()
+            && self.frames.is_none()
+            && self.min_size.is_none()
+            && self.max_size.is_none()
+            && self.newer_than.is_none()
+            && self.older_than.is_none()
+    }
+
+    /// Whether `e` is copied.
+    pub fn keeps(&self, e: &ManifestEntry) -> bool {
+        let path = e.rel_path.as_str();
+        if !self.include.is_empty() && !self.include.iter().any(|g| g.matches(path)) {
+            return false;
+        }
+        if self.exclude.iter().any(|g| g.matches(path)) {
+            return false;
+        }
+        if let Some(r) = self.frames {
+            match frame_number(path) {
+                Some(n) if r.contains(n) => {}
+                _ => return false,
+            }
+        }
+        if self.min_size.is_some_and(|m| e.size < m) || self.max_size.is_some_and(|m| e.size > m) {
+            return false;
+        }
+        if self.newer_than.is_some_and(|t| e.mtime < t)
+            || self.older_than.is_some_and(|t| e.mtime >= t)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+impl fmt::Display for Filter {
+    /// One line, e.g. `include *.dpx; frames 100-200; min size 1000 B`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut parts = Vec::new();
+        let list = |v: &[Glob]| v.iter().map(Glob::to_string).collect::<Vec<_>>().join(", ");
+        if !self.include.is_empty() {
+            parts.push(format!("include {}", list(&self.include)));
+        }
+        if !self.exclude.is_empty() {
+            parts.push(format!("exclude {}", list(&self.exclude)));
+        }
+        if let Some(r) = self.frames {
+            parts.push(match r.last {
+                u64::MAX => format!("frames {}-", r.first),
+                last => format!("frames {}-{last}", r.first),
+            });
+        }
+        if let Some(n) = self.min_size {
+            parts.push(format!("min size {n} B"));
+        }
+        if let Some(n) = self.max_size {
+            parts.push(format!("max size {n} B"));
+        }
+        if let Some(t) = self.newer_than {
+            parts.push(format!("modified at or after {} UTC", format_time(t)));
+        }
+        if let Some(t) = self.older_than {
+            parts.push(format!("modified before {} UTC", format_time(t)));
+        }
+        f.write_str(&parts.join("; "))
+    }
+}
+
+/// `2026-12-01 14:30:15` for nanoseconds since the Unix epoch.
+fn format_time(ns: UnixNanos) -> String {
+    let secs = ns.div_euclid(1_000_000_000);
+    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60,
+        rem % 60
+    )
+}
+
+/// Why a filter setting was not understood.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{what} {input:?}: {why}")]
+pub struct FilterError {
+    what: &'static str,
+    input: String,
+    why: &'static str,
+}
+
+fn bad(what: &'static str, input: &str, why: &'static str) -> FilterError {
+    FilterError {
+        what,
+        input: input.to_owned(),
+        why,
+    }
+}
+
+// ---------------------------------------------------------------- patterns
+
+/// A file name pattern, matched case-insensitively.
+///
+/// - `*` matches any run of characters except `/`, `?` one character except
+///   `/`, `**` any run including `/`, `[a-c]` / `[!a-c]` one character in
+///   (or not in) the set.
+/// - A pattern without `/` is matched against the file name alone
+///   (`*.dpx`); one with `/` against the whole path inside the job
+///   (`reel1/**`, `**/proxy/*`). A leading `/` is ignored.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Glob {
+    text: String,
+    toks: Vec<Tok>,
+    name_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    Char(char),
+    Any,
+    Star,
+    DoubleStar,
+    /// `**/`: zero or more whole folders.
+    Dirs,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+impl fmt::Debug for Glob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Glob({:?})", self.text)
+    }
+}
+
+impl fmt::Display for Glob {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl Glob {
+    /// Compile a pattern. Backslashes are taken as path separators.
+    pub fn new(pattern: &str) -> Result<Self, FilterError> {
+        let norm = pattern.replace('\\', "/");
+        let body = norm.trim_start_matches('/');
+        if body.is_empty() {
+            return Err(bad("pattern", pattern, "is empty"));
+        }
+        let mut toks = Vec::new();
+        let mut it = body.chars().flat_map(char::to_lowercase).peekable();
+        while let Some(c) = it.next() {
+            match c {
+                '*' if it.peek() == Some(&'*') => {
+                    it.next();
+                    while it.peek() == Some(&'*') {
+                        it.next();
+                    }
+                    // `**/` also matches no folder at all: "a/**/b" matches "a/b".
+                    if it.peek() == Some(&'/') {
+                        it.next();
+                        toks.push(Tok::Dirs);
+                    } else {
+                        toks.push(Tok::DoubleStar);
+                    }
+                }
+                '*' => toks.push(Tok::Star),
+                '?' => toks.push(Tok::Any),
+                '[' => {
+                    let mut negated = false;
+                    if matches!(it.peek(), Some('!') | Some('^')) {
+                        negated = true;
+                        it.next();
+                    }
+                    let mut ranges = Vec::new();
+                    let mut closed = false;
+                    let mut first = true;
+                    while let Some(c) = it.next() {
+                        if c == ']' && !first {
+                            closed = true;
+                            break;
+                        }
+                        first = false;
+                        if it.peek() == Some(&'-') {
+                            it.next();
+                            match it.next() {
+                                Some(']') => {
+                                    ranges.push((c, c));
+                                    ranges.push(('-', '-'));
+                                    closed = true;
+                                    break;
+                                }
+                                Some(end) if end >= c => ranges.push((c, end)),
+                                Some(_) => {
+                                    return Err(bad("pattern", pattern, "has a backwards range"));
+                                }
+                                None => break,
+                            }
+                        } else {
+                            ranges.push((c, c));
+                        }
+                    }
+                    if !closed {
+                        return Err(bad("pattern", pattern, "has an unclosed ["));
+                    }
+                    toks.push(Tok::Class { negated, ranges });
+                }
+                c => toks.push(Tok::Char(c)),
+            }
+        }
+        Ok(Self {
+            text: pattern.to_owned(),
+            name_only: !body.contains('/'),
+            toks,
+        })
+    }
+
+    /// Whether `rel_path` (`/`-separated, relative to the job) matches.
+    pub fn matches(&self, rel_path: &str) -> bool {
+        let subject = if self.name_only {
+            rel_path.rsplit('/').next().unwrap_or(rel_path)
+        } else {
+            rel_path
+        };
+        let s: Vec<char> = subject.chars().flat_map(char::to_lowercase).collect();
+        match_at(&self.toks, &s)
+    }
+}
+
+fn match_at(p: &[Tok], s: &[char]) -> bool {
+    let Some((tok, rest)) = p.split_first() else {
+        return s.is_empty();
+    };
+    match tok {
+        Tok::Char(c) => s.first() == Some(c) && match_at(rest, &s[1..]),
+        Tok::Any => matches!(s.first(), Some(&c) if c != '/') && match_at(rest, &s[1..]),
+        Tok::Class { negated, ranges } => match s.first() {
+            Some(&c) if c != '/' && ranges.iter().any(|&(a, b)| a <= c && c <= b) != *negated => {
+                match_at(rest, &s[1..])
+            }
+            _ => false,
+        },
+        Tok::Star => {
+            for i in 0..=s.len() {
+                if match_at(rest, &s[i..]) {
+                    return true;
+                }
+                if i < s.len() && s[i] == '/' {
+                    break;
+                }
+            }
+            false
+        }
+        Tok::DoubleStar => (0..=s.len()).any(|i| match_at(rest, &s[i..])),
+        Tok::Dirs => {
+            match_at(rest, s) || (0..s.len()).any(|i| s[i] == '/' && match_at(rest, &s[i + 1..]))
+        }
+    }
+}
+
+// ------------------------------------------------------------------ frames
+
+/// Inclusive range of frame numbers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRange {
+    /// First frame kept.
+    pub first: u64,
+    /// Last frame kept.
+    pub last: u64,
+}
+
+impl FrameRange {
+    /// Parse `100-200`, `100-` (from 100 on), `-200` (up to 200) or `150`.
+    pub fn parse(s: &str) -> Result<Self, FilterError> {
+        let t = s.trim();
+        let num = |v: &str, dflt: u64| -> Result<u64, FilterError> {
+            let v = v.trim();
+            if v.is_empty() {
+                return Ok(dflt);
+            }
+            v.parse()
+                .map_err(|_| bad("frame range", s, "expected first-last, e.g. 100-200"))
+        };
+        let (first, last) = match t.split_once('-') {
+            Some((a, b)) => (num(a, 0)?, num(b, u64::MAX)?),
+            None if !t.is_empty() => {
+                let n = num(t, 0)?;
+                (n, n)
+            }
+            None => return Err(bad("frame range", s, "is empty")),
+        };
+        if first > last {
+            return Err(bad("frame range", s, "first frame is after the last"));
+        }
+        Ok(Self { first, last })
+    }
+
+    /// Whether frame `n` is in the range.
+    pub fn contains(&self, n: u64) -> bool {
+        self.first <= n && n <= self.last
+    }
+}
+
+/// Frame number of a file: the last run of digits in its name, extension
+/// left out (`A001_0086400.dpx` → 86400). `None` if the name has no digits.
+pub fn frame_number(rel_path: &str) -> Option<u64> {
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    let stem = match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem,
+        _ => name,
+    };
+    let end = stem.rfind(|c: char| c.is_ascii_digit())? + 1;
+    let start = stem[..end]
+        .rfind(|c: char| !c.is_ascii_digit())
+        .map_or(0, |i| i + 1);
+    // Leading zeros are common (0086400); very long runs are not frames.
+    let digits = stem[start..end].trim_start_matches('0');
+    if digits.is_empty() {
+        return Some(0);
+    }
+    digits.parse().ok()
+}
+
+// -------------------------------------------------------------- size, time
+
+/// Parse a size: `500` (bytes), `10K`/`10M`/`1.5G`/`2T` (powers of 1000, a
+/// trailing `B` is allowed), `512KiB`/`4MiB`/`1GiB`/`1TiB` (powers of 1024).
+pub fn parse_size(s: &str) -> Result<u64, FilterError> {
+    let t = s.trim();
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let num: f64 = num.parse().map_err(|_| {
+        bad(
+            "size",
+            s,
+            "expected a number with an optional unit, e.g. 10M",
+        )
+    })?;
+    let mult: f64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1e3,
+        "m" | "mb" => 1e6,
+        "g" | "gb" => 1e9,
+        "t" | "tb" => 1e12,
+        "kib" => 1024.0,
+        "mib" => 1024f64.powi(2),
+        "gib" => 1024f64.powi(3),
+        "tib" => 1024f64.powi(4),
+        _ => {
+            return Err(bad(
+                "size",
+                s,
+                "unknown unit (use K, M, G, T or KiB, MiB, GiB, TiB)",
+            ));
+        }
+    };
+    let v = (num * mult).round();
+    if !(0.0..1.8e19).contains(&v) {
+        return Err(bad("size", s, "is out of range"));
+    }
+    Ok(v as u64)
+}
+
+/// Parse a point in time: a UTC date `2026-12-01`, a UTC date and time
+/// `2026-12-01T14:30` / `2026-12-01 14:30:15` (a trailing `Z` is allowed),
+/// or an age counted back from `now`: `30m`, `12h`, `7d`, `2w`.
+pub fn parse_time(s: &str, now: SystemTime) -> Result<UnixNanos, FilterError> {
+    let t = s.trim();
+    if let Some(unit) = t.chars().last().filter(|c| c.is_ascii_alphabetic())
+        && t.len() > 1
+        && t[..t.len() - 1].bytes().all(|b| b.is_ascii_digit())
+    {
+        let n: u64 = t[..t.len() - 1]
+            .parse()
+            .map_err(|_| bad("time", s, "age is out of range"))?;
+        let secs = match unit.to_ascii_lowercase() {
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86_400,
+            'w' => 7 * 86_400,
+            _ => return Err(bad("time", s, "unknown age unit (use m, h, d or w)")),
+        };
+        let back = Duration::from_secs(n.saturating_mul(secs));
+        let at = now.checked_sub(back).unwrap_or(UNIX_EPOCH);
+        return Ok(crate::scan::to_unix_nanos(at));
+    }
+    let shape = "expected 2026-12-01, 2026-12-01T14:30[:15] (UTC) or an age like 7d";
+    let t = t.strip_suffix(['Z', 'z']).unwrap_or(t);
+    let (date, time) = match t.split_once(['T', 't', ' ']) {
+        Some((d, tm)) => (d, Some(tm)),
+        None => (t, None),
+    };
+    let field = |v: &str, lo: i64, hi: i64| -> Result<i64, FilterError> {
+        match v.parse::<i64>() {
+            Ok(n)
+                if (lo..=hi).contains(&n)
+                    && !v.is_empty()
+                    && v.bytes().all(|b| b.is_ascii_digit()) =>
+            {
+                Ok(n)
+            }
+            _ => Err(bad("time", s, shape)),
+        }
+    };
+    let d: Vec<&str> = date.split('-').collect();
+    let [y, mo, da] = d[..] else {
+        return Err(bad("time", s, shape));
+    };
+    let (y, mo, da) = (field(y, 1970, 9999)?, field(mo, 1, 12)?, field(da, 1, 31)?);
+    let mut secs = days_from_civil(y, mo, da) * 86_400;
+    if let Some(tm) = time {
+        let p: Vec<&str> = tm.split(':').collect();
+        let (h, mi, se) = match p[..] {
+            [h, m] => (h, m, "0"),
+            [h, m, sec] => (h, m, sec),
+            _ => return Err(bad("time", s, shape)),
+        };
+        secs += field(h, 0, 23)? * 3600 + field(mi, 0, 59)? * 60 + field(se, 0, 59)?;
+    }
+    Ok(secs * 1_000_000_000)
+}
+
+/// Days since 1970-01-01 of a proleptic Gregorian date (H. Hinnant).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Inverse of [`days_from_civil`].
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn g(p: &str) -> Glob {
+        Glob::new(p).unwrap()
+    }
+
+    fn entry(path: &str, size: u64, mtime: UnixNanos) -> ManifestEntry {
+        ManifestEntry {
+            id: 0,
+            rel_path: path.into(),
+            size,
+            mtime,
+            meta: Default::default(),
+        }
+    }
+
+    #[test]
+    fn name_patterns_match_the_file_name_anywhere() {
+        assert!(g("*.dpx").matches("reel1/f_0001.dpx"));
+        assert!(g("*.DPX").matches("f_0001.dpx"));
+        assert!(g("*.dpx").matches("F_0001.DPX"));
+        assert!(!g("*.dpx").matches("reel1/f_0001.dpx.partial"));
+        assert!(g("f_00??.dpx").matches("a/b/f_0012.dpx"));
+        assert!(!g("f_00??.dpx").matches("f_012.dpx"));
+        assert!(g("f_[0-4]*.dpx").matches("f_3999.dpx"));
+        assert!(!g("f_[!0-4]*.dpx").matches("f_3999.dpx"));
+        assert!(g("[]x]").matches("]"));
+    }
+
+    #[test]
+    fn path_patterns_match_the_whole_path() {
+        assert!(g("reel1/*").matches("reel1/a.dpx"));
+        assert!(!g("reel1/*").matches("reel1/sub/a.dpx"));
+        assert!(g("reel1/**").matches("reel1/sub/a.dpx"));
+        assert!(g("/reel1/**").matches("reel1/a.dpx"));
+        assert!(g("reel1\\**").matches("reel1/a.dpx"));
+        assert!(!g("reel1/**").matches("reel10/a.dpx"));
+        assert!(g("**/proxy/*").matches("proxy/a.mov"));
+        assert!(g("**/proxy/*").matches("r1/x/proxy/a.mov"));
+        assert!(!g("**/proxy/*").matches("r1/noproxy/a.mov"));
+        assert!(g("a/**/b.txt").matches("a/b.txt"));
+        assert!(g("a/**/b.txt").matches("a/x/y/b.txt"));
+        assert!(g("**.wav").matches("x/y/z.wav"));
+    }
+
+    #[test]
+    fn bad_patterns_are_refused() {
+        assert!(Glob::new("").is_err());
+        assert!(Glob::new("/").is_err());
+        assert!(Glob::new("f_[0-4.dpx").is_err());
+        assert!(Glob::new("f_[9-0].dpx").is_err());
+    }
+
+    #[test]
+    fn frame_numbers() {
+        assert_eq!(frame_number("reel1/f_0001.dpx"), Some(1));
+        assert_eq!(frame_number("A001C003_0086400.dpx"), Some(86400));
+        assert_eq!(frame_number("reel2/frame.0000.dpx"), Some(0));
+        assert_eq!(frame_number("reel2/noframe.dpx"), None);
+        assert_eq!(frame_number("12345"), Some(12345));
+        assert_eq!(frame_number(".1"), Some(1));
+        assert_eq!(frame_number("x_99999999999999999999999.dpx"), None);
+    }
+
+    #[test]
+    fn frame_ranges() {
+        assert_eq!(
+            FrameRange::parse("100-200").unwrap(),
+            FrameRange {
+                first: 100,
+                last: 200
+            }
+        );
+        assert_eq!(FrameRange::parse(" 100- ").unwrap().last, u64::MAX);
+        assert_eq!(
+            FrameRange::parse("-5").unwrap(),
+            FrameRange { first: 0, last: 5 }
+        );
+        assert_eq!(
+            FrameRange::parse("7").unwrap(),
+            FrameRange { first: 7, last: 7 }
+        );
+        assert!(FrameRange::parse("200-100").is_err());
+        assert!(FrameRange::parse("a-b").is_err());
+        assert!(FrameRange::parse("").is_err());
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("500").unwrap(), 500);
+        assert_eq!(parse_size("10M").unwrap(), 10_000_000);
+        assert_eq!(parse_size("10mb").unwrap(), 10_000_000);
+        assert_eq!(parse_size("1.5G").unwrap(), 1_500_000_000);
+        assert_eq!(parse_size("4MiB").unwrap(), 4 << 20);
+        assert_eq!(parse_size("1 GiB").unwrap(), 1 << 30);
+        assert!(parse_size("10X").is_err());
+        assert!(parse_size("M").is_err());
+        assert!(parse_size("-1").is_err());
+    }
+
+    #[test]
+    fn times() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+        let ns = |s: i64| s * 1_000_000_000;
+        assert_eq!(parse_time("1970-01-01", now).unwrap(), 0);
+        assert_eq!(parse_time("2026-12-01", now).unwrap(), ns(1_796_083_200));
+        assert_eq!(
+            parse_time("2026-12-01T14:30", now).unwrap(),
+            ns(1_796_083_200 + 52_200)
+        );
+        assert_eq!(
+            parse_time("2026-12-01 14:30:15Z", now).unwrap(),
+            ns(1_796_083_200 + 52_215)
+        );
+        assert_eq!(parse_time("2000-02-29", now).unwrap(), ns(951_782_400));
+        assert_eq!(
+            parse_time("7d", now).unwrap(),
+            ns(1_800_000_000 - 7 * 86_400)
+        );
+        assert_eq!(parse_time("30m", now).unwrap(), ns(1_800_000_000 - 1800));
+        assert!(parse_time("2026-13-01", now).is_err());
+        assert!(parse_time("2026-12-01T25:00", now).is_err());
+        assert!(parse_time("7y", now).is_err());
+        assert!(parse_time("yesterday", now).is_err());
+    }
+
+    #[test]
+    fn keeps_combines_all_rules() {
+        let f = Filter {
+            include: vec![g("*.dpx")],
+            exclude: vec![g("**/bad/*")],
+            frames: Some(FrameRange::parse("10-20").unwrap()),
+            min_size: Some(100),
+            max_size: Some(1000),
+            newer_than: Some(50),
+            older_than: Some(500),
+        };
+        assert!(f.keeps(&entry("r/f_0010.dpx", 100, 50)));
+        assert!(f.keeps(&entry("r/f_0020.dpx", 1000, 499)));
+        assert!(!f.keeps(&entry("r/f_0010.tif", 100, 50)), "include");
+        assert!(!f.keeps(&entry("r/bad/f_0010.dpx", 100, 50)), "exclude");
+        assert!(!f.keeps(&entry("r/f_0021.dpx", 100, 50)), "frames");
+        assert!(!f.keeps(&entry("r/nofr.dpx", 100, 50)), "no frame number");
+        assert!(!f.keeps(&entry("r/f_0010.dpx", 99, 50)), "min size");
+        assert!(!f.keeps(&entry("r/f_0010.dpx", 1001, 50)), "max size");
+        assert!(!f.keeps(&entry("r/f_0010.dpx", 100, 49)), "newer than");
+        assert!(!f.keeps(&entry("r/f_0010.dpx", 100, 500)), "older than");
+        assert!(Filter::default().is_empty());
+        assert!(Filter::default().keeps(&entry("anything", 0, 0)));
+        assert!(!f.is_empty());
+        assert_eq!(
+            f.to_string(),
+            "include *.dpx; exclude **/bad/*; frames 10-20; min size 100 B; max size 1000 B; \
+             modified at or after 1970-01-01 00:00:00 UTC; modified before 1970-01-01 00:00:00 UTC"
+        );
+        assert_eq!(Filter::default().to_string(), "");
+    }
+
+    #[test]
+    fn time_text_round_trips() {
+        let now = UNIX_EPOCH;
+        for s in [
+            "2026-12-01 14:30:15",
+            "2000-02-29 00:00:00",
+            "1999-12-31 23:59:59",
+        ] {
+            assert_eq!(format_time(parse_time(s, now).unwrap()), s);
+        }
+    }
+}

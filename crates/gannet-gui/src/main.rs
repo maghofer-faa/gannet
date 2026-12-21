@@ -1,0 +1,68 @@
+//! `gannet-gui`: the gannet desktop window.
+#![forbid(unsafe_code)]
+// No console window behind the GUI in release builds on Windows.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use gannet_api::Endpoint;
+use gannet_gui::agent_link::AgentLink;
+use gannet_gui::jobs_view::JobsView;
+use gannet_gui::prefs::{self, DEFAULT_SIZE, MIN_SIZE, Prefs};
+use gpui_kit::{
+    AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+};
+
+fn main() {
+    // `--api PATH`: talk to the agent on another pipe or socket (as the
+    // CLI's --api does).
+    let mut args = std::env::args().skip(1);
+    let endpoint = match (args.next().as_deref(), args.next()) {
+        (None, _) => Endpoint::default_for_user(),
+        (Some("--api"), Some(path)) => Endpoint(path.into()),
+        _ => {
+            eprintln!("usage: gannet-gui [--api PATH]");
+            std::process::exit(2);
+        }
+    };
+    let link = match AgentLink::start(endpoint) {
+        Ok(link) => link,
+        Err(e) => {
+            eprintln!("gannet-gui: cannot start: {e}");
+            std::process::exit(1);
+        }
+    };
+    gpui_kit::application()
+        // The whole icon catalog (the pin, clocks and the like are not in the
+        // default bundle).
+        .with_assets(gpui_kit::assets::AllAssets)
+        .run(move |cx| {
+            // Before any window: Windows shows notifications under this name.
+            cx.set_app_identity("gannet.gui", "gannet");
+            gpui_kit::init(cx);
+            // Where the window was last time, if that is still on a screen.
+            let prefs = Prefs::load(prefs::default_path());
+            let screens: Vec<_> = cx.displays().iter().map(|d| d.bounds()).collect();
+            let bounds = prefs.restored_bounds(&screens).unwrap_or_else(|| {
+                Bounds::centered(None, size(px(DEFAULT_SIZE.0), px(DEFAULT_SIZE.1)), cx)
+            });
+            let window_bounds = if prefs.maximized {
+                WindowBounds::Maximized(bounds)
+            } else {
+                WindowBounds::Windowed(bounds)
+            };
+            cx.set_global(prefs);
+            // gannet draws its own title bar (with the window buttons).
+            let options = WindowOptions {
+                titlebar: Some(TitlebarOptions {
+                    title: Some("gannet".into()),
+                    ..gpui_kit::component::TitleBar::title_bar_options()
+                }),
+                window_bounds: Some(window_bounds),
+                window_min_size: Some(size(px(MIN_SIZE.0), px(MIN_SIZE.1))),
+                ..gpui_kit::component::TitleBar::window_options()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| JobsView::new(link, window, cx))
+            })
+            .detach_and_log_err(cx);
+        });
+}

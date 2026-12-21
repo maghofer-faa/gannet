@@ -1,0 +1,1414 @@
+//! The main window: the agent connection and the job list.
+//!
+//! Primary task: see what the local agent is copying, start a copy (New
+//! copy…, a sheet), look into one (click its row: the detail sheet) and
+//! stop one. The window owns no copy state of its own;
+//! it shows the agent's jobs and sends Submit and Cancel. Closing it leaves
+//! running jobs alone.
+
+use std::time::Duration;
+
+mod cards;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    alert::Alert,
+    button::{Button, ButtonVariants as _},
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
+    h_flex,
+    spinner::Spinner,
+    tab::{Tab, TabBar},
+    tooltip::Tooltip,
+    v_flex,
+};
+use gpui_kit::{
+    App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
+    KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Task, TestSupportExt as _, WeakEntity, Window, actions, div,
+    prelude::FluentBuilder as _,
+};
+
+use gpui_kit::{AnyElement, ClipboardItem};
+
+use crate::agent_link::AgentLink;
+use crate::copy_form::FormValues;
+use crate::job_detail::{DetailEvent, JobDetail};
+use crate::model::{
+    Connection, JobFilter, JobRow, RowStatus, access_denied_help, clears, ended_unix, info_line,
+    is_running, live_summary, start_hint, this_account,
+};
+use crate::new_copy::{self, NewCopyForm};
+use crate::prefs::{self, Prefs, ThemeChoice, WindowPlace};
+use crate::recent::{self, RecentPeers};
+use crate::remote_view::RemoteView;
+use crate::settings_view::{self, SettingsPanel};
+use gannet_api::v1::JobStatus;
+
+/// How often the window looks for news from the agent link: at most about
+/// ten redraws a second, however often the agent reports.
+const REFRESH_EVERY: Duration = Duration::from_millis(100);
+
+actions!(
+    gannet,
+    [
+        /// Open the New copy sheet.
+        NewCopy,
+        /// Open the Settings sheet.
+        OpenSettings,
+        /// Close the job detail beside the list.
+        CloseDetail,
+        /// Open or close the selected card.
+        TogglePanel,
+        /// Select the card above.
+        SelectPrevious,
+        /// Select the card below.
+        SelectNext,
+        /// Open the selected card.
+        OpenSelected,
+    ]
+);
+
+/// A tooltip naming a command's shortcut: `New copy (Ctrl+N)`.
+fn shortcut_hint(command: &str, key: &str) -> String {
+    let modifier = if cfg!(target_os = "macos") {
+        "⌘"
+    } else {
+        "Ctrl+"
+    };
+    format!("{command} ({modifier}{key})")
+}
+
+/// The window's two tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowTab {
+    /// Copies on this PC.
+    Local = 0,
+    /// This PC on the network and the PCs nearby.
+    Remote = 1,
+}
+
+/// The key context of the window's content.
+const KEY_CONTEXT: &str = "JobsView";
+
+/// The window's shortcuts: Ctrl+N (Cmd+N on macOS) New copy, Ctrl+, Settings,
+/// Escape closes the job detail.
+pub fn bind_keys(cx: &mut App) {
+    let (new_copy, settings, panel) = if cfg!(target_os = "macos") {
+        ("cmd-n", "cmd-,", "cmd-\\")
+    } else {
+        ("ctrl-n", "ctrl-,", "ctrl-\\")
+    };
+    cx.bind_keys([
+        KeyBinding::new(new_copy, NewCopy, Some(KEY_CONTEXT)),
+        KeyBinding::new(settings, OpenSettings, Some(KEY_CONTEXT)),
+        KeyBinding::new("escape", CloseDetail, Some(KEY_CONTEXT)),
+        KeyBinding::new(panel, TogglePanel, Some(KEY_CONTEXT)),
+        KeyBinding::new("up", SelectPrevious, Some(KEY_CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("enter", OpenSelected, Some(KEY_CONTEXT)),
+    ]);
+}
+
+/// The window's root view.
+pub struct JobsView {
+    link: AgentLink,
+    /// The list: one card per job or draft, as filtered.
+    cards: Vec<cards::Card>,
+    list_scroll: gpui_kit::ScrollHandle,
+    weak: WeakEntity<Self>,
+    /// A draft started from its card: its job does not open the panel.
+    quiet_start: bool,
+    new_copy: Entity<NewCopyForm>,
+    detail: Entity<JobDetail>,
+    settings: Entity<SettingsPanel>,
+    remote: Entity<RemoteView>,
+    tab: WindowTab,
+    connection: Connection,
+    error: Option<String>,
+    info: Option<SharedString>,
+    host: Option<SharedString>,
+    has_jobs: bool,
+    seen_revision: Option<u64>,
+    /// Copies on this PC that run or wait now, and those that ended since
+    /// the last time none did: when the last one ends, one notice tells.
+    local_active: std::collections::BTreeSet<u64>,
+    /// Which jobs the list shows, how many each filter has, and the live
+    /// total while copies run.
+    filter: JobFilter,
+    filter_counts: [usize; 4],
+    summary: Option<String>,
+    /// Finished rows that Clear finished would take away.
+    clearable: bool,
+    /// Files from another program are being dragged over the window.
+    files_over: bool,
+    /// The window stays above all others (the title bar's pin).
+    pinned: bool,
+    /// The job last clicked in the list (the panel shows it when opened).
+    selected_id: Option<u64>,
+    local_ended: Vec<JobStatus>,
+    /// The notice to show, once the window can.
+    finished_notice: Option<(String, bool, Option<String>)>,
+    /// The job detail pane is open beside the list.
+    detail_open: bool,
+    /// Saves the window's place once it stops moving.
+    save_place: Option<Task<()>>,
+    _refresh: Task<()>,
+    _detail_events: gpui_kit::Subscription,
+    _remote_events: gpui_kit::Subscription,
+    /// Copies set up but not started, and the one the panel shows.
+    drafts: crate::drafts::Drafts,
+    panel_draft: Option<u64>,
+    _form_events: Vec<gpui_kit::Subscription>,
+    _window: Vec<gpui_kit::Subscription>,
+    focus: FocusHandle,
+}
+
+impl std::fmt::Debug for JobsView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobsView")
+            .field("connection", &self.connection)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JobsView {
+    /// Create the view for an already started agent link, with the GUI's
+    /// usual list of recent senders.
+    pub fn new(link: AgentLink, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+        Self::with_recent(link, RecentPeers::load(recent::default_path()), window, cx)
+    }
+
+    /// Create the view with `recent` as the list of recent senders.
+    pub fn with_recent(
+        link: AgentLink,
+        recent: RecentPeers,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        // Drafts are kept beside the recent senders, and only when those are
+        // kept on disk (tests keep neither, or keep both in a folder of
+        // their own).
+        let drafts_path = recent.path().map(|p| p.with_file_name("drafts.json"));
+        let new_copy = cx.new(|cx| NewCopyForm::new(link.clone(), recent, window, cx));
+        let detail = cx.new(|_| JobDetail::new(link.clone()));
+        let settings = cx.new(|cx| SettingsPanel::new(link.clone(), window, cx));
+        let remote = cx.new(|cx| RemoteView::new(link.clone(), window, cx));
+        bind_keys(cx);
+        let refresh = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REFRESH_EVERY).await;
+                let alive = this.update_in(cx, |this, window, cx| {
+                    this.refresh(cx);
+                    this.show_finished(window, cx);
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        });
+        let detail_events = cx.subscribe_in(
+            &detail,
+            window,
+            |this: &mut Self, _, event: &DetailEvent, window, cx| match event {
+                DetailEvent::Close => this.close_detail(window, cx),
+            },
+        );
+        // Copy from… on a PC opens New copy on it.
+        let remote_events = cx.subscribe_in(
+            &remote,
+            window,
+            |this: &mut Self, _, event: &crate::remote_view::RemoteEvent, window, cx| match event {
+                crate::remote_view::RemoteEvent::CopyFrom(peer) => {
+                    this.tab = WindowTab::Local;
+                    this.new_draft(FormValues::default(), window, cx);
+                    this.new_copy
+                        .update(cx, |form, cx| form.browse_peer(peer, window, cx));
+                }
+                crate::remote_view::RemoteEvent::OpenSettings => {
+                    settings_view::open(&this.settings, window, cx);
+                }
+            },
+        );
+        // The draft shown follows the form; a started one leaves the list
+        // and the panel shows its job.
+        let drafts = crate::drafts::Drafts::load(drafts_path);
+        let form_events = vec![
+            cx.observe(&new_copy, |this: &mut Self, form, cx| {
+                if let Some(id) = this.panel_draft {
+                    let values = form.read(cx).values().clone();
+                    this.drafts.set(id, &values);
+                    this.seen_revision = None;
+                    this.refresh(cx);
+                }
+            }),
+            cx.subscribe_in(
+                &new_copy,
+                window,
+                |this: &mut Self, _, event: &new_copy::NewCopyEvent, window, cx| match event {
+                    new_copy::NewCopyEvent::Started(job) => {
+                        if let Some(id) = this.panel_draft.take() {
+                            this.drafts.remove(id);
+                        }
+                        if std::mem::take(&mut this.quiet_start) {
+                            this.selected_id = Some(*job);
+                        } else {
+                            this.open_detail(*job, window, cx);
+                        }
+                        this.seen_revision = None;
+                        this.refresh(cx);
+                    }
+                },
+            ),
+        ];
+        // Light or dark as chosen; "as the system" follows it when it changes.
+        prefs::apply_theme(prefs::current(cx).theme, window, cx);
+        let watch_window = vec![
+            cx.observe_window_appearance(window, |_, window, cx| {
+                if prefs::current(cx).theme == ThemeChoice::System {
+                    prefs::apply_theme(ThemeChoice::System, window, cx);
+                }
+            }),
+            cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
+                this.window_moved(window, cx);
+            }),
+        ];
+        // Shortcuts work from the start, before anything was clicked.
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let mut view = Self {
+            link,
+            cards: Vec::new(),
+            list_scroll: gpui_kit::ScrollHandle::new(),
+            weak: cx.weak_entity(),
+            quiet_start: false,
+            new_copy,
+            detail,
+            settings,
+            remote,
+            tab: WindowTab::Local,
+            connection: Connection::Connecting,
+            error: None,
+            info: None,
+            host: None,
+            has_jobs: false,
+            seen_revision: None,
+            local_active: Default::default(),
+            filter: JobFilter::All,
+            filter_counts: [0; 4],
+            summary: None,
+            clearable: false,
+            files_over: false,
+            pinned: false,
+            selected_id: None,
+            local_ended: Vec::new(),
+            finished_notice: None,
+            detail_open: false,
+            save_place: None,
+            _refresh: refresh,
+            _detail_events: detail_events,
+            _remote_events: remote_events,
+            drafts,
+            panel_draft: None,
+            _form_events: form_events,
+            _window: watch_window,
+            focus,
+        };
+        view.refresh(cx);
+        view
+    }
+
+    /// The window was moved or resized: fit the columns, and remember the
+    /// place once it stops changing.
+    fn window_moved(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let (maximized, bounds) = match window.window_bounds() {
+            gpui_kit::WindowBounds::Windowed(b) => (false, b),
+            gpui_kit::WindowBounds::Maximized(b) | gpui_kit::WindowBounds::Fullscreen(b) => {
+                (true, b)
+            }
+        };
+        let place = WindowPlace {
+            x: f32::from(bounds.origin.x),
+            y: f32::from(bounds.origin.y),
+            width: f32::from(bounds.size.width),
+            height: f32::from(bounds.size.height),
+        };
+        let prefs = cx.default_global::<Prefs>();
+        prefs.window = Some(place);
+        prefs.maximized = maximized;
+        // A drag moves the window many times a second: write once at the end.
+        self.save_place = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(SAVE_PLACE_AFTER).await;
+            cx.update(|cx| prefs::current(cx).save());
+        }));
+    }
+
+    /// The connection state shown in the header.
+    pub fn connection(&self) -> &Connection {
+        &self.connection
+    }
+
+    /// The agent info line in the header, once the agent answered.
+    pub fn info(&self) -> Option<&SharedString> {
+        self.info.as_ref()
+    }
+
+    /// The New copy form (kept between openings of its sheet).
+    pub fn new_copy_form(&self) -> &Entity<NewCopyForm> {
+        &self.new_copy
+    }
+
+    /// The job detail (kept between openings of its pane).
+    pub fn job_detail(&self) -> &Entity<JobDetail> {
+        &self.detail
+    }
+
+    /// The Settings panel (kept between openings of its sheet).
+    pub fn settings_panel(&self) -> &Entity<SettingsPanel> {
+        &self.settings
+    }
+
+    /// Show job `id` in the detail pane beside the list.
+    pub fn open_detail(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if crate::drafts::is_draft(id) {
+            self.open_draft(id, window, cx);
+            return;
+        }
+        self.leave_draft(cx);
+        let snapshot = self.link.snapshot();
+        let job = snapshot.jobs.get(&id).cloned();
+        let cancelling = snapshot.cancelling.contains(&id);
+        self.detail.update(cx, |d, cx| {
+            d.show(id, job.clone(), cx);
+            d.update(job.as_ref(), cancelling, cx);
+        });
+        if !self.detail_open {
+            self.detail_open = true;
+        }
+        self.select_shown_row(cx);
+        cx.notify();
+    }
+
+    /// Close the detail pane; the list gets the whole width again.
+    pub fn close_detail(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.leave_draft(cx);
+        // Focus may have been in the panel: give it back to the window, so
+        // its shortcuts keep working.
+        self.focus.focus(window, cx);
+        self.detail_open = false;
+        self.detail.update(cx, |d, cx| d.clear(cx));
+        cx.notify();
+    }
+
+    /// Run ended job `id` again from where it stopped. A detail showing
+    /// it moves to the new job; an error shows above the list.
+    pub fn resume(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let answer = self.link.resume(id);
+        let link = self.link.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = answer
+                .await
+                .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(new) => {
+                    if this.detail_open && this.detail.read(cx).id() == Some(id) {
+                        this.open_detail(new, window, cx);
+                    }
+                }
+                Err(e) => link.set_error(format!("Couldn't resume job {id}: {e}")),
+            });
+        })
+        .detach();
+    }
+
+    /// Open New copy filled in like job `id`: same sender, source and
+    /// destination, so the copy can be run again or changed first.
+    pub fn copy_again(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(job) = self.link.snapshot().jobs.get(&id).cloned() else {
+            return;
+        };
+        self.new_draft(FormValues::default(), window, cx);
+        self.new_copy
+            .update(cx, |form, cx| form.fill_from(&job, window, cx));
+    }
+
+    /// Open New copy on these files and folders of this PC (dropped onto
+    /// the window).
+    pub fn copy_here(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        let values = FormValues {
+            local: true,
+            local_sources: paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            ..FormValues::default()
+        };
+        self.new_draft(values, window, cx);
+    }
+
+    /// Files dropped onto a recent destination: copied there at once with
+    /// the form's options; if the form has a question, it opens instead.
+    pub fn copy_to(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        dest: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if paths.is_empty() {
+            return;
+        }
+        // A draft that starts at once; if the form has a question (or it
+        // moves), it stays open as a draft.
+        self.new_draft(FormValues::default(), window, cx);
+        self.new_copy.update(cx, |form, cx| {
+            form.copy_now(paths, &dest, window, cx);
+        });
+    }
+
+    /// A new draft with `values` (the saved defaults applied to its
+    /// options), shown in the side panel.
+    pub fn new_draft(
+        &mut self,
+        values: FormValues,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut values = FormValues {
+            local: values.local
+                || values.local_sources.is_empty()
+                    && values.get(crate::copy_form::Field::Peer).is_empty(),
+            ..values
+        };
+        prefs::current(cx)
+            .defaults
+            .unwrap_or_default()
+            .apply(&mut values);
+        let id = self.drafts.add(values);
+        self.open_draft(id, window, cx);
+    }
+
+    /// Show draft `id` in the side panel, its values in the form.
+    pub fn open_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(values) = self.drafts.get(id).map(|d| d.values.clone()) else {
+            return;
+        };
+        self.leave_draft(cx);
+        self.detail.update(cx, |d, cx| d.clear(cx));
+        self.new_copy
+            .update(cx, |form, cx| form.load(values, window, cx));
+        self.panel_draft = Some(id);
+        self.selected_id = Some(id);
+        if !self.detail_open {
+            self.detail_open = true;
+        }
+        self.seen_revision = None;
+        self.refresh(cx);
+        // Start typing where the draft needs something.
+        let form = self.new_copy.read(cx);
+        let first = if form.values().local {
+            crate::copy_form::Field::Dest
+        } else {
+            crate::copy_form::Field::Peer
+        };
+        let input = form.input(first).clone();
+        input.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Keep what the panel's draft holds, and stop showing it.
+    fn leave_draft(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(id) = self.panel_draft.take() {
+            let values = self.new_copy.read(cx).values().clone();
+            self.drafts.set(id, &values);
+        }
+    }
+
+    /// Remove draft `id` (never started); the panel closes if it showed it.
+    pub fn delete_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.panel_draft == Some(id) {
+            self.panel_draft = None;
+            self.close_detail(window, cx);
+        }
+        self.drafts.remove(id);
+        self.seen_revision = None;
+        self.refresh(cx);
+    }
+
+    /// The drafts, newest first.
+    pub fn drafts(&self) -> &[crate::drafts::Draft] {
+        self.drafts.list()
+    }
+
+    /// The draft the side panel shows.
+    pub fn shown_draft(&self) -> Option<u64> {
+        self.panel_draft
+    }
+
+    /// While files are dragged over the Local tab: a frame that takes them
+    /// to New copy, and the recent destinations, which take them at once.
+    fn render_drop_overlay(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let dests = self.new_copy.read(cx).recent_destinations();
+        let target = |id: SharedString| {
+            div()
+                .id(id)
+                .rounded_lg()
+                .border_1()
+                .border_color(theme.border)
+                .bg(theme.background)
+                .drag_over::<gpui_kit::ExternalPaths>(|style, _, _, cx| {
+                    style
+                        .border_color(cx.theme().primary)
+                        .bg(cx.theme().drop_target)
+                })
+        };
+        div()
+            .id("drop-overlay")
+            .test_support()
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme.overlay)
+            .child(
+                v_flex()
+                    .w(gpui_kit::rems(36.))
+                    .gap_3()
+                    .p_4()
+                    .rounded_xl()
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_lg()
+                    .child(
+                        target("drop-new-copy".into())
+                            .py_8()
+                            .border_dashed()
+                            .border_color(theme.primary)
+                            .child(
+                                v_flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .child(Icon::new(IconName::ArrowDown).text_color(theme.primary))
+                                    .child(
+                                        div()
+                                            .text_base()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child("Drop to copy"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .text_color(theme.muted_foreground)
+                                            .child("Set it up in the side panel"),
+                                    ),
+                            )
+                            .on_drop(cx.listener(
+                                |this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                                    this.files_over = false;
+                                    cx.stop_propagation();
+                                    this.copy_here(paths.paths().to_vec(), window, cx);
+                                },
+                            )),
+                    )
+                    .when(!dests.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child("Or drop onto a recent destination to copy there now"),
+                        )
+                        .child(h_flex().gap_2().children(
+                            dests.into_iter().enumerate().map(|(i, dest)| {
+                                let to = dest.clone();
+                                target(SharedString::from(format!("drop-recent-{i}")))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .p_3()
+                                    .child(
+                                        v_flex()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(theme.muted_foreground)
+                                                    .child("Copy here"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .truncate()
+                                                    .child(crate::model::short_path(&dest)),
+                                            ),
+                                    )
+                                    .on_drop(cx.listener(
+                                        move |this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                                            this.files_over = false;
+                                            cx.stop_propagation();
+                                            this.copy_to(
+                                                paths.paths().to_vec(),
+                                                to.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
+                            }),
+                        ))
+                    }),
+            )
+    }
+
+    /// The tab shown.
+    pub fn tab(&self) -> WindowTab {
+        self.tab
+    }
+
+    /// The Remote tab's view.
+    pub fn remote_view(&self) -> &Entity<RemoteView> {
+        &self.remote
+    }
+
+    /// Whether the detail pane is open.
+    pub fn is_detail_open(&self) -> bool {
+        self.detail_open
+    }
+
+    /// Keep the shown job's card selected and in view.
+    fn select_shown_row(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(id) = self
+            .detail_open
+            .then(|| self.panel_draft.or_else(|| self.detail.read(cx).id()))
+            .flatten()
+        else {
+            return;
+        };
+        if self.selected_id != Some(id) {
+            self.selected_id = Some(id);
+            self.scroll_to_selected();
+        }
+    }
+
+    /// Bring the selected card into view.
+    fn scroll_to_selected(&self) {
+        if let Some(ix) = self
+            .cards
+            .iter()
+            .position(|c| Some(c.row.id) == self.selected_id)
+        {
+            self.list_scroll.scroll_to_item(ix);
+        }
+    }
+
+    /// Select the card `step` places from the selected one (the first or
+    /// last when none is); the open panel follows.
+    fn select_step(&mut self, step: isize, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.cards.is_empty() {
+            return;
+        }
+        let last = self.cards.len() - 1;
+        let at = self
+            .cards
+            .iter()
+            .position(|c| Some(c.row.id) == self.selected_id);
+        let ix = match at {
+            Some(ix) => ix.saturating_add_signed(step).min(last),
+            None if step < 0 => last,
+            None => 0,
+        };
+        let id = self.cards[ix].row.id;
+        self.card_clicked(id, false, window, cx);
+        self.scroll_to_selected();
+    }
+
+    /// The cards shown, in order.
+    pub fn card_ids(&self) -> Vec<u64> {
+        self.cards.iter().map(|c| c.row.id).collect()
+    }
+
+    /// The selected card.
+    pub fn selected(&self) -> Option<u64> {
+        self.selected_id
+    }
+
+    /// Whether the agent reports any jobs.
+    pub fn has_jobs(&self) -> bool {
+        self.has_jobs
+    }
+
+    /// Take the link's latest snapshot if it changed since the last look.
+    fn refresh(&mut self, cx: &mut Context<'_, Self>) {
+        let revision = self.link.revision();
+        if self.seen_revision == Some(revision) {
+            return;
+        }
+        let snapshot = self.link.snapshot();
+        self.seen_revision = Some(snapshot.revision);
+        self.connection = snapshot.connection.clone();
+        self.error = snapshot.error.clone();
+        self.remote.update(cx, |r, cx| {
+            r.update(&snapshot, cx);
+        });
+        self.host = snapshot
+            .info
+            .as_ref()
+            .filter(|_| snapshot.connection == Connection::Connected)
+            // This PC's name; the machine name of an agent from before
+            // identities.
+            .map(|i| {
+                if i.device_name.is_empty() {
+                    i.hostname.clone().into()
+                } else {
+                    i.device_name.clone().into()
+                }
+            });
+        // Remember how the agent runs, to say how to start it if it stops.
+        // (An agent from before M3 step 8 reports no account and no service.)
+        if let Some(info) = snapshot.info.as_ref().filter(|i| !i.account.is_empty())
+            && prefs::current(cx).agent_service.as_deref() != Some(info.service.as_str())
+        {
+            let service = info.service.clone();
+            prefs::update(cx, |p| p.agent_service = Some(service));
+        }
+        self.info = snapshot
+            .info
+            .as_ref()
+            .filter(|_| snapshot.connection == Connection::Connected)
+            .map(|i| info_line(i).into());
+        if let Some(id) = self.detail.read(cx).id() {
+            let job = snapshot.jobs.get(&id);
+            let cancelling = snapshot.cancelling.contains(&id);
+            self.detail
+                .update(cx, |d, cx| d.update(job, cancelling, cx));
+        }
+        self.track_local(&snapshot);
+        // Rows Clear finished took away stay away; the rest are counted for
+        // each filter, and the chosen one decides what shows.
+        let cleared = prefs::current(cx).cleared_before.unwrap_or(0);
+        let mut rows: Vec<JobRow> = self.drafts.list().iter().map(crate::drafts::row).collect();
+        rows.extend(snapshot.rows());
+        rows.retain(|r| {
+            !(clears(r.status)
+                && snapshot
+                    .jobs
+                    .get(&r.id)
+                    .and_then(ended_unix)
+                    .is_some_and(|at| at <= cleared))
+        });
+        self.has_jobs = !rows.is_empty();
+        self.clearable = rows.iter().any(|r| clears(r.status));
+        self.filter_counts =
+            JobFilter::ALL.map(|f| rows.iter().filter(|r| f.keeps(r.status)).count());
+        self.summary = live_summary(&snapshot);
+        let filter = self.filter;
+        rows.retain(|r| filter.keeps(r.status));
+        self.cards = rows
+            .into_iter()
+            .map(|row| cards::Card {
+                job: snapshot.jobs.get(&row.id).cloned(),
+                pace: snapshot.pace.get(&row.id).cloned(),
+                draft: self.drafts.get(row.id).map(|d| d.values.clone()),
+                row,
+            })
+            .collect();
+        self.select_shown_row(cx);
+        cx.notify();
+    }
+
+    /// Follow the copies on this PC; when the last running or waiting one
+    /// ends, prepare one notice for all that ended meanwhile.
+    fn track_local(&mut self, snapshot: &crate::model::Snapshot) {
+        let local = || snapshot.jobs.values().filter(|j| j.from == "local");
+        let active: std::collections::BTreeSet<u64> =
+            local().filter(|j| is_running(j)).map(|j| j.id).collect();
+        for id in self.local_active.difference(&active) {
+            // Gone from the list (resumed as a new job): not an end.
+            if let Some(job) = snapshot.jobs.get(id) {
+                self.local_ended.push(job.clone());
+            }
+        }
+        self.local_active = active;
+        if self.local_active.is_empty() && !self.local_ended.is_empty() {
+            let (text, ok) = finished_text(&self.local_ended);
+            // One destination for all of them: offer to open it.
+            let first = self.local_ended.first().map(|j| j.dest.clone());
+            let one_dest = first.filter(|d| self.local_ended.iter().all(|j| j.dest == *d));
+            self.finished_notice = Some((text, ok, one_dest));
+            self.local_ended.clear();
+        }
+    }
+
+    /// Show the prepared notice: in the window, and from the system too
+    /// when the window is not in front.
+    fn show_finished(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::component::notification::{Notification, NotificationDelivery};
+        let Some((text, ok, dest)) = self.finished_notice.take() else {
+            return;
+        };
+        let note = if ok {
+            Notification::success(text)
+        } else {
+            Notification::warning(text)
+        };
+        let note = match dest {
+            Some(dest) => note.action(move |_, _, _| {
+                let dest = dest.clone();
+                Button::new("finished-open-folder")
+                    .small()
+                    .outline()
+                    .label("Open folder")
+                    .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest)))
+            }),
+            None => note,
+        };
+        let delivery = if window.is_window_active() {
+            NotificationDelivery::InApp
+        } else {
+            NotificationDelivery::InAppAndSystem
+        };
+        window.push_notification(
+            note.title("Copies finished")
+                .id::<CopiesFinished>()
+                .delivery(delivery),
+            cx,
+        );
+    }
+
+    /// Show only the jobs `filter` keeps.
+    pub fn set_filter(&mut self, filter: JobFilter, cx: &mut Context<'_, Self>) {
+        self.filter = filter;
+        self.seen_revision = None;
+        self.refresh(cx);
+    }
+
+    /// Take finished copies (done or cancelled) out of the list; they stay
+    /// in the agent's history and reports.
+    pub fn clear_finished(&mut self, cx: &mut Context<'_, Self>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        prefs::update(cx, |p| p.cleared_before = Some(now));
+        self.seen_revision = None;
+        self.refresh(cx);
+    }
+
+    /// The strip above the list: which jobs show, and the live total.
+    fn render_filters(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        let selected = JobFilter::ALL.iter().position(|f| *f == self.filter);
+        h_flex()
+            .id("job-filters")
+            .flex_none()
+            .gap_3()
+            .px_4()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                TabBar::new("job-filter")
+                    .segmented()
+                    .xsmall()
+                    .selected_index(selected.unwrap_or(0))
+                    .children(
+                        JobFilter::ALL
+                            .iter()
+                            .zip(self.filter_counts)
+                            .map(|(f, n)| Tab::new().label(format!("{} {n}", f.label()))),
+                    )
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.set_filter(JobFilter::ALL[*ix], cx);
+                    })),
+            )
+            .child(div().flex_1())
+            .when_some(self.summary.clone(), |this, s| {
+                this.child(
+                    div()
+                        .id("live-summary")
+                        .test_support()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(s),
+                )
+            })
+            .child(
+                Button::new("clear-finished")
+                    .xsmall()
+                    .ghost()
+                    .label("Clear finished")
+                    .disabled(!self.clearable)
+                    .on_click(cx.listener(|this, _, _, cx| this.clear_finished(cx))),
+            )
+    }
+
+    fn render_header(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let indicator = match self.connection {
+            Connection::Connected => Icon::new(IconName::CircleCheck)
+                .small()
+                .text_color(theme.success)
+                .into_any_element(),
+            Connection::Connecting => Spinner::new().small().into_any_element(),
+            Connection::AgentNotRunning | Connection::AccessDenied => Icon::new(IconName::CircleX)
+                .small()
+                .text_color(theme.danger)
+                .into_any_element(),
+        };
+        let bar = h_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_3()
+            .pr_2()
+            // The app's mark and name, then the tabs.
+            .child(
+                h_flex()
+                    .gap_2()
+                    .flex_none()
+                    .child(gpui_kit::img(app_icon()).size_5().flex_none())
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child("gannet"),
+                    ),
+            )
+            // Local: copies on this PC; Remote: this PC on the network and
+            // the PCs nearby.
+            .child(undraggable(
+                "window-tabs-area",
+                TabBar::new("window-tabs")
+                    .segmented()
+                    .small()
+                    .selected_index(self.tab as usize)
+                    .child(Tab::new().label("Local"))
+                    .child(Tab::new().label({
+                        // Offers and pairing requests wait there: say so.
+                        match self.remote.read(cx).waiting_count() {
+                            0 => "Remote".to_owned(),
+                            n => format!("Remote ({n})"),
+                        }
+                    }))
+                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                        this.tab = if *ix == 1 {
+                            WindowTab::Remote
+                        } else {
+                            WindowTab::Local
+                        };
+                        cx.notify();
+                    })),
+            ))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .text_sm()
+                    .child(indicator)
+                    .child(self.connection.label()),
+            )
+            // The machine's name; version, listen address and exports on hover.
+            .child(
+                div()
+                    .id("agent-info")
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        div()
+                            .truncate()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(match &self.host {
+                                Some(host) => host.clone(),
+                                None => SharedString::from(self.link.endpoint().to_string()),
+                            }),
+                    )
+                    .when_some(self.info.clone(), |this, info| {
+                        this.tooltip(move |window, cx| Tooltip::new(info.clone()).build(window, cx))
+                    }),
+            )
+            .child({
+                let panel = self.settings.clone();
+                undraggable(
+                    "settings-area",
+                    Button::new("settings")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Settings)
+                        .label("Settings…")
+                        .tooltip(shortcut_hint("Settings", ","))
+                        .disabled(self.connection != Connection::Connected)
+                        .on_click(move |_, window, cx| settings_view::open(&panel, window, cx)),
+                )
+            })
+            .child({
+                // An ordinary command: the draft's Start copy is the commit.
+                undraggable(
+                    "new-copy-area",
+                    Button::new("new-copy")
+                        .small()
+                        .outline()
+                        .icon(IconName::Plus)
+                        .label("Add job")
+                        .tooltip(shortcut_hint("Add job", "N"))
+                        .disabled(self.connection != Connection::Connected)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.new_draft(FormValues::default(), window, cx);
+                        })),
+                )
+            })
+            // Keep gannet above other windows while copies are watched.
+            .when(crate::pin::SUPPORTED, |this| {
+                this.child(undraggable(
+                    "pin-area",
+                    Button::new("pin")
+                        .small()
+                        .ghost()
+                        .icon(gpui_kit::assets::IconName::Pin)
+                        .selected(self.pinned)
+                        .tooltip(if self.pinned {
+                            "Stop keeping gannet on top"
+                        } else {
+                            "Keep gannet on top"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let on = !this.pinned;
+                            if crate::pin::set_on_top(window, on) {
+                                this.pinned = on;
+                                cx.notify();
+                            }
+                        })),
+                ))
+            });
+        gpui_kit::component::TitleBar::new()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(bar)
+    }
+
+    /// Open the side panel on the selected job (or the newest), or close it.
+    pub fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.detail_open {
+            self.close_detail(window, cx);
+            return;
+        }
+        let id = self
+            .selected_id
+            .filter(|id| self.cards.iter().any(|c| c.row.id == *id))
+            .or_else(|| self.cards.first().map(|c| c.row.id));
+        if let Some(id) = id {
+            self.selected_id = Some(id);
+            self.open_detail(id, window, cx);
+        }
+    }
+
+    /// The command that starts the agent, with a Copy button.
+    fn render_command(&self, command: String, cx: &Context<'_, Self>) -> AnyElement {
+        let copy = command.clone();
+        h_flex()
+            .gap_2()
+            .child(
+                div()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .bg(cx.theme().muted)
+                    .font_family("monospace")
+                    .text_sm()
+                    .child(command),
+            )
+            .child(
+                Button::new("copy-start-command")
+                    .small()
+                    .outline()
+                    .label("Copy")
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    }),
+            )
+            .into_any_element()
+    }
+
+    fn render_body(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        let (hint, command) = start_hint(prefs::current(cx).agent_service.as_deref());
+        let access_help = access_denied_help(&this_account());
+        // The empty states: what is wrong and the next step.
+        let empty = match (&self.connection, self.has_jobs) {
+            (Connection::AgentNotRunning, false) => {
+                Some(("Start the gannet agent", hint.clone(), command.clone()))
+            }
+            (Connection::AccessDenied, _) => {
+                Some(("This account may not use the agent", access_help, None))
+            }
+            (Connection::Connected, false) => Some((
+                "No copies yet",
+                "Drop files or folders onto this window, or start one with Add job (Ctrl+N). \
+                 Closing gannet never stops a copy."
+                    .to_owned(),
+                None,
+            )),
+            _ => None,
+        };
+        // Lost the agent while showing jobs: keep the last list, greyed, and
+        // say so above it.
+        let lost = self.connection == Connection::AgentNotRunning && self.has_jobs;
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .when_some(self.error.clone(), |this, error| {
+                this.child(
+                    div()
+                        .px_4()
+                        .pt_3()
+                        .child(Alert::error("cancel-error", error).small()),
+                )
+            })
+            .when(lost, |this| {
+                this.child(
+                    v_flex()
+                        .id("agent-lost")
+                        .test_support()
+                        .gap_2()
+                        .px_4()
+                        .py_3()
+                        .border_b_1()
+                        .border_color(cx.theme().border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .text_sm()
+                                .child(
+                                    Icon::new(IconName::TriangleAlert)
+                                        .small()
+                                        .text_color(cx.theme().warning),
+                                )
+                                .child(format!(
+                                    "Lost the connection to the agent; the list shows the last \
+                                     state. {hint}"
+                                )),
+                        )
+                        .children(command.clone().map(|c| self.render_command(c, cx))),
+                )
+            })
+            .map(|this| match empty {
+                Some((title, description, command)) => this.child(
+                    Empty::new()
+                        .flex_1()
+                        .header(
+                            EmptyHeader::new()
+                                .title(EmptyTitle::new().child(title))
+                                .description(EmptyDescription::new().child(description)),
+                        )
+                        .children(command.map(|c| self.render_command(c, cx)))
+                        // A first run: the way to start, with its shortcut.
+                        .when(
+                            self.connection == Connection::Connected && !self.has_jobs,
+                            |this| {
+                                this.child(
+                                    Button::new("empty-new-copy")
+                                        .outline()
+                                        .icon(IconName::Plus)
+                                        .label("Add job")
+                                        .tooltip(shortcut_hint("Add job", "N"))
+                                        .on_click(|_, window, cx| {
+                                            window.dispatch_action(Box::new(NewCopy), cx);
+                                        }),
+                                )
+                            },
+                        ),
+                ),
+                None => this.child(self.render_filters(cx)).child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .when(lost, |this| this.opacity(0.6))
+                        .child(self.render_cards(cx)),
+                ),
+            })
+            .text_color(cx.theme().foreground)
+    }
+}
+
+impl Render for JobsView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        v_flex()
+            .key_context(KEY_CONTEXT)
+            .track_focus(&self.focus)
+            .on_action(cx.listener(|this, _: &NewCopy, window, cx| {
+                if this.connection == Connection::Connected {
+                    this.new_draft(FormValues::default(), window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                if this.connection == Connection::Connected {
+                    settings_view::open(&this.settings, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &TogglePanel, window, cx| {
+                this.toggle_panel(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseDetail, window, cx| {
+                if this.detail_open {
+                    this.close_detail(window, cx);
+                } else if this.selected_id.take().is_some() {
+                    cx.notify();
+                } else {
+                    cx.propagate();
+                }
+            }))
+            .on_action(cx.listener(|this, _: &SelectPrevious, window, cx| {
+                this.select_step(-1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
+                this.select_step(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
+                if let Some(id) = this.selected_id {
+                    this.open_detail(id, window, cx);
+                }
+            }))
+            .size_full()
+            .bg(cx.theme().background)
+            .text_color(cx.theme().foreground)
+            .child(self.render_header(cx))
+            .child(
+                h_flex().flex_1().min_h_0().items_stretch().child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        // Files dropped onto the Local tab: a copy on this PC.
+                        // While they are dragged, the overlay offers where.
+                        .relative()
+                        .when(self.tab == WindowTab::Local, |this| {
+                            this.on_drag_move::<gpui_kit::ExternalPaths>(cx.listener(
+                                |this, _, _, cx| {
+                                    if !this.files_over {
+                                        this.files_over = true;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_file_drop_exit(cx.listener(|this, _, _, cx| {
+                                this.files_over = false;
+                                cx.notify();
+                            }))
+                            .on_drop(cx.listener(
+                                |this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                                    this.files_over = false;
+                                    this.copy_here(paths.paths().to_vec(), window, cx);
+                                },
+                            ))
+                        })
+                        .map(|this| {
+                            // The Remote tab needs the agent; without it the
+                            // body says why, on either tab.
+                            if self.tab == WindowTab::Remote
+                                && self.connection == Connection::Connected
+                            {
+                                this.child(self.remote.clone())
+                            } else {
+                                this.child(self.render_body(cx))
+                            }
+                        })
+                        .when(
+                            self.tab == WindowTab::Local
+                                && self.connection == Connection::Connected
+                                && self.files_over,
+                            |this| this.child(self.render_drop_overlay(cx)),
+                        ),
+                ),
+            )
+    }
+}
+
+/// How long the window must rest before its place is saved.
+const SAVE_PLACE_AFTER: Duration = Duration::from_millis(500);
+
+/// Identifies the "copies finished" notice, so a new one replaces it.
+struct CopiesFinished;
+
+/// What the end-of-copies notice says about `ended`, and whether all went
+/// well.
+fn finished_text(ended: &[JobStatus]) -> (String, bool) {
+    let rows: Vec<RowStatus> = ended.iter().map(|j| RowStatus::of(j, false)).collect();
+    let count = |s: RowStatus| rows.iter().filter(|&&r| r == s).count();
+    let done = count(RowStatus::Done);
+    let files: u64 = ended
+        .iter()
+        .filter(|j| RowStatus::of(j, false) == RowStatus::Done)
+        .map(|j| j.files_total)
+        .sum();
+    let bytes: u64 = ended
+        .iter()
+        .filter(|j| RowStatus::of(j, false) == RowStatus::Done)
+        .map(|j| j.bytes_total)
+        .sum();
+    let plural = |n: usize, one: &str, many: &str| {
+        if n == 1 {
+            format!("1 {one}")
+        } else {
+            format!("{n} {many}")
+        }
+    };
+    let mut parts = Vec::new();
+    if done > 0 {
+        parts.push(format!(
+            "{} done ({}, {} verified)",
+            plural(done, "copy", "copies"),
+            plural(
+                usize::try_from(files).unwrap_or(usize::MAX),
+                "file",
+                "files"
+            ),
+            crate::model::human_bytes(bytes)
+        ));
+    }
+    let problems = count(RowStatus::DoneWithErrors) + count(RowStatus::Failed);
+    if problems > 0 {
+        parts.push(format!(
+            "{} with problems",
+            plural(problems, "copy", "copies")
+        ));
+    }
+    let decide = count(RowStatus::NeedsDecision);
+    if decide > 0 {
+        parts.push(format!(
+            "{} waiting for a decision",
+            plural(decide, "copy", "copies")
+        ));
+    }
+    let stopped = count(RowStatus::Paused) + count(RowStatus::Cancelled);
+    if stopped > 0 {
+        parts.push(format!("{} stopped", plural(stopped, "copy", "copies")));
+    }
+    let ok = problems == 0 && decide == 0;
+    (format!("{}.", parts.join(", ")), ok)
+}
+
+/// The app's icon for the title bar; replace `assets/icon/gannet-64.png`
+/// (and `gannet.ico` for the window and taskbar) to change it.
+fn app_icon() -> std::sync::Arc<gpui_kit::Image> {
+    static ICON: std::sync::OnceLock<std::sync::Arc<gpui_kit::Image>> = std::sync::OnceLock::new();
+    ICON.get_or_init(|| {
+        std::sync::Arc::new(gpui_kit::Image::from_bytes(
+            gpui_kit::ImageFormat::Png,
+            include_bytes!("../assets/icon/gannet-64.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
+/// `element` in the title bar, taking its own clicks: on Windows the bar
+/// is the window's caption, and a press that reaches it would start
+/// moving the window instead of pressing the button.
+fn undraggable(id: &'static str, element: impl IntoElement) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div().id(id).occlude().child(element)
+}

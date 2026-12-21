@@ -1,0 +1,2701 @@
+//! The agent's local API: runs copy jobs (the receiver side) on behalf of
+//! clients such as `gannet` and the GUI.
+
+use std::collections::{BTreeMap, HashMap};
+use std::net::{SocketAddr, TcpListener, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use gannet_api::SettingField;
+use gannet_api::tonic::{self, Request, Response, Status};
+use gannet_api::v1::agent_server::Agent;
+use gannet_api::v1::{
+    AcceptOfferRequest, DropList, DropRef, DropState, IncomingOffer, ListDropsRequest, OfferRef,
+    OfferState as ApiOfferState, SendDropRequest, SentDrop,
+};
+use gannet_api::v1::{
+    AgentInfo, AgentSettings, CancelJobResponse, ConflictPolicy as ApiConflict,
+    Device as ApiDevice, DeviceAddress, DeviceList, DeviceRef, Export, ExportAudience, FailedFile,
+    GetAgentInfoRequest, GetSettingsRequest, JobRef, JobReport as ApiJobReport, JobState,
+    JobStatus, ListDevicesRequest, ListJobsRequest, ListJobsResponse, ListPairingsRequest,
+    ListTrustedRequest, PairTarget, Pairing as ApiPairing, PairingAnswer, PairingList,
+    PairingState, PauseJobResponse, RenamedFile, ResolveConflictsRequest, SubmitJobRequest,
+    TrustedDevice as ApiTrusted, TrustedList, UpdateSettingsResponse, Visibility,
+};
+use gannet_core::auth::LocalKey;
+use gannet_core::conflict::{Compare, ConflictPolicy};
+use gannet_core::destfs::StdFs;
+use gannet_core::filter::{Filter, FrameRange, Glob};
+use gannet_core::journal::SqliteJournal;
+use gannet_core::receiver::{
+    DirectSink, MetaOptions, Progress, ReceiveConfig, ReceiveReport, Remote, receive,
+};
+use gannet_core::sender::{Sender, StopListening};
+use tokio_stream::wrappers::ReceiverStream;
+
+use crate::discovery::{self, Announcement, Discovery};
+use crate::drops::{Drops, OfferState, SentState};
+use crate::history::{self, JobStart, PastJob};
+use crate::identity::Identity;
+use crate::report::{self, FileNote, JobReport};
+use crate::settings::{self, AudienceGroup, AudienceSetting, Settings};
+use crate::trust::{PairState, Trust};
+
+/// How often `WatchJob` sends a snapshot.
+const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+/// Write block size for destination files.
+const WRITE_BLOCK: usize = 4 << 20;
+/// How settings changes take effect, for GetSettings.
+const ALLOWED_USERS_NOTE: &str = "Exports and the listen address apply at once; \
+     allowed_users changes take effect when the agent restarts.";
+/// Where a PC listens when it is made visible without a listen address.
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:7700";
+/// Jobs kept in the list (this run's and earlier runs').
+pub const KEEP_JOBS: usize = 200;
+
+/// Local API service. Cheap to clone.
+#[derive(Debug, Clone)]
+pub struct AgentService {
+    inner: Arc<Inner>,
+}
+
+/// The private sender local copies read through: on 127.0.0.1 only,
+/// never announced, serving each source as a drop that only its own key
+/// (made for this run) may open.
+#[derive(Debug)]
+struct LocalSource {
+    sender: Arc<Sender>,
+    addr: String,
+    key: Arc<LocalKey>,
+    /// Sources being copied, by token, with how many jobs use each.
+    drops: HashMap<String, (gannet_core::sender::DropExport, usize)>,
+}
+
+impl LocalSource {
+    fn start() -> Result<Self, String> {
+        let key = Arc::new(LocalKey::generate());
+        let sender = Sender::new(gannet_core::sender::SenderConfig {
+            key: Some(Arc::clone(&key)),
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .to_string();
+        let serving = Arc::clone(&sender);
+        std::thread::Builder::new()
+            .name("gannet-local".into())
+            .spawn(move || {
+                if let Err(e) = serving.listen(listener) {
+                    eprintln!("local copies stopped: {e}");
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self {
+            sender,
+            addr,
+            key,
+            drops: HashMap::new(),
+        })
+    }
+
+    fn publish(&self) {
+        self.sender.set_drops(
+            self.drops
+                .iter()
+                .map(|(t, (d, _))| (t.clone(), d.clone()))
+                .collect(),
+        );
+    }
+}
+
+/// The drop token of a local source: the same path, the same token, so a
+/// resumed copy finds its journal.
+fn local_token(path: &Path) -> String {
+    use sha2::{Digest as _, Sha256};
+    hex(&Sha256::digest(path.to_string_lossy().as_bytes())[..16])
+}
+
+/// Where the sender listens, and how to stop it.
+#[derive(Debug)]
+struct Listening {
+    addr: String,
+    stop: StopListening,
+    /// The accept loop, joined on stop so the port is free again.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Debug)]
+struct Inner {
+    /// Journals live here, one per (source, destination) pair.
+    state_dir: PathBuf,
+    /// This run's jobs.
+    jobs: Mutex<BTreeMap<u64, Arc<Job>>>,
+    /// Jobs of earlier runs, read from the state directory at start.
+    history: Mutex<BTreeMap<u64, PastJob>>,
+    next_id: AtomicU64,
+    /// The settings file and what it holds now.
+    settings_path: PathBuf,
+    settings: Mutex<Settings>,
+    /// The sender, when the agent listens.
+    sender: Option<Arc<Sender>>,
+    /// Where the sender listens now, while this PC is visible.
+    listening: Mutex<Option<Listening>>,
+    /// `--export` was given: the file's exports do not apply this run.
+    exports_from_cli: bool,
+    /// allowed_users as the file had them at start, and who that resolved to.
+    allowed_at_start: Vec<String>,
+    access_in_effect: Vec<String>,
+    endpoint: String,
+    /// Windows service name, empty in a console.
+    service: String,
+    /// Account this process runs as.
+    account: String,
+    /// Where the output goes, when it is a file.
+    log_path: Option<PathBuf>,
+    /// Who this agent is to people and other agents.
+    identity: Option<Arc<Identity>>,
+    /// Other agents on the LAN and devices added by address.
+    discovery: Option<Discovery>,
+    /// Trusted devices and pairings.
+    trust: Option<Arc<Trust>>,
+    /// Drops sent and offers got.
+    drops: Option<Arc<Drops>>,
+    /// Where local copies read from, once the first one started.
+    local: Mutex<Option<LocalSource>>,
+    started: Instant,
+    /// The agent is stopping: jobs it cancels now write no report, so they
+    /// stay interrupted and the next start continues them.
+    stopping: std::sync::atomic::AtomicBool,
+    on_error: ErrorSink,
+}
+
+/// Where errors that need someone's attention also go (the Windows Event
+/// Log, for the service), besides the job list and the log.
+#[derive(Clone, Default)]
+pub struct ErrorSink(Option<Arc<ErrorFn>>);
+
+type ErrorFn = dyn Fn(&str) + Send + Sync;
+
+impl ErrorSink {
+    /// Send errors to `f`.
+    pub fn new(f: impl Fn(&str) + Send + Sync + 'static) -> Self {
+        Self(Some(Arc::new(f)))
+    }
+
+    fn report(&self, text: &str) {
+        if let Some(f) = &self.0 {
+            f(text);
+        }
+    }
+}
+
+impl std::fmt::Debug for ErrorSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "ErrorSink(set)"
+        } else {
+            "ErrorSink(none)"
+        })
+    }
+}
+
+/// Builds an [`AgentService`]: where state lives and how this run was set up.
+#[derive(Debug)]
+pub struct AgentBuilder {
+    state_dir: PathBuf,
+    settings_path: Option<PathBuf>,
+    settings: Settings,
+    sender: Option<Arc<Sender>>,
+    listen: String,
+    exports_from_cli: bool,
+    endpoint: String,
+    service: String,
+    log_path: Option<PathBuf>,
+    identity: Option<Arc<Identity>>,
+    discovery: Option<Discovery>,
+    trust: Option<Arc<Trust>>,
+    drops: Option<Arc<Drops>>,
+    access_in_effect: Vec<String>,
+    on_error: ErrorSink,
+}
+
+impl AgentBuilder {
+    /// Trusted devices and pairing. The sender (if any) is told who is
+    /// trusted.
+    pub fn trust(mut self, trust: Arc<Trust>) -> Self {
+        self.trust = Some(trust);
+        self
+    }
+
+    /// Drops: sending files to other PCs and offers from them. The sender
+    /// (if any) serves the live drops.
+    pub fn drops(mut self, drops: Arc<Drops>) -> Self {
+        self.drops = Some(drops);
+        self
+    }
+
+    /// This agent's identity (its key and names, for `GetAgentInfo`).
+    pub fn identity(mut self, identity: Arc<Identity>) -> Self {
+        self.identity = Some(identity);
+        self
+    }
+
+    /// Discovery of other agents (and this one's announcement).
+    pub fn discovery(mut self, discovery: Discovery) -> Self {
+        self.discovery = Some(discovery);
+        self
+    }
+
+    /// The agent runs as Windows service `name`, its output in `log_path`
+    /// (for `GetAgentInfo`).
+    pub fn service(mut self, name: impl Into<String>, log_path: PathBuf) -> Self {
+        self.service = name.into();
+        self.log_path = Some(log_path);
+        self
+    }
+
+    /// Also send failed jobs' errors to `sink`.
+    pub fn on_error(mut self, sink: ErrorSink) -> Self {
+        self.on_error = sink;
+        self
+    }
+
+    /// Who may use the API this run (from `gannet_api::Access::describe`).
+    pub fn access_in_effect(mut self, who: Vec<String>) -> Self {
+        self.access_in_effect = who;
+        self
+    }
+
+    /// The settings file and its contents (default: `state/settings.toml`,
+    /// empty settings).
+    pub fn settings(mut self, path: PathBuf, settings: Settings) -> Self {
+        self.settings_path = Some(path);
+        self.settings = settings;
+        self
+    }
+
+    /// The sender and the address it already listens on (empty: it does
+    /// not listen yet; [`AgentService::start_listening`] starts it). Export changes
+    /// apply to it at once.
+    pub fn sender(mut self, sender: Arc<Sender>, listen: String) -> Self {
+        self.sender = Some(sender);
+        self.listen = listen;
+        self
+    }
+
+    /// Exports come from the command line this run: saving settings does not
+    /// change them until the agent restarts without `--export`.
+    pub fn exports_from_cli(mut self, from_cli: bool) -> Self {
+        self.exports_from_cli = from_cli;
+        self
+    }
+
+    /// The local API endpoint, for `GetAgentInfo`.
+    pub fn endpoint(mut self, endpoint: impl Into<String>) -> Self {
+        self.endpoint = endpoint.into();
+        self
+    }
+
+    /// Load the earlier runs' jobs and build the service.
+    pub fn build(self) -> AgentService {
+        let jobs_dir = self.state_dir.join("jobs");
+        let past = history::load(&jobs_dir, KEEP_JOBS);
+        let mut history = BTreeMap::new();
+        for (ix, mut job) in past.into_iter().enumerate() {
+            let id = ix as u64 + 1;
+            job.status.id = id;
+            history.insert(id, job);
+        }
+        let next_id = history.len() as u64 + 1;
+        if let (Some(trust), Some(sender)) = (&self.trust, &self.sender) {
+            trust.attach_sender(sender);
+        }
+        if let (Some(drops), Some(sender)) = (&self.drops, &self.sender) {
+            drops.attach_sender(sender);
+        }
+        if let Some(sender) = &self.sender
+            && !self.exports_from_cli
+        {
+            sender.set_audiences(settings::resolve_audiences(
+                &self.settings.exports,
+                &self.settings.audiences,
+            ));
+        }
+        let service = AgentService {
+            inner: Arc::new(Inner {
+                settings_path: self
+                    .settings_path
+                    .unwrap_or_else(|| self.state_dir.join(settings::FILE_NAME)),
+                state_dir: self.state_dir,
+                jobs: Mutex::new(BTreeMap::new()),
+                history: Mutex::new(history),
+                next_id: AtomicU64::new(next_id),
+                allowed_at_start: self.settings.allowed_users.clone(),
+                access_in_effect: self.access_in_effect,
+                settings: Mutex::new(self.settings),
+                sender: self.sender,
+                listening: Mutex::new((!self.listen.is_empty()).then(|| Listening {
+                    addr: self.listen,
+                    stop: StopListening::default(),
+                    thread: None,
+                })),
+                exports_from_cli: self.exports_from_cli,
+                endpoint: self.endpoint,
+                service: self.service,
+                account: current_account(),
+                log_path: self.log_path,
+                identity: self.identity,
+                discovery: self.discovery,
+                trust: self.trust,
+                drops: self.drops,
+                local: Mutex::new(None),
+                started: Instant::now(),
+                stopping: std::sync::atomic::AtomicBool::new(false),
+                on_error: self.on_error,
+            }),
+        };
+        service.name_changed();
+        if let Some(drops) = &service.inner.drops {
+            // Weak: the drops live inside the service.
+            let weak = Arc::downgrade(&service.inner);
+            drops.on_offer(move |id| {
+                if let Some(inner) = weak.upgrade() {
+                    AgentService { inner }.offer_arrived(id);
+                }
+            });
+        }
+        service
+    }
+}
+
+#[derive(Debug)]
+struct Job {
+    id: u64,
+    key: String,
+    from: String,
+    source: String,
+    dest: String,
+    /// When the copy started running (when it was submitted, while queued).
+    started: Mutex<Instant>,
+    started_at: SystemTime,
+    progress: Arc<Progress>,
+    /// The destination disk, for a local copy: one copy per disk runs at a
+    /// time, the others wait in submission order.
+    disk: Option<String>,
+    /// The run, while the job waits in its disk's queue.
+    queued: Mutex<Option<Launch>>,
+    /// Pause was asked: the job ends as paused, not cancelled.
+    pausing: std::sync::atomic::AtomicBool,
+    /// A move, once its originals were dealt with.
+    moved: Mutex<Option<crate::moving::Moved>>,
+    /// What happened to the job, oldest first.
+    log: Mutex<Vec<crate::report::LogNote>>,
+    /// The report file, once written.
+    report_path: Mutex<Option<String>>,
+    /// The job's filter as text, for the report (empty: every file).
+    filter: String,
+    on_conflict: ConflictPolicy,
+    /// The request that started this job (`ResolveConflicts` runs it again).
+    request: SubmitJobRequest,
+    outcome: Mutex<Option<Outcome>>,
+    /// Elapsed milliseconds when the job ended (0 while running).
+    ended_ms: AtomicU64,
+}
+
+/// A queued job's run, started when its disk is free.
+struct Launch(Box<dyn FnOnce() + Send>);
+
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Launch")
+    }
+}
+
+#[derive(Debug, Clone)]
+enum Outcome {
+    Done(ReceiveReport),
+    Failed(String),
+    Cancelled,
+    /// Stopped by Pause; Resume continues it. Never resumed by itself.
+    Paused,
+}
+
+/// Most log lines kept for one job (the first ones and the end).
+const LOG_MAX: usize = 200;
+
+impl Job {
+    /// Add a line to the job's log.
+    fn note(&self, level: &str, text: impl Into<String>) {
+        let mut log = lock(&self.log);
+        if log.len() >= LOG_MAX {
+            return;
+        }
+        log.push(crate::report::LogNote {
+            unix_ms: u64::try_from(
+                SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis(),
+            )
+            .unwrap_or(u64::MAX),
+            level: level.to_owned(),
+            text: text.into(),
+        });
+    }
+
+    /// Note how the job ended.
+    fn note_end(&self, outcome: &Outcome) {
+        match outcome {
+            Outcome::Done(r) => {
+                for (path, why) in r.failed.iter().take(50) {
+                    self.note("error", format!("{path} failed: {why}"));
+                }
+                for (path, why) in r.flagged.iter().take(50) {
+                    self.note("warn", format!("{path} changed during the copy: {why}"));
+                }
+                if !r.conflicts.is_empty() {
+                    self.note(
+                        "warn",
+                        format!(
+                            "{} files exist at the destination and differ; waiting for a decision",
+                            r.conflicts.len()
+                        ),
+                    );
+                }
+                self.note(
+                    if r.failed.is_empty() && r.flagged.is_empty() {
+                        "info"
+                    } else {
+                        "warn"
+                    },
+                    format!(
+                        "Finished: {} verified, {} skipped, {} failed",
+                        r.verified,
+                        r.skipped,
+                        r.failed.len()
+                    ),
+                );
+            }
+            Outcome::Failed(e) => self.note("error", format!("Failed: {e}")),
+            Outcome::Cancelled => self.note("warn", "Cancelled"),
+            Outcome::Paused => self.note("info", "Paused"),
+        }
+    }
+
+    /// Not ended yet: running or queued.
+    fn is_running(&self) -> bool {
+        lock(&self.outcome).is_none()
+    }
+
+    fn is_queued(&self) -> bool {
+        lock(&self.queued).is_some()
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(lock(&self.started).elapsed().as_millis())
+            .unwrap_or(u64::MAX)
+            .max(1)
+    }
+
+    fn status(&self) -> JobStatus {
+        let p = &self.progress;
+        let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        let mut s = JobStatus {
+            id: self.id,
+            state: JobState::Running as i32,
+            from: self.from.clone(),
+            source: self.source.clone(),
+            dest: self.dest.clone(),
+            files_total: get(&p.files_total),
+            bytes_total: get(&p.bytes_total),
+            files_done: get(&p.files_done),
+            bytes_done: get(&p.bytes_done),
+            bytes_skipped: get(&p.bytes_skipped),
+            files_failed: get(&p.files_failed),
+            streams: u32::try_from(get(&p.streams)).unwrap_or(u32::MAX),
+            elapsed_ms: match self.ended_ms.load(Ordering::Relaxed) {
+                0 => self.elapsed_ms(),
+                ended => ended,
+            },
+            report_path: lock(&self.report_path).clone().unwrap_or_default(),
+            started_unix: report::unix_secs(self.started_at),
+            request: Some(self.request.clone()),
+            log: lock(&self.log).iter().cloned().map(Into::into).collect(),
+            current_files: p.current_files(),
+            ..Default::default()
+        };
+        match lock(&self.outcome).clone() {
+            None if self.is_queued() => {
+                s.state = JobState::Queued as i32;
+                s.elapsed_ms = 0;
+            }
+            None => {}
+            Some(Outcome::Done(r)) => {
+                s.state = JobState::Done as i32;
+                s.verified = r.verified;
+                s.skipped = r.skipped;
+                s.sender_skipped = r.sender_skipped;
+                s.filtered = r.filtered;
+                s.identical = r.identical;
+                s.conflict_files = r
+                    .conflict_details
+                    .iter()
+                    .map(|d| crate::report::ConflictNote::from(d).into())
+                    .collect();
+                s.conflicts = r.conflicts;
+                s.compared_by_hash = r.compared_by_hash;
+                s.kept = r.kept;
+                s.renamed = r
+                    .renamed
+                    .into_iter()
+                    .map(|(path, new_path)| RenamedFile { path, new_path })
+                    .collect();
+                let files = |v: Vec<(String, String)>| {
+                    v.into_iter()
+                        .map(|(path, reason)| FailedFile { path, reason })
+                        .collect()
+                };
+                s.failed = files(r.failed);
+                s.flagged = files(r.flagged);
+                if let Some(m) = lock(&self.moved).clone() {
+                    s.moved = m.deleted;
+                    s.not_moved = files(m.left);
+                }
+            }
+            Some(Outcome::Failed(e)) => {
+                s.state = JobState::Failed as i32;
+                s.error = e;
+            }
+            Some(Outcome::Cancelled) => s.state = JobState::Cancelled as i32,
+            Some(Outcome::Paused) => s.state = JobState::Paused as i32,
+        }
+        s
+    }
+}
+
+impl Job {
+    /// The report file contents for a job that ended with `outcome`.
+    fn report(&self, outcome: &Outcome, elapsed_ms: u64) -> JobReport {
+        let notes = |v: &[(String, String)]| {
+            v.iter()
+                .map(|(path, reason)| FileNote {
+                    path: path.clone(),
+                    reason: reason.clone(),
+                })
+                .collect()
+        };
+        let mut r = JobReport {
+            version: report::REPORT_VERSION,
+            job: self.id,
+            from: self.from.clone(),
+            source: self.source.clone(),
+            dest: self.dest.clone(),
+            state: "done",
+            error: String::new(),
+            started_unix: report::unix_secs(self.started_at),
+            elapsed_ms,
+            files_done: self.progress.files_done.load(Ordering::Relaxed),
+            files_total: self.progress.files_total.load(Ordering::Relaxed),
+            verified: 0,
+            skipped: 0,
+            bytes: 0,
+            bytes_total: self.progress.bytes_total.load(Ordering::Relaxed),
+            bytes_done: self.progress.bytes_done.load(Ordering::Relaxed),
+            flagged: Vec::new(),
+            failed: Vec::new(),
+            sender_skipped: 0,
+            filtered: 0,
+            filter: self.filter.clone(),
+            on_conflict: self.on_conflict.name(),
+            identical: 0,
+            kept: Vec::new(),
+            renamed: Vec::new(),
+            conflicts: Vec::new(),
+            compare: if self.request.compare_hash {
+                "hash"
+            } else {
+                "metadata"
+            },
+            compared_by_hash: 0,
+            resumed: 0,
+            verify: if self.request.verify_read_back {
+                "read-back"
+            } else {
+                "stream"
+            },
+            read_back: 0,
+            metadata: [
+                (true, "mtime"),
+                (self.request.keep_created, "created"),
+                (self.request.keep_attributes, "attributes"),
+            ]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect(),
+            moved: None,
+            not_moved: Vec::new(),
+            conflict_files: Vec::new(),
+            log: lock(&self.log).clone(),
+        };
+        match outcome {
+            Outcome::Done(d) => {
+                r.verified = d.verified;
+                r.skipped = d.skipped;
+                r.bytes = d.bytes;
+                r.flagged = notes(&d.flagged);
+                r.failed = notes(&d.failed);
+                r.sender_skipped = d.sender_skipped;
+                r.filtered = d.filtered;
+                r.identical = d.identical;
+                r.conflicts = d.conflicts.clone();
+                r.conflict_files = d.conflict_details.iter().map(Into::into).collect();
+                r.compared_by_hash = d.compared_by_hash;
+                if let Some(m) = lock(&self.moved).clone() {
+                    r.moved = Some(m.deleted);
+                    r.not_moved = notes(&m.left);
+                }
+                r.resumed = d.resumed;
+                r.read_back = d.read_back;
+                r.kept = d.kept.clone();
+                r.renamed = d
+                    .renamed
+                    .iter()
+                    .map(|(path, new_path)| report::RenamedNote {
+                        path: path.clone(),
+                        new_path: new_path.clone(),
+                    })
+                    .collect();
+            }
+            Outcome::Failed(e) => {
+                r.state = "failed";
+                r.error = e.clone();
+            }
+            Outcome::Cancelled => r.state = "cancelled",
+            Outcome::Paused => r.state = "paused",
+        }
+        r
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+impl AgentService {
+    /// Service keeping job journals under `state_dir`, with no sender and
+    /// the settings file at `state_dir/settings.toml`.
+    pub fn new(state_dir: impl Into<PathBuf>) -> Self {
+        Self::builder(state_dir).build()
+    }
+
+    /// Start building a service keeping its state under `state_dir`.
+    pub fn builder(state_dir: impl Into<PathBuf>) -> AgentBuilder {
+        AgentBuilder {
+            state_dir: state_dir.into(),
+            settings_path: None,
+            settings: Settings::default(),
+            sender: None,
+            listen: String::new(),
+            exports_from_cli: false,
+            endpoint: String::new(),
+            service: String::new(),
+            log_path: None,
+            identity: None,
+            discovery: None,
+            trust: None,
+            drops: None,
+            access_in_effect: Vec::new(),
+            on_error: ErrorSink::default(),
+        }
+    }
+
+    /// Announce this agent on the LAN while it listens, under its current
+    /// name; a no-op without discovery, identity or sender. Returns why it
+    /// could not announce, if it tried and failed.
+    pub fn announce(&self) -> Option<String> {
+        let i = &self.inner;
+        let (Some(discovery), Some(identity), Some(_)) = (&i.discovery, &i.identity, &i.sender)
+        else {
+            return None;
+        };
+        let listen = self.listen_addr().parse::<SocketAddr>().ok()?;
+        let me = Announcement {
+            fingerprint: identity.fingerprint_hex(),
+            words: identity.words(),
+            name: self.device_name(),
+            os: discovery::this_os().to_owned(),
+            protocol: gannet_core::proto::PROTO_VERSION,
+        };
+        discovery.announce(listen, &me).err()
+    }
+
+    fn device_list(&self) -> Result<DeviceList, Status> {
+        let Some(discovery) = &self.inner.discovery else {
+            return Ok(DeviceList {
+                discovery_error: "this agent does not look for devices".into(),
+                ..Default::default()
+            });
+        };
+        Ok(DeviceList {
+            devices: discovery
+                .devices()
+                .iter()
+                .map(|d| ApiDevice {
+                    name: discovery::display_name(d),
+                    words: d
+                        .announced
+                        .as_ref()
+                        .map(|a| a.words.clone())
+                        .unwrap_or_default(),
+                    fingerprint: d
+                        .announced
+                        .as_ref()
+                        .map(|a| a.fingerprint.clone())
+                        .unwrap_or_default(),
+                    addresses: d.addresses.clone(),
+                    protocol_version: d.announced.as_ref().map_or(0, |a| a.protocol),
+                    os: d
+                        .announced
+                        .as_ref()
+                        .map(|a| a.os.clone())
+                        .unwrap_or_default(),
+                    discovered: d.discovered,
+                    added: d.added,
+                    last_seen_unix: d.last_seen_unix,
+                    trusted: d
+                        .announced
+                        .as_ref()
+                        .and_then(|a| gannet_api::identity::parse_fingerprint(&a.fingerprint))
+                        .is_some_and(|fp| self.is_trusted(&fp)),
+                })
+                .collect(),
+            announcing: discovery.is_announcing(),
+            discovery_error: discovery.error().unwrap_or_default(),
+        })
+    }
+
+    /// Where this PC listens now; empty while it is not visible.
+    pub fn listen_addr(&self) -> String {
+        lock(&self.inner.listening)
+            .as_ref()
+            .map(|l| l.addr.clone())
+            .unwrap_or_default()
+    }
+
+    /// Start listening for receivers on `addr` (this PC becomes visible
+    /// and announces itself). Returns the address bound.
+    pub fn start_listening(&self, addr: &str) -> Result<String, String> {
+        let Some(sender) = self.inner.sender.clone() else {
+            return Err("this agent has no sender".into());
+        };
+        let listener = TcpListener::bind(addr).map_err(|e| e.to_string())?;
+        let bound = listener
+            .local_addr()
+            .map_err(|e| e.to_string())?
+            .to_string();
+        let stop = StopListening::default();
+        let thread_stop = stop.clone();
+        let thread = std::thread::Builder::new()
+            .name("gannet-sender".into())
+            .spawn(move || {
+                if let Err(e) = sender.listen_until(listener, &thread_stop) {
+                    eprintln!("sender stopped: {e}");
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        *lock(&self.inner.listening) = Some(Listening {
+            addr: bound.clone(),
+            stop,
+            thread: Some(thread),
+        });
+        if let Some(why) = self.announce() {
+            eprintln!("not announced on the network: {why}");
+        }
+        Ok(bound)
+    }
+
+    /// Stop listening (this PC is no longer visible). Copies receivers
+    /// already started carry on; new ones cannot connect.
+    pub fn stop_listening(&self) {
+        let stopped = lock(&self.inner.listening).take();
+        if let Some(l) = stopped {
+            l.stop.stop();
+            if let Some(t) = l.thread {
+                let _ = t.join();
+            }
+        }
+        if let Some(d) = &self.inner.discovery {
+            d.withdraw();
+        }
+    }
+
+    /// Whether this PC trusts `fp`.
+    fn is_trusted(&self, fp: &[u8; 32]) -> bool {
+        self.inner.trust.as_ref().is_some_and(|t| t.is_trusted(fp))
+    }
+
+    /// This agent's key for signing connections.
+    fn signing_key(&self) -> Option<Arc<LocalKey>> {
+        self.inner.identity.as_ref().map(|i| i.signing_key())
+    }
+
+    /// Browsing as this PC.
+    fn browse_config(&self) -> gannet_core::receiver::browse::BrowseConfig {
+        gannet_core::receiver::browse::BrowseConfig {
+            key: self.signing_key(),
+            ..Default::default()
+        }
+    }
+
+    /// Tell pairing the current name.
+    fn name_changed(&self) {
+        if let Some(t) = &self.inner.trust {
+            t.set_name(&self.device_name());
+        }
+        if let Some(d) = &self.inner.drops {
+            d.set_name(&self.device_name());
+        }
+    }
+
+    /// The name a PC with this fingerprint (hex) goes by: as found on the
+    /// network, else as trusted.
+    fn name_of(&self, fingerprint: &str) -> Option<String> {
+        if fingerprint.is_empty() {
+            return None;
+        }
+        let found = self.inner.discovery.as_ref().and_then(|d| {
+            d.devices()
+                .into_iter()
+                .find(|dev| {
+                    dev.announced
+                        .as_ref()
+                        .is_some_and(|a| a.fingerprint == fingerprint)
+                })
+                .map(|dev| discovery::display_name(&dev))
+        });
+        found.or_else(|| {
+            self.inner.trust.as_ref().and_then(|t| {
+                t.devices()
+                    .into_iter()
+                    .find(|d| d.fingerprint == fingerprint)
+                    .map(|d| d.name)
+            })
+        })
+    }
+
+    /// Accept offer `id` into `dest`, or into its default folder. Returns
+    /// the job that copies it.
+    fn accept(&self, id: u64, dest: Option<PathBuf>) -> Result<u64, Status> {
+        let drops = self.drops()?;
+        let o = drops
+            .offer(id)
+            .ok_or_else(|| Status::not_found(format!("no offer {id}")))?;
+        if o.state != OfferState::Waiting {
+            return Err(Status::failed_precondition(
+                "that offer was already answered",
+            ));
+        }
+        let dest = match dest {
+            Some(d) => d,
+            None if lock(&self.inner.settings).ask_receive_folder => {
+                return Err(Status::invalid_argument(
+                    "choose where to put it: the settings say to ask every time",
+                ));
+            }
+            None => self.default_dest(&o),
+        };
+        let job = self.start_job(SubmitJobRequest {
+            from: o.address.to_string(),
+            root: gannet_core::proto::drop_root(&o.offer.token),
+            dest: dest.display().to_string(),
+            expect_fingerprint: gannet_api::identity::fingerprint_hex(&o.peer),
+            auto_resume: Some(true),
+            ..Default::default()
+        })?;
+        drops.accepted(id, job, dest);
+        Ok(job)
+    }
+
+    /// A new offer: one from a trusted PC is accepted at once into its
+    /// default folder, unless the settings or that PC say to ask.
+    fn offer_arrived(&self, id: u64) {
+        let (Some(drops), Some(trust)) = (&self.inner.drops, &self.inner.trust) else {
+            return;
+        };
+        let Some(o) = drops.offer(id) else {
+            return;
+        };
+        if !trust.is_trusted(&o.peer)
+            || trust.asks(&o.peer)
+            || lock(&self.inner.settings).ask_receive_folder
+        {
+            return;
+        }
+        if let Err(e) = self.accept(id, None) {
+            eprintln!("could not take what {} sent: {}", o.name, e.message());
+        }
+    }
+
+    fn drops(&self) -> Result<&Arc<Drops>, Status> {
+        self.inner
+            .drops
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("this agent does not send or take drops"))
+    }
+
+    /// Where an accepted offer goes by default: the receive folder, a
+    /// folder per sending PC, and the folder's own name for a folder.
+    fn default_dest(&self, o: &crate::drops::Incoming) -> PathBuf {
+        let base = lock(&self.inner.settings)
+            .receive_folder()
+            .join(folder_name(&o.name));
+        if o.offer.dir {
+            base.join(&o.offer.item)
+        } else {
+            base
+        }
+    }
+
+    fn drop_list(&self) -> DropList {
+        let Some(drops) = &self.inner.drops else {
+            return DropList::default();
+        };
+        let ask = lock(&self.inner.settings).ask_receive_folder;
+        DropList {
+            sent: drops
+                .sent()
+                .into_iter()
+                .map(|d| {
+                    let mut d = to_api_sent(d);
+                    // Sent by address: name it as this PC knows it now.
+                    if let Some(name) = self.name_of(&d.fingerprint) {
+                        d.device_name = name;
+                    }
+                    d
+                })
+                .collect(),
+            offers: drops
+                .offers()
+                .into_iter()
+                .map(|o| {
+                    let (state, job) = match o.state {
+                        OfferState::Waiting => (ApiOfferState::OfferWaiting, 0),
+                        OfferState::Accepted(job) => (ApiOfferState::OfferAccepted, job),
+                        OfferState::Declined => (ApiOfferState::OfferDeclined, 0),
+                    };
+                    let dest = match (&o.dest, ask) {
+                        (Some(d), _) => display_path(d),
+                        (None, true) => String::new(),
+                        (None, false) => display_path(&self.default_dest(&o)),
+                    };
+                    IncomingOffer {
+                        id: o.id,
+                        words: gannet_api::identity::words(&o.peer),
+                        fingerprint: gannet_api::identity::fingerprint_hex(&o.peer),
+                        trusted: self.is_trusted(&o.peer),
+                        name: o.name,
+                        item: o.offer.item,
+                        dir: o.offer.dir,
+                        files: o.offer.files,
+                        bytes: o.offer.bytes,
+                        address: o.address.to_string(),
+                        received_unix: o.received_unix,
+                        state: state as i32,
+                        job,
+                        dest,
+                        error: o.error.unwrap_or_default(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    fn trusted_list(&self) -> TrustedList {
+        TrustedList {
+            devices: self
+                .inner
+                .trust
+                .as_ref()
+                .map(|t| t.devices())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|d| ApiTrusted {
+                    words: gannet_api::identity::parse_fingerprint(&d.fingerprint)
+                        .map(|fp| gannet_api::identity::words(&fp))
+                        .unwrap_or_default(),
+                    fingerprint: d.fingerprint,
+                    name: d.name,
+                    since_unix: d.since_unix,
+                    ask_before_receiving: d.ask,
+                })
+                .collect(),
+        }
+    }
+
+    fn pairing_list(&self) -> PairingList {
+        PairingList {
+            pairings: self
+                .inner
+                .trust
+                .as_ref()
+                .map(|t| t.pairings())
+                .unwrap_or_default()
+                .into_iter()
+                .map(to_api_pairing)
+                .collect(),
+        }
+    }
+
+    fn trust(&self) -> Result<&Arc<Trust>, Status> {
+        self.inner
+            .trust
+            .as_ref()
+            .ok_or_else(|| Status::failed_precondition("this agent keeps no trusted devices"))
+    }
+
+    /// The name people see for this PC: the one set in the settings, else
+    /// its two words; empty without an identity.
+    fn device_name(&self) -> String {
+        let set = lock(&self.inner.settings).name.clone();
+        match (set, &self.inner.identity) {
+            (Some(name), _) => name,
+            (None, Some(id)) => id.words(),
+            (None, None) => String::new(),
+        }
+    }
+
+    /// Exports the sender serves now, sorted by name.
+    fn exports_in_effect(&self) -> Vec<Export> {
+        let settings = lock(&self.inner.settings).clone();
+        let mut list: Vec<Export> = self
+            .inner
+            .sender
+            .as_ref()
+            .map(|s| s.exports())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, path)| {
+                let audience = if self.inner.exports_from_cli {
+                    None
+                } else {
+                    settings.audiences.get(&name)
+                };
+                let (audience, devices) = api_audience(audience);
+                Export {
+                    path: display_path(&path),
+                    name,
+                    audience,
+                    devices,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| a.name.cmp(&b.name));
+        list
+    }
+
+    /// Drop the oldest ended jobs beyond [`KEEP_JOBS`].
+    fn prune(&self) {
+        let mut jobs = lock(&self.inner.jobs);
+        let mut history = lock(&self.inner.history);
+        while jobs.len() + history.len() > KEEP_JOBS {
+            if history.pop_first().is_some() {
+                continue;
+            }
+            let Some(oldest) = jobs
+                .iter()
+                .find(|(_, j)| !j.is_running())
+                .map(|(id, _)| *id)
+            else {
+                break;
+            };
+            jobs.remove(&oldest);
+        }
+    }
+
+    fn job(&self, id: u64) -> Result<Arc<Job>, Status> {
+        lock(&self.inner.jobs)
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| Status::not_found(format!("no job {id}")))
+    }
+}
+
+/// Journal file for a (sender, root, sub-path, destination) combination, so
+/// submitting the same copy again resumes it.
+fn journal_key(from: &str, root: &str, sub: &str, dest: &str) -> String {
+    let h = xxhash_rust::xxh3::xxh3_128(format!("{from}\n{root}\n{sub}\n{dest}").as_bytes());
+    format!("{h:032x}")
+}
+
+fn resolve(from: &str) -> Result<SocketAddr, String> {
+    from.to_socket_addrs()
+        .map_err(|e| format!("cannot resolve {from:?}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("{from:?} resolves to no address"))
+}
+
+impl AgentService {
+    fn decisions_path(&self, key: &str) -> PathBuf {
+        self.inner
+            .state_dir
+            .join("jobs")
+            .join(format!("{key}.decisions.json"))
+    }
+
+    /// Validate `r`, register the job and start it on its own thread.
+    /// Serve `source` to local jobs; returns where to copy it from, the
+    /// drop root and the key to prove.
+    fn serve_local(&self, source: &Path) -> Result<(String, String, Arc<LocalKey>), Status> {
+        let mut local = lock(&self.inner.local);
+        if local.is_none() {
+            *local = Some(
+                LocalSource::start()
+                    .map_err(|e| Status::internal(format!("cannot start local copies: {e}")))?,
+            );
+        }
+        let l = local.as_mut().expect("started above");
+        let token = local_token(source);
+        let fp = *l.key.fingerprint();
+        let entry = l.drops.entry(token.clone()).or_insert_with(|| {
+            (
+                gannet_core::sender::DropExport {
+                    path: source.to_path_buf(),
+                    peer: fp,
+                    until: SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600),
+                },
+                0,
+            )
+        });
+        entry.1 += 1;
+        l.publish();
+        Ok((
+            l.addr.clone(),
+            gannet_core::proto::drop_root(&token),
+            Arc::clone(&l.key),
+        ))
+    }
+
+    /// A local job on `source` ended.
+    fn unserve_local(inner: &Inner, source: &Path) {
+        if let Some(l) = lock(&inner.local).as_mut() {
+            let token = local_token(source);
+            if let Some(e) = l.drops.get_mut(&token) {
+                e.1 = e.1.saturating_sub(1);
+                if e.1 == 0 {
+                    l.drops.remove(&token);
+                }
+            }
+            l.publish();
+        }
+    }
+
+    fn start_job(&self, mut r: SubmitJobRequest) -> Result<u64, Status> {
+        // A local copy: the source is a path here, read through the
+        // private sender.
+        let local_source = if r.local_source.trim().is_empty() {
+            None
+        } else {
+            let source = PathBuf::from(r.local_source.trim());
+            if !source.is_absolute() {
+                return Err(Status::invalid_argument(
+                    "the source must be an absolute path on the agent's machine",
+                ));
+            }
+            let source = std::fs::canonicalize(&source).map_err(|e| {
+                Status::invalid_argument(format!("cannot read {}: {e}", source.display()))
+            })?;
+            Some(source)
+        };
+        if local_source.is_none() && (r.from.is_empty() || r.root.is_empty()) {
+            return Err(Status::invalid_argument("from and root are required"));
+        }
+        let dest = PathBuf::from(&r.dest);
+        if !dest.is_absolute() {
+            return Err(Status::invalid_argument(
+                "dest must be an absolute path on the agent's machine",
+            ));
+        }
+        let request_for_resume = r.clone();
+        // A folder lands inside dest under its own name, as Explorer does.
+        let mut dest = dest;
+        let mut local_run = None;
+        if let Some(source) = &local_source {
+            if source.is_dir()
+                && let Some(name) = source.file_name()
+            {
+                dest = dest.join(name);
+            }
+            r.from = "local".into();
+            r.root = display_path(source);
+            r.sub_path = String::new();
+            r.dest = dest.display().to_string();
+            local_run = Some(source.clone());
+        }
+        let sub = r.sub_path.trim_matches('/').to_string();
+        // The request as submitted: Resolve runs it again, and a local
+        // copy must not add the folder's name to dest a second time.
+        let request = request_for_resume.clone();
+        let filter = to_filter(r.filter.unwrap_or_default()).map_err(Status::invalid_argument)?;
+        let on_conflict = match ApiConflict::try_from(r.on_conflict) {
+            Ok(ApiConflict::Unspecified | ApiConflict::SkipIdentical) => {
+                ConflictPolicy::SkipIdentical
+            }
+            Ok(ApiConflict::Overwrite) => ConflictPolicy::Overwrite,
+            Ok(ApiConflict::Skip) => ConflictPolicy::Skip,
+            Ok(ApiConflict::Rename) => ConflictPolicy::Rename,
+            Ok(ApiConflict::Ask) => ConflictPolicy::Ask,
+            Err(_) => return Err(Status::invalid_argument("unknown conflict policy")),
+        };
+        let key = journal_key(&r.from, &r.root, &sub, &r.dest);
+
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let job = Arc::new(Job {
+            id,
+            key: key.clone(),
+            from: r.from.clone(),
+            source: if sub.is_empty() {
+                r.root.clone()
+            } else {
+                format!("{}/{sub}", r.root)
+            },
+            dest: r.dest.clone(),
+            started: Mutex::new(Instant::now()),
+            started_at: SystemTime::now(),
+            progress: Arc::new(Progress::default()),
+            disk: local_run.as_ref().map(|_| disk_of(&dest)),
+            queued: Mutex::new(None),
+            pausing: Default::default(),
+            moved: Mutex::new(None),
+            log: Mutex::new(Vec::new()),
+            report_path: Mutex::new(None),
+            filter: filter.to_string(),
+            on_conflict,
+            request,
+            outcome: Mutex::new(None),
+            ended_ms: AtomicU64::new(0),
+        });
+        {
+            let mut jobs = lock(&self.inner.jobs);
+            if jobs.values().any(|j| j.key == key && j.is_running()) {
+                return Err(Status::failed_precondition(
+                    "the same copy is already running",
+                ));
+            }
+            jobs.insert(id, Arc::clone(&job));
+        }
+
+        self.prune();
+        let jobs_dir = self.inner.state_dir.join("jobs");
+        let journal_path = jobs_dir.join(format!("{key}.db"));
+        let report_path = jobs_dir.join(format!("{key}{}", history::REPORT_SUFFIX));
+        // Records that this run started; if no report follows, the next agent
+        // run lists the copy as interrupted.
+        let start = JobStart {
+            from: r.from.clone(),
+            root: r.root.clone(),
+            sub_path: sub.clone(),
+            dest: r.dest.clone(),
+            started_unix: report::unix_secs(job.started_at),
+            request: hex(&prost::Message::encode_to_vec(&request_for_resume)),
+            auto_resume: r.auto_resume.unwrap_or(true),
+        };
+        let start_path = jobs_dir.join(format!("{key}{}", history::JOB_SUFFIX));
+        if let Err(e) = std::fs::create_dir_all(&jobs_dir).and_then(|()| start.save(&start_path)) {
+            eprintln!("cannot record job start in {}: {e}", start_path.display());
+        }
+        let decisions_path = self.decisions_path(&key);
+        // 0 = pick automatically while the job runs.
+        let streams = r.streams as usize;
+        let (mut root, mut from) = (r.root, r.from);
+        let inner = Arc::clone(&self.inner);
+        let mut key = self.signing_key();
+        let mut expect = None;
+        if let Some(source) = &local_run {
+            let (addr, drop_root, local_key) = match self.serve_local(source) {
+                Ok(v) => v,
+                Err(e) => {
+                    lock(&self.inner.jobs).remove(&id);
+                    return Err(e);
+                }
+            };
+            from = addr;
+            root = drop_root;
+            expect = Some(*local_key.fingerprint());
+            key = Some(local_key);
+        }
+        let disk = job.disk.clone();
+        let run_job_ = Arc::clone(&job);
+        let run = move || {
+            let job = run_job_;
+            *lock(&job.started) = Instant::now();
+            let name = Path::new(&job.source)
+                .file_name()
+                .map_or(job.source.clone(), |n| n.to_string_lossy().into_owned());
+            job.note("info", format!("Started: {name} to {}", job.dest));
+            let outcome = run_job(
+                &job,
+                key,
+                expect,
+                &from,
+                root,
+                sub,
+                &dest,
+                &journal_path,
+                streams,
+                filter,
+                &decisions_path,
+            );
+            if let Some(source) = &local_run {
+                AgentService::unserve_local(&inner, source);
+            }
+            let outcome = match outcome {
+                Outcome::Cancelled if job.pausing.load(Ordering::Relaxed) => Outcome::Paused,
+                o => o,
+            };
+            job.note_end(&outcome);
+            // A move: the originals go once their copies are verified.
+            if let (Outcome::Done(report), Some(source), true) =
+                (&outcome, &local_run, job.request.r#move)
+            {
+                let moved = if report.failed.is_empty() && report.flagged.is_empty() {
+                    crate::moving::delete_originals(source, &dest, &journal_path)
+                } else {
+                    crate::moving::Moved::kept_all(
+                        source,
+                        "some files failed or changed during the copy; nothing was deleted",
+                    )
+                };
+                *lock(&job.moved) = Some(moved);
+            }
+            let elapsed = job.elapsed_ms();
+            if let Outcome::Failed(why) = &outcome {
+                inner.on_error.report(&format!(
+                    "gannet job {} ({} -> {}) failed: {why}",
+                    job.id, job.source, job.dest
+                ));
+            }
+            let stopped_by_agent =
+                matches!(outcome, Outcome::Cancelled) && inner.stopping.load(Ordering::Relaxed);
+            // The report is in place before clients see the job as ended.
+            // A job the stopping agent cancelled writes none: it stays
+            // interrupted, and the next start continues it.
+            if !stopped_by_agent
+                && report::write(&report_path, &job.report(&outcome, elapsed)).is_ok()
+            {
+                *lock(&job.report_path) = Some(report_path.display().to_string());
+            }
+            // A drop that failed to copy can be accepted again.
+            if let (Outcome::Failed(why), Some(token), Some(drops)) = (
+                &outcome,
+                gannet_core::proto::drop_token(&job.request.root),
+                &inner.drops,
+            ) {
+                let peer = gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint);
+                drops.copy_failed(token, peer, why);
+            }
+            // A drop copied completely: the PC that offered it may forget it.
+            if let (Outcome::Done(report), Some(token), Some(drops)) = (
+                &outcome,
+                gannet_core::proto::drop_token(&job.request.root),
+                &inner.drops,
+            ) && report.failed.is_empty()
+                && report.flagged.is_empty()
+                && let Ok(addr) = resolve(&job.from)
+            {
+                let peer = gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint);
+                drops.copied(addr, token, peer);
+            }
+            {
+                let mut slot = lock(&job.outcome);
+                job.ended_ms.store(elapsed, Ordering::Relaxed);
+                *slot = Some(outcome);
+            }
+            if let Some(disk) = &job.disk {
+                launch_next(&inner, disk);
+            }
+        };
+        // A local copy waits while another copy to the same disk runs or
+        // waits; it starts when that one ends.
+        // Decided under the jobs lock, which `launch_next` takes too: a
+        // copy that ends meanwhile either is seen ended here or sees this
+        // one queued.
+        let jobs = lock(&self.inner.jobs);
+        let busy = disk.as_ref().is_some_and(|d| {
+            jobs.values()
+                .any(|j| j.id != id && j.disk.as_ref() == Some(d) && j.is_running())
+        });
+        if busy {
+            job.note("info", "Queued: waits for the copy to the same disk");
+            *lock(&job.queued) = Some(Launch(Box::new(run)));
+        } else {
+            std::thread::spawn(run);
+        }
+        drop(jobs);
+        Ok(id)
+    }
+
+    /// Pause a job: a running one stops and keeps its journal, a queued
+    /// one leaves the queue. Either is listed as paused until resumed.
+    fn pause_job(&self, id: u64) -> Result<(), Status> {
+        let job = self.job(id)?;
+        if !job.is_running() {
+            return Err(Status::failed_precondition(format!("job {id} has ended")));
+        }
+        job.pausing.store(true, Ordering::Relaxed);
+        job.note("info", "Pause asked");
+        if self.unqueue(&job, Outcome::Paused) {
+            return Ok(());
+        }
+        job.progress.cancel();
+        Ok(())
+    }
+
+    /// End a queued job with `outcome` without running it; `false` if it
+    /// is not queued (it runs, or has ended).
+    fn unqueue(&self, job: &Arc<Job>, outcome: Outcome) -> bool {
+        let Some(_run) = lock(&job.queued).take() else {
+            return false;
+        };
+        // The run never started: give back what it held, and record it.
+        if let Some(source) = local_source_of(&job.request) {
+            AgentService::unserve_local(&self.inner, &source);
+        }
+        let jobs_dir = self.inner.state_dir.join("jobs");
+        let report_path = jobs_dir.join(format!("{}{}", job.key, history::REPORT_SUFFIX));
+        if report::write(&report_path, &job.report(&outcome, 0)).is_ok() {
+            *lock(&job.report_path) = Some(report_path.display().to_string());
+        }
+        job.ended_ms.store(1, Ordering::Relaxed);
+        *lock(&job.outcome) = Some(outcome);
+        true
+    }
+
+    /// Run an ended copy again (paused, cancelled, failed, interrupted or
+    /// done with failures): its journal keeps what was verified, so only
+    /// the rest is fetched. The old entry leaves the list; returns the new
+    /// job.
+    fn resume_job(&self, id: u64) -> Result<u64, Status> {
+        let request = if let Ok(job) = self.job(id) {
+            if job.is_running() {
+                return Err(Status::failed_precondition(format!("job {id} is running")));
+            }
+            job.request.clone()
+        } else {
+            let history = lock(&self.inner.history);
+            let past = history
+                .get(&id)
+                .ok_or_else(|| Status::not_found(format!("no job {id}")))?;
+            past.request().ok_or_else(|| {
+                Status::failed_precondition(format!(
+                    "job {id} was started by an older agent and cannot be resumed; copy it again"
+                ))
+            })?
+        };
+        let new = self.start_job(request)?;
+        lock(&self.inner.jobs).remove(&id);
+        lock(&self.inner.history).remove(&id);
+        Ok(new)
+    }
+}
+
+/// A page of a job's files from its journal at `journal`, with what the
+/// status says about failed, changed, conflicting and kept ones.
+fn job_files(
+    journal: &Path,
+    status: &JobStatus,
+    r: &gannet_api::v1::JobFilesRequest,
+) -> Result<gannet_api::v1::JobFiles, Status> {
+    use gannet_api::v1::{JobFile, JobFiles};
+    use gannet_core::journal::{Journal, SqliteJournal};
+    use gannet_core::lifecycle::FileState;
+    if !journal.exists() {
+        return Ok(JobFiles::default());
+    }
+    let records = SqliteJournal::open(journal)
+        .and_then(|mut j| j.records())
+        .map_err(|e| Status::internal(format!("cannot read the job's journal: {e}")))?;
+    let notes: std::collections::HashMap<&str, (&str, &str)> = status
+        .failed
+        .iter()
+        .map(|f| (f.path.as_str(), ("failed", f.reason.as_str())))
+        .chain(
+            status
+                .flagged
+                .iter()
+                .map(|f| (f.path.as_str(), ("changed", f.reason.as_str()))),
+        )
+        .chain(
+            status
+                .conflicts
+                .iter()
+                .map(|p| (p.as_str(), ("conflict", ""))),
+        )
+        .chain(
+            status
+                .kept
+                .iter()
+                .map(|p| (p.as_str(), ("kept", "already there"))),
+        )
+        .collect();
+    let all = records.iter().map(|rec| {
+        let (state, note) = match notes.get(rec.entry.rel_path.as_str()) {
+            Some(&(s, n)) => (s, n),
+            None => (
+                match rec.state {
+                    FileState::Pending => "pending",
+                    FileState::Sending => "copying",
+                    FileState::Written | FileState::Verified | FileState::Committing => "verified",
+                    FileState::Committed => "done",
+                    FileState::Failed => "failed",
+                },
+                "",
+            ),
+        };
+        JobFile {
+            path: rec.entry.rel_path.clone(),
+            size: rec.entry.size,
+            state: state.to_owned(),
+            note: note.to_owned(),
+        }
+    });
+    let problem =
+        |f: &JobFile| matches!(f.state.as_str(), "failed" | "changed" | "conflict" | "kept");
+    let matching: Vec<JobFile> = all.filter(|f| !r.problems_only || problem(f)).collect();
+    let limit = if r.limit == 0 { 500 } else { r.limit.min(5000) } as usize;
+    let total = u32::try_from(matching.len()).unwrap_or(u32::MAX);
+    let files = matching
+        .into_iter()
+        .skip(r.offset as usize)
+        .take(limit)
+        .collect();
+    Ok(JobFiles { files, total })
+}
+
+/// Start the oldest copy waiting for `disk`, unless one runs there.
+fn launch_next(inner: &Inner, disk: &str) {
+    let jobs = lock(&inner.jobs);
+    let on_disk = || jobs.values().filter(|j| j.disk.as_deref() == Some(disk));
+    if on_disk().any(|j| j.is_running() && !j.is_queued()) {
+        return;
+    }
+    let Some(next) = on_disk().find(|j| j.is_queued()) else {
+        return;
+    };
+    let run = lock(&next.queued).take();
+    drop(jobs);
+    if let Some(Launch(run)) = run {
+        std::thread::spawn(run);
+    }
+}
+
+/// The local source path of a local copy's request.
+fn local_source_of(r: &SubmitJobRequest) -> Option<PathBuf> {
+    let s = r.local_source.trim();
+    (!s.is_empty())
+        .then(|| std::fs::canonicalize(s).ok())
+        .flatten()
+}
+
+/// Which disk `dest` is on, as far as can be told: the volume on Windows,
+/// the device on Unix, from the nearest folder that exists.
+fn disk_of(dest: &Path) -> String {
+    let mut p = dest;
+    while !p.exists() {
+        match p.parent() {
+            Some(parent) => p = parent,
+            None => break,
+        }
+    }
+    #[cfg(windows)]
+    if let Some(v) = gannet_sys::direct::volume_of(p) {
+        return v.to_lowercase();
+    }
+    #[cfg(unix)]
+    if let Ok(m) = std::fs::metadata(p) {
+        return format!("dev:{}", std::os::unix::fs::MetadataExt::dev(&m));
+    }
+    p.components()
+        .next()
+        .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
+        .unwrap_or_default()
+}
+
+impl AgentService {
+    /// Stop: cancel the running jobs and wait (at most `wait`) for them to
+    /// end. Their journals keep what was done; they write no report, so
+    /// the next start sees them as interrupted and continues those that
+    /// allow it. Returns how many jobs were still running.
+    pub fn shutdown(&self, wait: Duration) -> usize {
+        self.inner.stopping.store(true, Ordering::Relaxed);
+        let running: Vec<Arc<Job>> = lock(&self.inner.jobs)
+            .values()
+            .filter(|j| j.is_running())
+            .cloned()
+            .collect();
+        // Queued copies never start now; with no report they stay
+        // interrupted, and the next start continues them in turn.
+        for j in &running {
+            if lock(&j.queued).take().is_some() {
+                *lock(&j.outcome) = Some(Outcome::Cancelled);
+            }
+        }
+        for j in &running {
+            j.progress.cancel();
+        }
+        let deadline = Instant::now() + wait;
+        while running.iter().any(|j| j.is_running()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        running.len()
+    }
+
+    /// Start again the copies an earlier run of the agent was doing when it
+    /// stopped, unless they were submitted without auto-resume. Returns the
+    /// new job IDs; copies that cannot start are logged and left listed as
+    /// interrupted.
+    pub fn resume_interrupted(&self) -> Vec<u64> {
+        let candidates: Vec<(u64, JobStart)> = lock(&self.inner.history)
+            .iter()
+            .filter_map(|(id, past)| Some((*id, past.resume.clone()?)))
+            .filter(|(_, start)| start.auto_resume && !start.request.is_empty())
+            .collect();
+        let mut started = Vec::new();
+        for (old_id, start) in candidates {
+            let request = unhex(&start.request)
+                .and_then(|b| <SubmitJobRequest as prost::Message>::decode(b.as_slice()).ok());
+            let Some(request) = request else {
+                eprintln!("cannot read the request of interrupted job {old_id}; not resuming it");
+                continue;
+            };
+            match self.start_job(request) {
+                Ok(id) => {
+                    eprintln!(
+                        "resuming {} -> {} (was job {old_id}) as job {id}",
+                        start.source(),
+                        start.dest
+                    );
+                    lock(&self.inner.history).remove(&old_id);
+                    started.push(id);
+                }
+                Err(e) => eprintln!(
+                    "cannot resume {} -> {}: {}",
+                    start.source(),
+                    start.dest,
+                    e.message()
+                ),
+            }
+        }
+        started
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+/// Conflict decisions of a copy (path → policy name), saved by
+/// `ResolveConflicts`. A missing or unreadable file means none.
+fn load_decisions(path: &Path) -> BTreeMap<String, String> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+fn save_decisions(path: &Path, d: &BTreeMap<String, String>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let json = serde_json::to_vec_pretty(d).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json)?;
+    std::fs::rename(&tmp, path)
+}
+
+#[tonic::async_trait]
+impl Agent for AgentService {
+    async fn submit_job(&self, req: Request<SubmitJobRequest>) -> Result<Response<JobRef>, Status> {
+        let id = self.start_job(req.into_inner())?;
+        Ok(Response::new(JobRef { id }))
+    }
+
+    async fn resolve_conflicts(
+        &self,
+        req: Request<ResolveConflictsRequest>,
+    ) -> Result<Response<JobRef>, Status> {
+        let r = req.into_inner();
+        // A job of this run, or of an earlier one (its report lists the
+        // conflicts, its start record holds the request).
+        let (key, request, conflicts) = match self.job(r.job) {
+            Ok(job) => {
+                let conflicts = match lock(&job.outcome).clone() {
+                    None => return Err(Status::failed_precondition("the job is still running")),
+                    Some(Outcome::Done(rep)) => rep.conflicts,
+                    Some(_) => Vec::new(),
+                };
+                (job.key.clone(), job.request.clone(), conflicts)
+            }
+            Err(e) => {
+                let history = lock(&self.inner.history);
+                let past = history.get(&r.job).ok_or(e)?;
+                let request = past.request().ok_or_else(|| {
+                    Status::failed_precondition(format!(
+                        "job {} was started by an older agent; copy it again to decide its conflicts",
+                        r.job
+                    ))
+                })?;
+                (past.key.clone(), request, past.status.conflicts.clone())
+            }
+        };
+        let decision = match ApiConflict::try_from(r.decision) {
+            Ok(ApiConflict::Overwrite) => ConflictPolicy::Overwrite,
+            Ok(ApiConflict::Skip) => ConflictPolicy::Skip,
+            Ok(ApiConflict::Rename) => ConflictPolicy::Rename,
+            _ => {
+                return Err(Status::invalid_argument(
+                    "the decision must be overwrite, skip or rename",
+                ));
+            }
+        };
+        let paths = if r.paths.is_empty() {
+            conflicts
+        } else {
+            for p in &r.paths {
+                if !conflicts.contains(p) {
+                    return Err(Status::invalid_argument(format!(
+                        "{p} is not a conflict of job {}",
+                        r.job
+                    )));
+                }
+            }
+            r.paths
+        };
+        if paths.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "job {} has no conflicts to resolve",
+                r.job
+            )));
+        }
+        let file = self.decisions_path(&key);
+        let mut decisions = load_decisions(&file);
+        for p in paths {
+            decisions.insert(p, decision.name().to_string());
+        }
+        save_decisions(&file, &decisions)
+            .map_err(|e| Status::internal(format!("cannot save decisions: {e}")))?;
+        let id = self.start_job(request)?;
+        Ok(Response::new(JobRef { id }))
+    }
+
+    type WatchJobStream = ReceiverStream<Result<JobStatus, Status>>;
+
+    async fn watch_job(
+        &self,
+        req: Request<JobRef>,
+    ) -> Result<Response<Self::WatchJobStream>, Status> {
+        let id = req.into_inner().id;
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let job = match self.job(id) {
+            Ok(job) => job,
+            // An earlier run's job has only its final state.
+            Err(e) => {
+                let status = lock(&self.inner.history)
+                    .get(&id)
+                    .map(|p| p.status.clone())
+                    .ok_or(e)?;
+                let _ = tx.try_send(Ok(status));
+                return Ok(Response::new(ReceiverStream::new(rx)));
+            }
+        };
+        tokio::spawn(async move {
+            loop {
+                // Read the state before the snapshot, so the last one sent is
+                // taken after the job ended.
+                let running = job.is_running();
+                let status = job.status();
+                if running {
+                    // A reader that has not taken the last snapshots misses
+                    // this one; the copy never waits for a watcher.
+                    match tx.try_send(Ok(status)) {
+                        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                        // The client went away: the watch ends, not the job.
+                        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+                    }
+                } else {
+                    // The final state always arrives: wait for room.
+                    let _ = tx.send(Ok(status)).await;
+                    return;
+                }
+                tokio::time::sleep(WATCH_INTERVAL).await;
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn list_jobs(
+        &self,
+        _req: Request<ListJobsRequest>,
+    ) -> Result<Response<ListJobsResponse>, Status> {
+        let mut jobs: Vec<JobStatus> = lock(&self.inner.history)
+            .values()
+            .map(|p| p.status.clone())
+            .collect();
+        jobs.extend(lock(&self.inner.jobs).values().map(|j| j.status()));
+        let skip = jobs.len().saturating_sub(KEEP_JOBS);
+        jobs.drain(..skip);
+        Ok(Response::new(ListJobsResponse { jobs }))
+    }
+
+    async fn cancel_job(
+        &self,
+        req: Request<JobRef>,
+    ) -> Result<Response<CancelJobResponse>, Status> {
+        let job = self.job(req.into_inner().id)?;
+        job.note("info", "Cancel asked");
+        if !self.unqueue(&job, Outcome::Cancelled) {
+            job.progress.cancel();
+        }
+        Ok(Response::new(CancelJobResponse {}))
+    }
+
+    async fn list_job_files(
+        &self,
+        req: Request<gannet_api::v1::JobFilesRequest>,
+    ) -> Result<Response<gannet_api::v1::JobFiles>, Status> {
+        let r = req.into_inner();
+        let (key, status) = match self.job(r.job) {
+            Ok(job) => (job.key.clone(), job.status()),
+            Err(e) => {
+                let history = lock(&self.inner.history);
+                let past = history.get(&r.job).ok_or(e)?;
+                (past.key.clone(), past.status.clone())
+            }
+        };
+        let journal = self.inner.state_dir.join("jobs").join(format!("{key}.db"));
+        let files = tokio::task::spawn_blocking(move || job_files(&journal, &status, &r))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(files))
+    }
+
+    async fn pause_job(&self, req: Request<JobRef>) -> Result<Response<PauseJobResponse>, Status> {
+        self.pause_job(req.into_inner().id)?;
+        Ok(Response::new(PauseJobResponse {}))
+    }
+
+    async fn resume_job(&self, req: Request<JobRef>) -> Result<Response<JobRef>, Status> {
+        let id = self.resume_job(req.into_inner().id)?;
+        Ok(Response::new(JobRef { id }))
+    }
+
+    async fn get_agent_info(
+        &self,
+        _req: Request<GetAgentInfoRequest>,
+    ) -> Result<Response<AgentInfo>, Status> {
+        let i = &self.inner;
+        Ok(Response::new(AgentInfo {
+            version: gannet_core::VERSION.to_string(),
+            protocol_version: gannet_core::proto::PROTO_VERSION,
+            hostname: hostname(),
+            endpoint: i.endpoint.clone(),
+            state_dir: display_path(&i.state_dir),
+            settings_path: display_path(&i.settings_path),
+            listen: self.listen_addr(),
+            exports: self.exports_in_effect(),
+            uptime_ms: u64::try_from(i.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            service: i.service.clone(),
+            account: i.account.clone(),
+            log_path: i.log_path.as_deref().map(display_path).unwrap_or_default(),
+            device_name: self.device_name(),
+            device_words: i.identity.as_ref().map(|id| id.words()).unwrap_or_default(),
+            fingerprint: i
+                .identity
+                .as_ref()
+                .map(|id| id.fingerprint_hex())
+                .unwrap_or_default(),
+        }))
+    }
+
+    async fn get_settings(
+        &self,
+        _req: Request<GetSettingsRequest>,
+    ) -> Result<Response<AgentSettings>, Status> {
+        let mut settings = to_api(&lock(&self.inner.settings));
+        settings.note = ALLOWED_USERS_NOTE.to_string();
+        settings.allowed_users_in_effect = self.inner.access_in_effect.clone();
+        Ok(Response::new(settings))
+    }
+
+    async fn update_settings(
+        &self,
+        req: Request<AgentSettings>,
+    ) -> Result<Response<UpdateSettingsResponse>, Status> {
+        let r = req.into_inner();
+        // Each refusal names its field, so a client can show it there.
+        let name = gannet_api::identity::check_name(&r.device_name)
+            .map_err(|e| SettingField::DeviceName.refuse(e))?;
+        let listen = r.listen.trim().to_string();
+        if !listen.is_empty() {
+            settings::check_listen(&listen)
+                .map_err(|e| SettingField::Listen.refuse(e.to_string()))?;
+        }
+        let mut exports = BTreeMap::new();
+        let mut audiences = BTreeMap::new();
+        let (old_exports, old_audiences) = {
+            let current = lock(&self.inner.settings);
+            (current.exports.clone(), current.audiences.clone())
+        };
+        for (i, e) in r.exports.into_iter().enumerate() {
+            let field = SettingField::Export(i);
+            let path = PathBuf::from(e.path);
+            settings::check_export(&e.name, &path).map_err(|e| field.refuse(e.to_string()))?;
+            let audience =
+                match ExportAudience::try_from(e.audience).unwrap_or(ExportAudience::Unspecified) {
+                    // Unchanged; a new export is for trusted devices only.
+                    ExportAudience::Unspecified if old_exports.contains_key(&e.name) => {
+                        old_audiences.get(&e.name).cloned()
+                    }
+                    ExportAudience::Unspecified | ExportAudience::ExportTrusted => {
+                        Some(AudienceSetting::Group(AudienceGroup::Trusted))
+                    }
+                    ExportAudience::ExportAnyone => None,
+                    ExportAudience::ExportDevices => {
+                        let mut list = Vec::new();
+                        for fp in &e.devices {
+                            let fp = fp.trim().to_lowercase();
+                            if gannet_api::identity::parse_fingerprint(&fp).is_none() {
+                                return Err(field.refuse(format!(
+                                    "export {}: {fp:?} is not a device fingerprint",
+                                    e.name
+                                )));
+                            }
+                            list.push(fp);
+                        }
+                        Some(AudienceSetting::Devices(list))
+                    }
+                };
+            if let Some(a) = audience {
+                audiences.insert(e.name.clone(), a);
+            }
+            if exports.insert(e.name.clone(), path).is_some() {
+                return Err(field.refuse(format!("export name {:?} is used twice", e.name)));
+            }
+        }
+        let resolved = settings::resolve_exports(&exports)
+            .map_err(|e| Status::invalid_argument(e.to_string()))?;
+        let mut allowed_users = Vec::new();
+        for (i, user) in r.allowed_users.iter().enumerate() {
+            let user = user.trim();
+            if user.is_empty() {
+                continue;
+            }
+            gannet_api::Access::check_entry(user)
+                .map_err(|e| SettingField::AllowedUser(i).refuse(e.to_string()))?;
+            allowed_users.push(user.to_string());
+        }
+
+        let previous_listen = lock(&self.inner.settings).listen.clone();
+        let saved = {
+            let mut current = lock(&self.inner.settings);
+            let next = Settings {
+                name: (!name.is_empty()).then_some(name),
+                listen: (!listen.is_empty()).then(|| listen.clone()),
+                visible: current.visible,
+                exports,
+                audiences,
+                allowed_users,
+                receive_folder: (!r.receive_folder.trim().is_empty())
+                    .then(|| PathBuf::from(r.receive_folder.trim())),
+                ask_receive_folder: r.ask_receive_folder,
+            };
+            next.save(&self.inner.settings_path)
+                .map_err(|e| Status::internal(e.to_string()))?;
+            *current = next.clone();
+            next
+        };
+
+        let mut notes = Vec::new();
+        let mut restart_needed = false;
+        if saved.allowed_users != self.inner.allowed_at_start {
+            restart_needed = true;
+            notes.push("allowed_users takes effect when the agent restarts.".to_string());
+        }
+        match &self.inner.sender {
+            Some(sender) if !self.inner.exports_from_cli => {
+                sender.set_audiences(settings::resolve_audiences(
+                    &saved.exports,
+                    &saved.audiences,
+                ));
+                sender.set_exports(resolved.into_iter().collect::<HashMap<_, _>>());
+                notes.push("Exports apply now.".to_string());
+            }
+            Some(_) => {
+                restart_needed = true;
+                notes.push(
+                    "This run uses the exports given with --export; the saved ones apply \
+                     after a restart without --export."
+                        .to_string(),
+                );
+            }
+            None if !saved.exports.is_empty() || !listen.is_empty() => {
+                restart_needed = true;
+                notes.push(
+                    "This agent was started without a sender; restart it to share the exports."
+                        .to_string(),
+                );
+            }
+            None => {}
+        }
+        // The listen address applies at once: start, move or stop listening.
+        if self.inner.sender.is_some() {
+            let now = self.listen_addr();
+            if listen.is_empty() {
+                if !now.is_empty() {
+                    self.stop_listening();
+                    notes.push("This PC stopped listening; it only receives now.".to_string());
+                }
+            } else if saved.visible == Some(false) {
+                notes.push(format!(
+                    "This PC is not visible; it listens on {listen} when you make it visible."
+                ));
+            } else if now.is_empty()
+                || (previous_listen.as_deref() != Some(listen.as_str()) && now != listen)
+            {
+                self.stop_listening();
+                match self.start_listening(&listen) {
+                    Ok(bound) => notes.push(format!("This PC listens on {bound} now.")),
+                    Err(why) => notes.push(format!("Couldn't listen on {listen}: {why}.")),
+                }
+            }
+        }
+        // A new name shows on the network at once.
+        self.name_changed();
+        if let Some(why) = self.announce() {
+            notes.push(format!("This PC could not announce its new name: {why}."));
+        }
+        Ok(Response::new(UpdateSettingsResponse {
+            settings: Some(to_api(&saved)),
+            exports_in_effect: self.exports_in_effect(),
+            restart_needed,
+            message: notes.join(" "),
+        }))
+    }
+
+    async fn set_visible(&self, req: Request<Visibility>) -> Result<Response<Visibility>, Status> {
+        let visible = req.into_inner().visible;
+        if self.inner.sender.is_none() {
+            return Err(Status::failed_precondition("this agent has no sender"));
+        }
+        let mut next = lock(&self.inner.settings).clone();
+        if visible {
+            if self.listen_addr().is_empty() {
+                let addr = next
+                    .listen
+                    .clone()
+                    .unwrap_or_else(|| DEFAULT_LISTEN.to_owned());
+                self.start_listening(&addr).map_err(|why| {
+                    Status::unavailable(format!("cannot listen on {addr}: {why}"))
+                })?;
+                next.listen = Some(addr);
+            }
+            next.visible = None;
+        } else {
+            self.stop_listening();
+            next.visible = Some(false);
+        }
+        next.save(&self.inner.settings_path)
+            .map_err(|e| Status::internal(e.to_string()))?;
+        *lock(&self.inner.settings) = next;
+        Ok(Response::new(Visibility {
+            visible: !self.listen_addr().is_empty(),
+            listen: self.listen_addr(),
+        }))
+    }
+
+    async fn list_devices(
+        &self,
+        _req: Request<ListDevicesRequest>,
+    ) -> Result<Response<DeviceList>, Status> {
+        Ok(Response::new(self.device_list()?))
+    }
+
+    async fn add_device(
+        &self,
+        req: Request<DeviceAddress>,
+    ) -> Result<Response<DeviceList>, Status> {
+        let Some(discovery) = &self.inner.discovery else {
+            return Err(Status::failed_precondition(
+                "this agent does not keep devices",
+            ));
+        };
+        discovery
+            .add(&req.into_inner().address)
+            .map_err(Status::invalid_argument)?;
+        Ok(Response::new(self.device_list()?))
+    }
+
+    async fn remove_device(
+        &self,
+        req: Request<DeviceAddress>,
+    ) -> Result<Response<DeviceList>, Status> {
+        let Some(discovery) = &self.inner.discovery else {
+            return Err(Status::failed_precondition(
+                "this agent does not keep devices",
+            ));
+        };
+        discovery
+            .remove(&req.into_inner().address)
+            .map_err(Status::internal)?;
+        Ok(Response::new(self.device_list()?))
+    }
+
+    async fn list_trusted(
+        &self,
+        _: Request<ListTrustedRequest>,
+    ) -> Result<Response<TrustedList>, Status> {
+        Ok(Response::new(self.trusted_list()))
+    }
+
+    async fn untrust(&self, req: Request<DeviceRef>) -> Result<Response<TrustedList>, Status> {
+        let fp = parse_fp(&req.into_inner().fingerprint)?;
+        if !self
+            .trust()?
+            .remove(&fp)
+            .map_err(|e| Status::internal(e.to_string()))?
+        {
+            return Err(Status::not_found("this PC does not trust that device"));
+        }
+        Ok(Response::new(self.trusted_list()))
+    }
+
+    async fn start_pairing(
+        &self,
+        req: Request<PairTarget>,
+    ) -> Result<Response<ApiPairing>, Status> {
+        let r = req.into_inner();
+        let trust = self.trust()?;
+        let expect = match r.fingerprint.trim() {
+            "" => None,
+            fp => Some(parse_fp(fp)?),
+        };
+        let addr = resolve(r.address.trim()).map_err(Status::invalid_argument)?;
+        Ok(Response::new(to_api_pairing(
+            trust.start_pairing(addr, expect),
+        )))
+    }
+
+    async fn set_trusted_ask(
+        &self,
+        req: Request<gannet_api::v1::TrustedAsk>,
+    ) -> Result<Response<TrustedList>, Status> {
+        let r = req.into_inner();
+        let fp = parse_fp(&r.fingerprint)?;
+        if !self
+            .trust()?
+            .set_ask(&fp, r.ask)
+            .map_err(|e| Status::internal(e.to_string()))?
+        {
+            return Err(Status::not_found("this PC does not trust that device"));
+        }
+        Ok(Response::new(self.trusted_list()))
+    }
+
+    async fn list_pairings(
+        &self,
+        _: Request<ListPairingsRequest>,
+    ) -> Result<Response<PairingList>, Status> {
+        Ok(Response::new(self.pairing_list()))
+    }
+
+    async fn answer_pairing(
+        &self,
+        req: Request<PairingAnswer>,
+    ) -> Result<Response<PairingList>, Status> {
+        let r = req.into_inner();
+        let fp = parse_fp(&r.fingerprint)?;
+        if !self.trust()?.answer(&fp, r.accept) {
+            return Err(Status::not_found(
+                "no request to pair from that device (it may have run out)",
+            ));
+        }
+        Ok(Response::new(self.pairing_list()))
+    }
+
+    async fn send_drop(&self, req: Request<SendDropRequest>) -> Result<Response<SentDrop>, Status> {
+        let r = req.into_inner();
+        let drops = self.drops()?;
+        let expect = match r.fingerprint.trim() {
+            "" => None,
+            fp => Some(parse_fp(fp)?),
+        };
+        let addr = resolve(r.address.trim()).map_err(Status::invalid_argument)?;
+        let listen = self.listen_addr();
+        let Some(port) = listen.parse::<SocketAddr>().ok().map(|a| a.port()) else {
+            return Err(Status::failed_precondition(
+                "make this PC visible first: the other PC copies the files from it",
+            ));
+        };
+        let path = PathBuf::from(r.path.trim());
+        if !path.is_absolute() {
+            return Err(Status::invalid_argument(
+                "the path must be absolute, on the agent's machine",
+            ));
+        }
+        // The name this PC knows the other one by, for the list.
+        let peer_name = expect
+            .and_then(|fp| {
+                let hex = gannet_api::identity::fingerprint_hex(&fp);
+                self.device_list()
+                    .ok()?
+                    .devices
+                    .into_iter()
+                    .find(|d| d.fingerprint == hex)
+                    .map(|d| d.name)
+            })
+            .unwrap_or_else(|| r.address.trim().to_owned());
+        let sent = drops
+            .send(&path, addr, expect, &peer_name, port)
+            .map_err(Status::invalid_argument)?;
+        Ok(Response::new(to_api_sent(sent)))
+    }
+
+    async fn list_drops(&self, _: Request<ListDropsRequest>) -> Result<Response<DropList>, Status> {
+        Ok(Response::new(self.drop_list()))
+    }
+
+    async fn cancel_drop(&self, req: Request<DropRef>) -> Result<Response<DropList>, Status> {
+        if !self.drops()?.cancel(&req.into_inner().token) {
+            return Err(Status::not_found("no such drop in progress"));
+        }
+        Ok(Response::new(self.drop_list()))
+    }
+
+    async fn accept_offer(
+        &self,
+        req: Request<AcceptOfferRequest>,
+    ) -> Result<Response<JobRef>, Status> {
+        let r = req.into_inner();
+        let dest = (!r.dest.trim().is_empty()).then(|| PathBuf::from(r.dest.trim()));
+        let id = self.accept(r.id, dest)?;
+        Ok(Response::new(JobRef { id }))
+    }
+
+    async fn decline_offer(&self, req: Request<OfferRef>) -> Result<Response<DropList>, Status> {
+        let id = req.into_inner().id;
+        if !self.drops()?.decline(id) {
+            return Err(Status::not_found(format!("no offer {id} waiting")));
+        }
+        Ok(Response::new(self.drop_list()))
+    }
+
+    async fn get_job_report(&self, req: Request<JobRef>) -> Result<Response<ApiJobReport>, Status> {
+        let id = req.into_inner().id;
+        let path = match self.job(id) {
+            Ok(job) if job.is_running() => {
+                return Err(Status::failed_precondition(format!(
+                    "job {id} is still running; its report is written when it ends"
+                )));
+            }
+            Ok(job) => lock(&job.report_path).clone().map(PathBuf::from),
+            Err(e) => {
+                let history = lock(&self.inner.history);
+                let past = history.get(&id).ok_or(e)?;
+                past.report.clone()
+            }
+        };
+        let path = path.ok_or_else(|| Status::not_found(format!("job {id} has no report")))?;
+        let json = std::fs::read_to_string(&path)
+            .map_err(|e| Status::not_found(format!("cannot read {}: {e}", path.display())))?;
+        Ok(Response::new(ApiJobReport {
+            job: id,
+            path: display_path(&path),
+            json,
+        }))
+    }
+
+    async fn list_peer_exports(
+        &self,
+        req: Request<gannet_api::v1::PeerRef>,
+    ) -> Result<Response<gannet_api::v1::PeerExports>, Status> {
+        let from = req.into_inner().from;
+        let addr = resolve(&from).map_err(Status::invalid_argument)?;
+        let cfg = self.browse_config();
+        let names = tokio::task::spawn_blocking(move || {
+            gannet_core::receiver::browse::list_exports(addr, &cfg)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e| browse_status(&from, &e))?;
+        Ok(Response::new(gannet_api::v1::PeerExports { names }))
+    }
+
+    async fn list_peer_dir(
+        &self,
+        req: Request<gannet_api::v1::PeerDirRequest>,
+    ) -> Result<Response<gannet_api::v1::PeerDir>, Status> {
+        let r = req.into_inner();
+        let addr = resolve(&r.from).map_err(Status::invalid_argument)?;
+        let path = r.path.trim_matches('/').to_owned();
+        if !path.is_empty() {
+            gannet_core::scan::validate_rel_path(&path).map_err(|p| {
+                Status::invalid_argument(format!("{path:?} is not a valid folder path: {p:?}"))
+            })?;
+        }
+        let root = r.root.clone();
+        let cfg = self.browse_config();
+        let listing = tokio::task::spawn_blocking(move || {
+            let path = (!path.is_empty()).then_some(path);
+            gannet_core::receiver::browse::list_dir(addr, &cfg, &root, path.as_deref())
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        .map_err(|e| browse_status(&r.from, &e))?;
+        Ok(Response::new(gannet_api::v1::PeerDir {
+            entries: listing
+                .entries
+                .into_iter()
+                .map(|e| gannet_api::v1::PeerDirEntry {
+                    name: e.name,
+                    dir: e.dir,
+                    size: e.size,
+                    mtime: e.mtime,
+                })
+                .collect(),
+            truncated: listing.truncated,
+        }))
+    }
+}
+
+/// A failed browse: the sender could not be reached, refused, or is too old.
+fn browse_status(from: &str, e: &gannet_core::error::Error) -> Status {
+    match e {
+        gannet_core::error::Error::Network(msg)
+            if msg.contains("not exported") || msg.contains("cannot list") =>
+        {
+            Status::not_found(msg.clone())
+        }
+        gannet_core::error::Error::Network(msg) if msg.contains("browsing needs") => {
+            Status::failed_precondition(msg.clone())
+        }
+        other => Status::unavailable(format!("cannot reach the sender {from}: {other}")),
+    }
+}
+
+fn to_api(s: &Settings) -> AgentSettings {
+    AgentSettings {
+        listen: s.listen.clone().unwrap_or_default(),
+        exports: s
+            .exports
+            .iter()
+            .map(|(name, path)| {
+                let (audience, devices) = api_audience(s.audiences.get(name));
+                Export {
+                    name: name.clone(),
+                    path: display_path(path),
+                    audience,
+                    devices,
+                }
+            })
+            .collect(),
+        allowed_users: s.allowed_users.clone(),
+        device_name: s.name.clone().unwrap_or_default(),
+        receive_folder: s
+            .receive_folder
+            .as_deref()
+            .map(display_path)
+            .unwrap_or_default(),
+        ask_receive_folder: s.ask_receive_folder,
+        ..Default::default()
+    }
+}
+
+/// An export's audience for the API (no entry: anyone).
+fn api_audience(a: Option<&AudienceSetting>) -> (i32, Vec<String>) {
+    match a {
+        None | Some(AudienceSetting::Group(AudienceGroup::Anyone)) => {
+            (ExportAudience::ExportAnyone as i32, Vec::new())
+        }
+        Some(AudienceSetting::Group(AudienceGroup::Trusted)) => {
+            (ExportAudience::ExportTrusted as i32, Vec::new())
+        }
+        Some(AudienceSetting::Devices(list)) => {
+            (ExportAudience::ExportDevices as i32, list.clone())
+        }
+    }
+}
+
+fn to_api_pairing(p: crate::trust::Pairing) -> ApiPairing {
+    let (state, detail) = match p.state {
+        PairState::Waiting => (PairingState::PairingWaiting, String::new()),
+        PairState::Accepted => (PairingState::PairingAccepted, String::new()),
+        PairState::Declined(why) => (PairingState::PairingDeclined, why),
+        PairState::Failed(why) => (PairingState::PairingFailed, why),
+    };
+    ApiPairing {
+        id: p.id,
+        incoming: p.incoming,
+        name: p.name,
+        words: p
+            .fingerprint
+            .map(|fp| gannet_api::identity::words(&fp))
+            .unwrap_or_default(),
+        fingerprint: p
+            .fingerprint
+            .map(|fp| gannet_api::identity::fingerprint_hex(&fp))
+            .unwrap_or_default(),
+        code: p.code,
+        state: state as i32,
+        detail,
+        address: p.address,
+    }
+}
+
+fn to_api_sent(d: crate::drops::Sent) -> SentDrop {
+    let (state, detail) = match d.state {
+        SentState::Preparing => (DropState::DropPreparing, String::new()),
+        SentState::Offered => (DropState::DropOffered, String::new()),
+        SentState::Copying => (DropState::DropCopying, String::new()),
+        SentState::Done => (DropState::DropDone, String::new()),
+        SentState::Declined => (DropState::DropDeclined, String::new()),
+        SentState::Failed(why) => (DropState::DropFailed, why),
+        SentState::Cancelled => (DropState::DropCancelled, String::new()),
+        SentState::Expired => (DropState::DropExpired, String::new()),
+    };
+    SentDrop {
+        token: d.token,
+        path: display_path(&d.path),
+        item: d.item,
+        dir: d.dir,
+        files: d.files,
+        bytes: d.bytes,
+        device_name: d.peer_name,
+        fingerprint: d
+            .peer
+            .map(|fp| gannet_api::identity::fingerprint_hex(&fp))
+            .unwrap_or_default(),
+        address: d.address,
+        state: state as i32,
+        detail,
+        created_unix: d.created_unix,
+    }
+}
+
+/// A PC's name as a folder name: characters Windows refuses become `_`.
+fn folder_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_control() || r#"<>:"/\|?*"#.contains(c) {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim().trim_end_matches('.').trim().to_owned();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "unnamed PC".into()
+    } else {
+        cleaned
+    }
+}
+
+/// A fingerprint from a client.
+fn parse_fp(hex: &str) -> Result<[u8; 32], Status> {
+    gannet_api::identity::parse_fingerprint(hex.trim())
+        .ok_or_else(|| Status::invalid_argument(format!("{hex:?} is not a device fingerprint")))
+}
+
+/// A path as people write it (no `\\?\` prefix from canonicalization).
+fn display_path(p: &Path) -> String {
+    let s = p.display().to_string();
+    s.strip_prefix(r"\\?\").map_or(s.clone(), str::to_string)
+}
+
+/// The account this process runs as, for people: `DOMAIN\name`, `SYSTEM`
+/// or a Unix user name. Empty when it cannot be told.
+fn current_account() -> String {
+    let env = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
+    #[cfg(windows)]
+    {
+        // A SYSTEM service's environment names the machine account.
+        if gannet_sys::access::current_user().is_ok_and(|sid| sid == "S-1-5-18") {
+            return "SYSTEM".into();
+        }
+        match (env("USERDOMAIN"), env("USERNAME")) {
+            (Some(d), Some(u)) => format!("{d}\\{u}"),
+            (None, Some(u)) => u,
+            _ => String::new(),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        env("USER").or_else(|| env("LOGNAME")).unwrap_or_default()
+    }
+}
+
+/// This machine's name.
+fn hostname() -> String {
+    let env = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
+    env("COMPUTERNAME")
+        .or_else(|| env("HOSTNAME"))
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".into())
+}
+
+/// The core filter for an API one; patterns are checked here so that a
+/// bad one is refused before the job starts.
+fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
+    let globs = |v: Vec<String>| -> Result<Vec<Glob>, String> {
+        v.iter()
+            .map(|p| Glob::new(p).map_err(|e| e.to_string()))
+            .collect()
+    };
+    let frames = match (f.frame_first, f.frame_last) {
+        (None, None) => None,
+        (a, b) => {
+            let r = FrameRange {
+                first: a.unwrap_or(0),
+                last: b.unwrap_or(u64::MAX),
+            };
+            if r.first > r.last {
+                return Err("frame range: first frame is after the last".into());
+            }
+            Some(r)
+        }
+    };
+    Ok(Filter {
+        include: globs(f.include)?,
+        exclude: globs(f.exclude)?,
+        frames,
+        min_size: f.min_size,
+        max_size: f.max_size,
+        newer_than: f.newer_than,
+        older_than: f.older_than,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_job(
+    job: &Job,
+    key: Option<Arc<LocalKey>>,
+    expect: Option<[u8; 32]>,
+    from: &str,
+    root: String,
+    sub: String,
+    dest: &Path,
+    journal_path: &Path,
+    streams: usize,
+    filter: Filter,
+    decisions_path: &Path,
+) -> Outcome {
+    let run = || -> Result<ReceiveReport, String> {
+        let addr = resolve(from)?;
+        std::fs::create_dir_all(dest)
+            .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+        if let Some(dir) = journal_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
+        }
+        let mut journal = SqliteJournal::open(journal_path).map_err(|e| e.to_string())?;
+        let remote = Remote {
+            addr,
+            root,
+            sub_path: (!sub.is_empty()).then_some(sub),
+        };
+        let network_dest = gannet_core::sender::is_network_path(dest);
+        let cfg = ReceiveConfig {
+            progress: Some(Arc::clone(&job.progress)),
+            streams,
+            filter,
+            on_conflict: job.on_conflict,
+            compare: if job.request.compare_hash {
+                Compare::Hash
+            } else {
+                Compare::Metadata
+            },
+            decisions: load_decisions(decisions_path)
+                .into_iter()
+                .filter_map(|(path, p)| Some((path, p.parse().ok()?)))
+                .collect(),
+            metadata: MetaOptions {
+                created: job.request.keep_created,
+                attributes: job.request.keep_attributes,
+            },
+            read_back: job.request.verify_read_back,
+            key: key.clone(),
+            // A share as destination: each file writes one block at a
+            // time, so start with more files in flight (measured over
+            // 2.5GbE: 192 MB/s with 2 streams, 267 with 8).
+            // A local copy, or a share as destination: small files spend
+            // their time waiting on the file system, so start with more
+            // in flight.
+            start_streams: if network_dest || expect.is_some() {
+                8
+            } else {
+                2
+            },
+            // Each resume point flushes the file; over a share that stalls
+            // the writes (a 2 GiB file: 165 MB/s with a point every 256
+            // MiB, 232 without). On a share, a crash costs at most 2 GiB.
+            checkpoint_every: if network_dest { 2 << 30 } else { 256 << 20 },
+            expect: expect
+                .or_else(|| {
+                    gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint)
+                })
+                .map_or(
+                    gannet_core::auth::Expect::Anyone,
+                    gannet_core::auth::Expect::Device,
+                ),
+            ..Default::default()
+        };
+        receive(
+            &remote,
+            &mut journal,
+            &mut StdFs::new(dest),
+            &DirectSink::new(dest, WRITE_BLOCK),
+            &cfg,
+        )
+        .map_err(|e| match e {
+            gannet_core::Error::Cancelled => "cancelled".to_string(),
+            e => e.to_string(),
+        })
+    };
+    match run() {
+        Ok(report) => Outcome::Done(report),
+        Err(_) if job.progress.is_cancelled() => Outcome::Cancelled,
+        Err(e) => Outcome::Failed(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_copy_same_journal() {
+        let a = journal_key("h:1", "scans", "reel1", "/d");
+        assert_eq!(a, journal_key("h:1", "scans", "reel1", "/d"));
+        assert_ne!(a, journal_key("h:1", "scans", "reel2", "/d"));
+        assert_ne!(a, journal_key("h:1", "scans", "", "/d"));
+        assert_eq!(a.len(), 32);
+    }
+}

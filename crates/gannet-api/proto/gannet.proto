@@ -1,0 +1,695 @@
+// Local control API of the gannet agent. Spoken over a named pipe (Windows)
+// or a Unix domain socket (Linux, macOS); never over TCP.
+syntax = "proto3";
+
+package gannet.v1;
+
+service Agent {
+  // Start a copy job. A job with the same source and destination resumes
+  // from its journal.
+  rpc SubmitJob(SubmitJobRequest) returns (JobRef);
+  // Progress snapshots (at most about 10 per second) until the job ends; the
+  // final state is always sent. A slow reader misses intermediate snapshots
+  // and never slows the job. Closing the stream does not affect the job.
+  rpc WatchJob(JobRef) returns (stream JobStatus);
+  // The agent's jobs, newest 200: this run's and, from the reports in its
+  // state directory, earlier runs' (ended or interrupted).
+  rpc ListJobs(ListJobsRequest) returns (ListJobsResponse);
+  // Ask a job to stop. Unfinished files are fetched by the next run.
+  rpc CancelJob(JobRef) returns (CancelJobResponse);
+  // Pause a job: a running one stops and keeps its journal, a queued one
+  // leaves the queue. It is listed as paused and never resumes by itself.
+  rpc PauseJob(JobRef) returns (PauseJobResponse);
+  // Run an ended job again (paused, cancelled, failed, interrupted, or done
+  // with failures), fetching only what is not verified yet. The old entry
+  // leaves the list. Returns the new job.
+  rpc ResumeJob(JobRef) returns (JobRef);
+  // A job's files and their state, from its journal (a page at a time).
+  rpc ListJobFiles(JobFilesRequest) returns (JobFiles);
+  // Decide conflicts an ended job listed (policy ASK) and run the same copy
+  // again with those decisions. Returns the new job.
+  rpc ResolveConflicts(ResolveConflictsRequest) returns (JobRef);
+  // What this agent is and how it runs.
+  rpc GetAgentInfo(GetAgentInfoRequest) returns (AgentInfo);
+  // The settings file's contents.
+  rpc GetSettings(GetSettingsRequest) returns (AgentSettings);
+  // Validate and save exports and listen address. New exports apply at once
+  // to a running sender; a listen change says when a restart is needed. A
+  // refused value comes back as INVALID_ARGUMENT whose metadata
+  // "gannet-setting" names it: "listen", "export/N", "allowed_user/N" or "device_name".
+  rpc UpdateSettings(AgentSettings) returns (UpdateSettingsResponse);
+  // The JSON report file of an ended job.
+  rpc GetJobReport(JobRef) returns (JobReport);
+  // Ask a sender which folders it exports (the sender needs protocol 6).
+  rpc ListPeerExports(PeerRef) returns (PeerExports);
+  // List one folder of a sender's export (the sender needs protocol 6).
+  rpc ListPeerDir(PeerDirRequest) returns (PeerDir);
+  // The devices this agent knows: found on the network (mDNS, one subnet)
+  // and added by address.
+  rpc ListDevices(ListDevicesRequest) returns (DeviceList);
+  // Add a device by "host:port" and remember it (another subnet, a VPN).
+  rpc AddDevice(DeviceAddress) returns (DeviceList);
+  // Forget a device added by address.
+  rpc RemoveDevice(DeviceAddress) returns (DeviceList);
+  // Make this PC visible (listen for receivers and announce itself, on the
+  // saved listen address or 0.0.0.0:7700) or not; kept across restarts.
+  // Copies already running carry on either way.
+  rpc SetVisible(Visibility) returns (Visibility);
+  // The devices this PC trusts (trusted.toml), by name.
+  rpc ListTrusted(ListTrustedRequest) returns (TrustedList);
+  // Stop trusting a device; it loses access to exports for trusted devices
+  // at once.
+  rpc Untrust(DeviceRef) returns (TrustedList);
+  // Ask another PC to pair, in the background; ListPairings shows the
+  // six-digit code and how it ends. The other PC needs protocol 7.
+  rpc StartPairing(PairTarget) returns (Pairing);
+  // Pairings in progress (incoming ones wait for AnswerPairing) and
+  // outgoing ones that ended in the last ten minutes.
+  rpc ListPairings(ListPairingsRequest) returns (PairingList);
+  // Accept or decline another PC's request to pair.
+  rpc AnswerPairing(PairingAnswer) returns (PairingList);
+  // Ask (or not) before taking what a trusted PC sends; by default what
+  // trusted PCs send lands in the receive folder without asking.
+  rpc SetTrustedAsk(TrustedAsk) returns (TrustedList);
+  // Send a file or folder to another PC: it becomes a drop (a one-time
+  // export only that PC may copy, for 24 hours) and the PC gets an offer.
+  // Both PCs must be visible and speak protocol 8. Returns at once;
+  // ListDrops shows how it goes.
+  rpc SendDrop(SendDropRequest) returns (SentDrop);
+  // Drops this PC sent and offers it got.
+  rpc ListDrops(ListDropsRequest) returns (DropList);
+  // Take back a drop this PC sent; a copy already running stops getting
+  // new files.
+  rpc CancelDrop(DropRef) returns (DropList);
+  // Accept an offer: copy it into `dest`, or into the receive folder.
+  rpc AcceptOffer(AcceptOfferRequest) returns (JobRef);
+  // Decline an offer; the sending PC hears of it.
+  rpc DeclineOffer(OfferRef) returns (DropList);
+}
+
+message SendDropRequest {
+  // The file or folder on this PC.
+  string path = 1;
+  // "host:port" of the PC to send to.
+  string address = 2;
+  // Its fingerprint (from ListDevices), so only that PC gets it; empty:
+  // whichever PC answers at the address.
+  string fingerprint = 3;
+}
+
+enum DropState {
+  DROP_STATE_UNSPECIFIED = 0;
+  // Counting the files.
+  DROP_PREPARING = 1;
+  // Offered; waiting for the other PC's user.
+  DROP_OFFERED = 2;
+  // The other PC is copying it.
+  DROP_COPYING = 3;
+  // Copied completely.
+  DROP_DONE = 4;
+  // The other PC's user declined.
+  DROP_DECLINED = 5;
+  // Could not be offered (detail says why).
+  DROP_FAILED = 6;
+  // Taken back on this PC.
+  DROP_CANCELLED = 7;
+  // Not copied within 24 hours.
+  DROP_EXPIRED = 8;
+}
+
+message SentDrop {
+  string token = 1;
+  // The file or folder sent.
+  string path = 2;
+  // Its name.
+  string item = 3;
+  bool dir = 4;
+  uint64 files = 5;
+  uint64 bytes = 6;
+  // The PC it went to: its name, fingerprint and address.
+  string device_name = 7;
+  string fingerprint = 8;
+  string address = 9;
+  DropState state = 10;
+  // Why it failed.
+  string detail = 11;
+  // Seconds since the Unix epoch.
+  uint64 created_unix = 12;
+}
+
+enum OfferState {
+  OFFER_STATE_UNSPECIFIED = 0;
+  // Waiting for this PC's user.
+  OFFER_WAITING = 1;
+  // Accepted: `job` copies it.
+  OFFER_ACCEPTED = 2;
+  // Declined.
+  OFFER_DECLINED = 3;
+}
+
+message IncomingOffer {
+  // Pass it to AcceptOffer or DeclineOffer.
+  uint64 id = 1;
+  // The sending PC: its name, two words and fingerprint.
+  string name = 2;
+  string words = 3;
+  string fingerprint = 4;
+  // What it sends.
+  string item = 5;
+  bool dir = 6;
+  uint64 files = 7;
+  uint64 bytes = 8;
+  // Where it is copied from, "ip:port".
+  string address = 9;
+  // Seconds since the Unix epoch.
+  uint64 received_unix = 10;
+  OfferState state = 11;
+  // The copy, once accepted.
+  uint64 job = 12;
+  // Where it goes (accepted), or would go by default.
+  string dest = 13;
+  // The sending PC is trusted.
+  bool trusted = 14;
+  // Why the last copy failed; the offer waits again and can be accepted
+  // once more (the copy resumes).
+  string error = 15;
+}
+
+message ListDropsRequest {}
+
+message DropList {
+  // Newest first.
+  repeated SentDrop sent = 1;
+  // Newest first.
+  repeated IncomingOffer offers = 2;
+}
+
+message DropRef {
+  string token = 1;
+}
+
+message OfferRef {
+  uint64 id = 1;
+}
+
+message AcceptOfferRequest {
+  uint64 id = 1;
+  // Where to put it; empty: the receive folder (an error when the settings
+  // say to ask every time).
+  string dest = 2;
+}
+
+message ListTrustedRequest {}
+
+message TrustedDevice {
+  // SHA-256 of its public key, lowercase hex.
+  string fingerprint = 1;
+  // The name it had when it was paired.
+  string name = 2;
+  // Its two words.
+  string words = 3;
+  // When it was paired, seconds since the Unix epoch.
+  uint64 since_unix = 4;
+  // Ask before taking what it sends.
+  bool ask_before_receiving = 5;
+}
+
+message TrustedAsk {
+  // Fingerprint, lowercase hex.
+  string fingerprint = 1;
+  bool ask = 2;
+}
+
+message TrustedList {
+  repeated TrustedDevice devices = 1;
+}
+
+message DeviceRef {
+  // Fingerprint, lowercase hex.
+  string fingerprint = 1;
+}
+
+message PairTarget {
+  // "host:port" of the other PC.
+  string address = 1;
+  // Its fingerprint, if known (from ListDevices): only that device is
+  // asked, and the code shows at once.
+  string fingerprint = 2;
+}
+
+enum PairingState {
+  PAIRING_STATE_UNSPECIFIED = 0;
+  // Waiting for a user's answer.
+  PAIRING_WAITING = 1;
+  // Both PCs trust each other.
+  PAIRING_ACCEPTED = 2;
+  // The other user said no, or nobody answered in time.
+  PAIRING_DECLINED = 3;
+  // It could not be asked (detail says why).
+  PAIRING_FAILED = 4;
+}
+
+message Pairing {
+  // "in-<fingerprint>" or "out-<n>".
+  string id = 1;
+  // The other PC asked this one.
+  bool incoming = 2;
+  // The other PC's name; empty until known.
+  string name = 3;
+  // Its two words; empty until its key is known.
+  string words = 4;
+  // Its fingerprint, lowercase hex; empty until its key is known.
+  string fingerprint = 5;
+  // The six digits both PCs show; empty until both keys are known.
+  string code = 6;
+  PairingState state = 7;
+  // Why it was declined or failed.
+  string detail = 8;
+  // The address asked (outgoing).
+  string address = 9;
+}
+
+message ListPairingsRequest {}
+
+message PairingList {
+  repeated Pairing pairings = 1;
+}
+
+message PairingAnswer {
+  // The asking PC's fingerprint.
+  string fingerprint = 1;
+  bool accept = 2;
+}
+
+message Visibility {
+  // Request: what to become. Answer: what it is now.
+  bool visible = 1;
+  // Answer: where it listens, empty when not visible.
+  string listen = 2;
+}
+
+message ListDevicesRequest {}
+
+message DeviceAddress {
+  // "host:port".
+  string address = 1;
+}
+
+message Device {
+  // The name it shows; for an added device not seen yet, its address.
+  string name = 1;
+  // Its two words; empty until it was seen.
+  string words = 2;
+  // SHA-256 of its public key, lowercase hex; empty until it was seen.
+  string fingerprint = 3;
+  // "ip:port" to reach it.
+  repeated string addresses = 4;
+  // Its peer protocol version; 0 when not known.
+  uint32 protocol_version = 5;
+  // "windows", "linux", "macos"; empty when not known.
+  string os = 6;
+  // Seen on the network now.
+  bool discovered = 7;
+  // Added by address (remembered).
+  bool added = 8;
+  // When it was last seen, seconds since the Unix epoch; 0: never.
+  uint64 last_seen_unix = 9;
+  // This PC trusts it.
+  bool trusted = 10;
+}
+
+message DeviceList {
+  // Sorted by name.
+  repeated Device devices = 1;
+  // This agent announces itself (it listens and mDNS runs).
+  bool announcing = 2;
+  // Why finding devices on the network does not work, if it does not.
+  string discovery_error = 3;
+}
+
+message PeerRef {
+  // Sender agent, "host:port".
+  string from = 1;
+}
+
+message PeerExports {
+  // Export names, sorted.
+  repeated string names = 1;
+}
+
+message PeerDirRequest {
+  // Sender agent, "host:port".
+  string from = 1;
+  // Export name.
+  string root = 2;
+  // Folder inside the export, "/"-separated ("" for the export itself).
+  string path = 3;
+}
+
+message PeerDirEntry {
+  string name = 1;
+  bool dir = 2;
+  // Bytes (0 for folders).
+  uint64 size = 3;
+  // Modification time, nanoseconds since the Unix epoch.
+  int64 mtime = 4;
+}
+
+message PeerDir {
+  // Folders first, then files, by name. Links and names a copy would leave
+  // out are not listed.
+  repeated PeerDirEntry entries = 1;
+  // The folder has more entries than were sent (5000).
+  bool truncated = 2;
+}
+
+message GetAgentInfoRequest {}
+
+// Who may see and copy an export.
+enum ExportAudience {
+  // In a request: keep the export's audience (a new export: trusted
+  // devices only). Not sent in answers.
+  EXPORT_AUDIENCE_UNSPECIFIED = 0;
+  // Anyone who can reach this PC, older agents included.
+  EXPORT_ANYONE = 1;
+  // The devices this PC trusts.
+  EXPORT_TRUSTED = 2;
+  // Only the devices listed in `devices`.
+  EXPORT_DEVICES = 3;
+}
+
+message Export {
+  string name = 1;
+  string path = 2;
+  ExportAudience audience = 3;
+  // Fingerprints (lowercase hex), for EXPORT_DEVICES.
+  repeated string devices = 4;
+}
+
+message AgentInfo {
+  string version = 1;
+  uint32 protocol_version = 2;
+  string hostname = 3;
+  // Local API endpoint (named pipe or socket).
+  string endpoint = 4;
+  string state_dir = 5;
+  string settings_path = 6;
+  // Address the sender listens on now, empty when it does not.
+  string listen = 7;
+  // Exports in effect now (settings file or command line).
+  repeated Export exports = 8;
+  uint64 uptime_ms = 9;
+  // Name of the Windows service the agent runs as; empty when it runs in a
+  // console (or under systemd).
+  string service = 10;
+  // Account the agent runs as (empty from older agents).
+  string account = 11;
+  // The agent's log file; empty when its output goes to its console.
+  string log_path = 12;
+  // This PC's name for people: the name set in its settings, else its two
+  // words. Empty from agents before identities.
+  string device_name = 13;
+  // Its two words ("Wise Cherry"), from its key; they never change.
+  string device_words = 14;
+  // SHA-256 of its public key, lowercase hex: who it is to other agents.
+  string fingerprint = 15;
+}
+
+message GetSettingsRequest {}
+
+// The settings file. Command-line --listen/--export win over it for one run.
+message AgentSettings {
+  // Sender address such as 0.0.0.0:7700; empty: receive only.
+  string listen = 1;
+  repeated Export exports = 2;
+  // Accounts allowed to use this agent's API besides the account it runs as
+  // and administrators. Windows: account names or SIDs; Linux/macOS: one
+  // group as group:NAME. Changes take effect at the next agent start.
+  repeated string allowed_users = 3;
+  // GetSettings: how changes take effect (allowed_users at the next start).
+  string note = 4;
+  // GetSettings: who may use the API now (Windows: SIDs besides SYSTEM and
+  // Administrators; Unix: the group), as resolved at start.
+  repeated string allowed_users_in_effect = 5;
+  // The name people see for this PC; empty: its two words.
+  string device_name = 6;
+  // Where accepted files and folders go, in a folder per sending PC;
+  // empty: Downloads/gannet in the agent account's home.
+  string receive_folder = 7;
+  // Ask where to put each accepted offer instead.
+  bool ask_receive_folder = 8;
+}
+
+message UpdateSettingsResponse {
+  // What was saved.
+  AgentSettings settings = 1;
+  // Exports in effect now.
+  repeated Export exports_in_effect = 2;
+  // The change takes effect only after the agent restarts.
+  bool restart_needed = 3;
+  // Why, or what happened, in a sentence.
+  string message = 4;
+}
+
+message JobReport {
+  uint64 job = 1;
+  // Report file on the agent's machine.
+  string path = 2;
+  // The file's contents.
+  string json = 3;
+}
+
+message ResolveConflictsRequest {
+  // The ended job whose conflicts are decided.
+  uint64 job = 1;
+  // OVERWRITE, SKIP or RENAME.
+  ConflictPolicy decision = 2;
+  // Paths from that job's conflicts list; empty = all of them.
+  repeated string paths = 3;
+}
+
+message SubmitJobRequest {
+  // Sender agent, "host:port".
+  string from = 1;
+  // Exported root on the sender.
+  string root = 2;
+  // Optional path inside the root ("" for the whole root).
+  string sub_path = 3;
+  // Absolute destination directory on the agent's machine.
+  string dest = 4;
+  // Parallel TCP streams (0 = default).
+  uint32 streams = 5;
+  // Which files to copy (unset = all).
+  Filter filter = 6;
+  // What to do with files that already exist at the destination.
+  ConflictPolicy on_conflict = 7;
+  // Decide that an existing file is identical by size and content hash
+  // (read in full on both sides; the sender needs protocol 3) instead of
+  // size and modification time.
+  bool compare_hash = 8;
+  // Copy creation times (applied on Windows destinations; the sender needs
+  // protocol 4). Modification times are always copied.
+  bool keep_created = 9;
+  // Copy attributes: Windows attributes (read-only, hidden, system,
+  // archive, not indexed) between Windows PCs, permission bits between Unix
+  // ones, read-only across (the sender needs protocol 4).
+  bool keep_attributes = 10;
+  // Before committing each file, read it back from the destination disk and
+  // check its hash again (one extra read of every file).
+  bool verify_read_back = 11;
+  // When the agent stops (or its service is stopped) while this job runs,
+  // start it again when the agent next starts, continuing where it left off.
+  // Unset means yes.
+  optional bool auto_resume = 12;
+  // The sender's fingerprint: copy only from that PC (protocol 7).
+  string expect_fingerprint = 13;
+  // A local copy: this file or folder on the agent's own machine (an
+  // absolute path) instead of a sender; `from`, `root` and `sub_path` are
+  // left empty. A folder lands inside `dest` under its own name, a file
+  // directly in `dest`.
+  string local_source = 14;
+  // With local_source: once the copy is done with no failed or changed
+  // file, delete each original whose copy was verified and committed (and
+  // that has not changed since), then the folders left empty. Originals
+  // not copied by this job (skipped, kept, filtered) stay.
+  bool move = 15;
+}
+
+enum ConflictPolicy {
+  // Same as SKIP_IDENTICAL.
+  CONFLICT_POLICY_UNSPECIFIED = 0;
+  // Skip a file with the same size and modification time (within 2 s);
+  // replace one that differs.
+  CONFLICT_POLICY_SKIP_IDENTICAL = 1;
+  // Always replace.
+  CONFLICT_POLICY_OVERWRITE = 2;
+  // Never touch an existing file.
+  CONFLICT_POLICY_SKIP = 3;
+  // Copy, and move a differing existing file to "name (old).ext".
+  CONFLICT_POLICY_RENAME = 4;
+  // Skip identical files; list differing ones as conflicts, untouched,
+  // until decided with ResolveConflicts.
+  CONFLICT_POLICY_ASK = 5;
+}
+
+message RenamedFile {
+  string path = 1;
+  string new_path = 2;
+}
+
+// A file is copied when it matches any include pattern (or there are none),
+// no exclude pattern, and every bound that is set. Files left out are not
+// touched at the destination.
+message Filter {
+  // Patterns: * ? ** [a-z] [!a-z], case-insensitive. Without "/" they match
+  // the file name, with "/" the path inside the job.
+  repeated string include = 1;
+  repeated string exclude = 2;
+  // Inclusive frame range; the frame number is the last run of digits in
+  // the file name. Files without one are left out while a range is set.
+  optional uint64 frame_first = 3;
+  optional uint64 frame_last = 4;
+  // Size bounds in bytes, inclusive.
+  optional uint64 min_size = 5;
+  optional uint64 max_size = 6;
+  // Modification time bounds, nanoseconds since the Unix epoch (UTC):
+  // newer_than keeps mtime >= value, older_than keeps mtime < value.
+  optional int64 newer_than = 7;
+  optional int64 older_than = 8;
+}
+
+message JobRef {
+  uint64 id = 1;
+}
+
+enum JobState {
+  JOB_STATE_UNSPECIFIED = 0;
+  JOB_STATE_RUNNING = 1;
+  JOB_STATE_DONE = 2;
+  JOB_STATE_FAILED = 3;
+  JOB_STATE_CANCELLED = 4;
+  // A job from an earlier run of the agent that never finished (agent
+  // stopped or crashed). Submitting the same copy again resumes it.
+  JOB_STATE_INTERRUPTED = 5;
+  // A local copy waiting for another copy to the same disk to end.
+  JOB_STATE_QUEUED = 6;
+  // Stopped by PauseJob; ResumeJob continues it.
+  JOB_STATE_PAUSED = 7;
+}
+
+message FailedFile {
+  string path = 1;
+  string reason = 2;
+}
+
+message JobStatus {
+  uint64 id = 1;
+  JobState state = 2;
+  string from = 3;
+  string source = 4;
+  string dest = 5;
+  uint64 files_total = 6;
+  uint64 bytes_total = 7;
+  uint64 files_done = 8;
+  uint64 bytes_done = 9;
+  uint64 files_failed = 10;
+  // Final report, set once the job has ended.
+  uint64 verified = 11;
+  uint64 skipped = 12;
+  repeated FailedFile failed = 13;
+  uint64 sender_skipped = 14;
+  // Why the job failed (state FAILED).
+  string error = 15;
+  // Milliseconds since the job started.
+  uint64 elapsed_ms = 16;
+  // Streams fetching right now (picked automatically unless requested).
+  uint32 streams = 17;
+  // Part of bytes_done that was already complete when the job started
+  // (resume); not transferred by this run.
+  uint64 bytes_skipped = 18;
+  // Files that changed at the source during the copy (not copied).
+  repeated FailedFile flagged = 19;
+  // The job report file on the agent's machine, once the job has ended.
+  string report_path = 20;
+  // Files the job's filter left out.
+  uint64 filtered = 21;
+  // Part of skipped: already at the destination with the same size and time.
+  uint64 identical = 22;
+  // Existing destination files left alone (policy SKIP).
+  repeated string kept = 23;
+  // Existing destination files moved aside (policy RENAME).
+  repeated RenamedFile renamed = 24;
+  // Existing destination files that differ and wait for a decision.
+  repeated string conflicts = 25;
+  // Existing destination files compared by content hash.
+  uint64 compared_by_hash = 26;
+  // When the job started, seconds since the Unix epoch.
+  uint64 started_unix = 27;
+  // The request as submitted (Copy again fills a form from it). Missing
+  // for jobs of agents that did not record it.
+  SubmitJobRequest request = 28;
+  // A move: originals deleted, and those left in place with why.
+  uint64 moved = 29;
+  repeated FailedFile not_moved = 30;
+  // Both sides of each of `conflicts`, in the same order (from an agent
+  // that reports them).
+  repeated ConflictFile conflict_files = 31;
+  // What happened to the job, oldest first.
+  repeated LogLine log = 32;
+  // The files being copied right now (one per busy stream), while it runs.
+  repeated string current_files = 33;
+}
+
+message LogLine {
+  // When, ms since the Unix epoch.
+  uint64 unix_ms = 1;
+  // "info", "warn" or "error".
+  string level = 2;
+  string text = 3;
+}
+
+message JobFilesRequest {
+  uint64 job = 1;
+  // The page: files from `offset`, at most `limit` (0: 500).
+  uint32 offset = 2;
+  uint32 limit = 3;
+  // Only files that failed, changed, wait for a decision or were kept.
+  bool problems_only = 4;
+}
+
+message JobFile {
+  string path = 1;
+  uint64 size = 2;
+  // "pending", "copying", "verified", "done", "failed", "changed",
+  // "conflict", "kept".
+  string state = 3;
+  // Why, for failed, changed and kept files.
+  string note = 4;
+}
+
+message JobFiles {
+  repeated JobFile files = 1;
+  // Files that match, in all pages.
+  uint32 total = 2;
+}
+
+// A file that exists at the destination and differs from the sender's.
+message ConflictFile {
+  string path = 1;
+  // The sender's file: size, and modification time in ns since the epoch.
+  uint64 source_size = 2;
+  int64 source_mtime = 3;
+  // The file already at the destination.
+  uint64 dest_size = 4;
+  int64 dest_mtime = 5;
+}
+
+message ListJobsRequest {}
+
+message ListJobsResponse {
+  repeated JobStatus jobs = 1;
+}
+
+message CancelJobResponse {}
+
+message PauseJobResponse {}

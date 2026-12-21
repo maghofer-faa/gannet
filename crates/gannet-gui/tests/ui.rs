@@ -1,0 +1,1716 @@
+//! UI integration test: the real window against a fake agent served on the
+//! real local API transport (a private pipe or socket).
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use gannet_api::tonic::{self, Request, Response, Status};
+use gannet_api::v1::agent_server::Agent;
+use gannet_api::v1::{
+    AgentInfo, AgentSettings, CancelJobResponse, ConflictPolicy, Export, FailedFile,
+    GetAgentInfoRequest, GetSettingsRequest, JobRef, JobReport, JobState, JobStatus,
+    ListJobsRequest, ListJobsResponse, PeerDir, PeerDirEntry, PeerDirRequest, PeerExports, PeerRef,
+    ResolveConflictsRequest, SubmitJobRequest, UpdateSettingsResponse,
+};
+use gannet_api::{Endpoint, SettingField};
+use gannet_gui::agent_link::AgentLink;
+use gannet_gui::copy_form::Field;
+use gannet_gui::jobs_view::JobsView;
+use gannet_gui::model::Connection;
+use gannet_gui::new_copy::field_id;
+use gannet_gui::recent::RecentPeers;
+use gannet_gui::settings_model::{ExportRow, SaveError};
+use gannet_gui::source_browser::Contents;
+use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
+use gpui_kit::{
+    AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, SharedString, TestAppContext,
+    WindowBounds, WindowOptions, px, size,
+};
+
+/// One running job; Cancel turns it into a cancelled one. Submits are
+/// recorded and get job 2. Settings: one export, receive only; a save with
+/// a second export is refused there, any other needs a restart.
+#[derive(Clone, Default)]
+struct FakeAgent {
+    cancelled: Arc<Mutex<Vec<u64>>>,
+    submitted: Arc<Mutex<Vec<SubmitJobRequest>>>,
+    resolved: Arc<Mutex<Vec<ResolveConflictsRequest>>>,
+    saved: Arc<Mutex<Vec<AgentSettings>>>,
+    visible: Arc<Mutex<Vec<bool>>>,
+    /// Offers answered: (id, accepted, folder).
+    answered: Arc<Mutex<Vec<(u64, bool, String)>>>,
+    /// Drops taken back, by token.
+    unsent: Arc<Mutex<Vec<String>>>,
+    /// Requests to pair answered: (fingerprint, accepted).
+    paired: Arc<Mutex<Vec<(String, bool)>>>,
+    /// Jobs paused, and resumed.
+    paused: Arc<Mutex<Vec<u64>>>,
+    resumed: Arc<Mutex<Vec<u64>>>,
+}
+
+/// What the fake agent says about a second export.
+const NOT_A_FOLDER: &str = "export scans: /scans is not a folder";
+/// Why the fake agent's accepted save needs a restart.
+const LISTEN_LATER: &str = "Listening on 0.0.0.0:7701 starts after a restart (now none).";
+
+impl FakeAgent {
+    /// One offer from "Edit bay" until it is answered, and one folder sent
+    /// to "Scanner room" until it is taken back.
+    fn drops(&self) -> gannet_api::v1::DropList {
+        use gannet_api::v1::{DropState, IncomingOffer, OfferState, SentDrop};
+        let answered = !self.answered.lock().unwrap().is_empty();
+        let unsent = !self.unsent.lock().unwrap().is_empty();
+        gannet_api::v1::DropList {
+            offers: vec![IncomingOffer {
+                id: 5,
+                name: "Edit bay".into(),
+                item: "reel1".into(),
+                dir: true,
+                files: 2,
+                bytes: 3_000_000,
+                dest: "/in/Edit bay/reel1".into(),
+                state: if answered {
+                    OfferState::OfferAccepted
+                } else {
+                    OfferState::OfferWaiting
+                } as i32,
+                ..Default::default()
+            }],
+            sent: vec![SentDrop {
+                token: "t0k3n".into(),
+                item: "grades".into(),
+                dir: true,
+                files: 3,
+                bytes: 1_000,
+                device_name: "Scanner room".into(),
+                state: if unsent {
+                    DropState::DropCancelled
+                } else {
+                    DropState::DropOffered
+                } as i32,
+                ..Default::default()
+            }],
+        }
+    }
+
+    /// "Edit bay" asks to pair until answered.
+    fn pairing_list(&self) -> gannet_api::v1::PairingList {
+        if !self.paired.lock().unwrap().is_empty() {
+            return Default::default();
+        }
+        gannet_api::v1::PairingList {
+            pairings: vec![gannet_api::v1::Pairing {
+                id: format!("in-{}", "cd".repeat(32)),
+                incoming: true,
+                name: "Edit bay".into(),
+                fingerprint: "cd".repeat(32),
+                code: "042917".into(),
+                state: gannet_api::v1::PairingState::PairingWaiting as i32,
+                ..Default::default()
+            }],
+        }
+    }
+
+    fn job(&self) -> JobStatus {
+        let cancelled = !self.cancelled.lock().unwrap().is_empty();
+        let paused = !self.paused.lock().unwrap().is_empty();
+        JobStatus {
+            id: 1,
+            state: if cancelled {
+                JobState::Cancelled
+            } else if paused {
+                JobState::Paused
+            } else {
+                JobState::Running
+            } as i32,
+            from: "sender:7700".into(),
+            source: "reel".into(),
+            dest: "/dst".into(),
+            files_total: 4,
+            files_done: 1,
+            bytes_total: 4_000,
+            bytes_done: 1_000,
+            elapsed_ms: 1_000,
+            streams: 2,
+            ..Default::default()
+        }
+    }
+}
+
+impl FakeAgent {
+    /// An ended job that left work: a failed file and two conflicts.
+    fn done_job(&self) -> JobStatus {
+        JobStatus {
+            id: 5,
+            state: JobState::Done as i32,
+            from: "sender:7700".into(),
+            source: "reel".into(),
+            dest: "/dst2".into(),
+            files_total: 4,
+            files_done: 4,
+            bytes_total: 4_000,
+            bytes_done: 4_000,
+            elapsed_ms: 2_000,
+            verified: 1,
+            failed: vec![FailedFile {
+                path: "r/c.dpx".into(),
+                reason: "read error".into(),
+            }],
+            conflicts: vec!["r/a.dpx".into(), "r/b.dpx".into()],
+            conflict_files: vec![gannet_api::v1::ConflictFile {
+                path: "r/a.dpx".into(),
+                source_size: 214_000,
+                source_mtime: 1_797_000_000_000_000_000,
+                dest_size: 198_000,
+                dest_mtime: 1_796_000_000_000_000_000,
+            }],
+            report_path: "/state/5.report.json".into(),
+            log: vec![
+                gannet_api::v1::LogLine {
+                    unix_ms: 1_797_000_000_000,
+                    level: "info".into(),
+                    text: "Started: /src to /dst2".into(),
+                },
+                gannet_api::v1::LogLine {
+                    unix_ms: 1_797_000_002_000,
+                    level: "warn".into(),
+                    text: "2 files exist at the destination and differ".into(),
+                },
+            ],
+            ..Default::default()
+        }
+    }
+}
+
+#[tonic::async_trait]
+impl Agent for FakeAgent {
+    type WatchJobStream = tokio_stream::Once<Result<JobStatus, Status>>;
+
+    async fn submit_job(&self, r: Request<SubmitJobRequest>) -> Result<Response<JobRef>, Status> {
+        self.submitted.lock().unwrap().push(r.into_inner());
+        Ok(Response::new(JobRef { id: 2 }))
+    }
+
+    async fn watch_job(
+        &self,
+        r: Request<JobRef>,
+    ) -> Result<Response<Self::WatchJobStream>, Status> {
+        let job = if r.into_inner().id == 5 {
+            self.done_job()
+        } else {
+            self.job()
+        };
+        Ok(Response::new(tokio_stream::once(Ok(job))))
+    }
+
+    async fn list_jobs(
+        &self,
+        _: Request<ListJobsRequest>,
+    ) -> Result<Response<ListJobsResponse>, Status> {
+        Ok(Response::new(ListJobsResponse {
+            jobs: vec![self.job(), self.done_job()],
+        }))
+    }
+
+    async fn cancel_job(&self, r: Request<JobRef>) -> Result<Response<CancelJobResponse>, Status> {
+        self.cancelled.lock().unwrap().push(r.into_inner().id);
+        Ok(Response::new(CancelJobResponse {}))
+    }
+
+    async fn pause_job(
+        &self,
+        r: Request<JobRef>,
+    ) -> Result<Response<gannet_api::v1::PauseJobResponse>, Status> {
+        self.paused.lock().unwrap().push(r.into_inner().id);
+        Ok(Response::new(gannet_api::v1::PauseJobResponse {}))
+    }
+
+    async fn resume_job(&self, r: Request<JobRef>) -> Result<Response<JobRef>, Status> {
+        self.resumed.lock().unwrap().push(r.into_inner().id);
+        Ok(Response::new(JobRef { id: 7 }))
+    }
+
+    async fn resolve_conflicts(
+        &self,
+        r: Request<ResolveConflictsRequest>,
+    ) -> Result<Response<JobRef>, Status> {
+        self.resolved.lock().unwrap().push(r.into_inner());
+        Ok(Response::new(JobRef { id: 6 }))
+    }
+
+    async fn get_agent_info(
+        &self,
+        _: Request<GetAgentInfoRequest>,
+    ) -> Result<Response<AgentInfo>, Status> {
+        Ok(Response::new(AgentInfo {
+            version: "9.9.9".into(),
+            hostname: "fake-host".into(),
+            exports: vec![Export {
+                name: "reel".into(),
+                path: "/reel".into(),
+                ..Default::default()
+            }],
+            service: "gannet-agent".into(),
+            account: "SYSTEM".into(),
+            device_name: "Wise Cherry".into(),
+            device_words: "Wise Cherry".into(),
+            fingerprint: "7f3a".repeat(16),
+            log_path: "/state/logs/agent.log".into(),
+            ..Default::default()
+        }))
+    }
+
+    async fn get_settings(
+        &self,
+        _: Request<GetSettingsRequest>,
+    ) -> Result<Response<AgentSettings>, Status> {
+        Ok(Response::new(AgentSettings {
+            exports: vec![Export {
+                name: "reel".into(),
+                path: "/reel".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+    }
+
+    async fn update_settings(
+        &self,
+        r: Request<AgentSettings>,
+    ) -> Result<Response<UpdateSettingsResponse>, Status> {
+        let r = r.into_inner();
+        self.saved.lock().unwrap().push(r.clone());
+        if r.exports.len() > 1 {
+            return Err(SettingField::Export(1).refuse(NOT_A_FOLDER));
+        }
+        Ok(Response::new(UpdateSettingsResponse {
+            exports_in_effect: r.exports.clone(),
+            settings: Some(r),
+            restart_needed: true,
+            message: LISTEN_LATER.into(),
+        }))
+    }
+
+    async fn list_peer_exports(
+        &self,
+        r: Request<PeerRef>,
+    ) -> Result<Response<PeerExports>, Status> {
+        assert_eq!(r.into_inner().from, "scanner1:7700");
+        Ok(Response::new(PeerExports {
+            names: vec!["reel".into(), "scans".into()],
+        }))
+    }
+
+    async fn list_peer_dir(&self, r: Request<PeerDirRequest>) -> Result<Response<PeerDir>, Status> {
+        let r = r.into_inner();
+        let entry = |name: &str, dir: bool| PeerDirEntry {
+            name: name.into(),
+            dir,
+            size: if dir { 0 } else { 1_500 },
+            mtime: 0,
+        };
+        let entries = match (r.root.as_str(), r.path.as_str()) {
+            ("scans", "") => vec![entry("r1", true), entry("notes.txt", false)],
+            ("scans", "r1") => vec![entry("f_0001.dpx", false)],
+            _ => return Err(Status::not_found("no such folder")),
+        };
+        Ok(Response::new(PeerDir {
+            entries,
+            truncated: false,
+        }))
+    }
+
+    async fn list_devices(
+        &self,
+        _: Request<gannet_api::v1::ListDevicesRequest>,
+    ) -> Result<Response<gannet_api::v1::DeviceList>, Status> {
+        Ok(Response::new(gannet_api::v1::DeviceList {
+            devices: vec![gannet_api::v1::Device {
+                name: "Scanner room".into(),
+                words: "Able Cherry".into(),
+                fingerprint: "ab".repeat(32),
+                addresses: vec!["10.0.0.5:7700".into()],
+                os: "windows".into(),
+                discovered: true,
+                protocol_version: 8,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }))
+    }
+
+    async fn send_drop(
+        &self,
+        _: Request<gannet_api::v1::SendDropRequest>,
+    ) -> Result<Response<gannet_api::v1::SentDrop>, Status> {
+        Err(Status::unimplemented("fake"))
+    }
+
+    async fn list_drops(
+        &self,
+        _: Request<gannet_api::v1::ListDropsRequest>,
+    ) -> Result<Response<gannet_api::v1::DropList>, Status> {
+        Ok(Response::new(self.drops()))
+    }
+
+    async fn cancel_drop(
+        &self,
+        r: Request<gannet_api::v1::DropRef>,
+    ) -> Result<Response<gannet_api::v1::DropList>, Status> {
+        self.unsent.lock().unwrap().push(r.into_inner().token);
+        Ok(Response::new(self.drops()))
+    }
+
+    async fn accept_offer(
+        &self,
+        r: Request<gannet_api::v1::AcceptOfferRequest>,
+    ) -> Result<Response<JobRef>, Status> {
+        let r = r.into_inner();
+        self.answered.lock().unwrap().push((r.id, true, r.dest));
+        Ok(Response::new(JobRef { id: 2 }))
+    }
+
+    async fn decline_offer(
+        &self,
+        r: Request<gannet_api::v1::OfferRef>,
+    ) -> Result<Response<gannet_api::v1::DropList>, Status> {
+        self.answered
+            .lock()
+            .unwrap()
+            .push((r.into_inner().id, false, String::new()));
+        Ok(Response::new(self.drops()))
+    }
+
+    async fn list_trusted(
+        &self,
+        _: Request<gannet_api::v1::ListTrustedRequest>,
+    ) -> Result<Response<gannet_api::v1::TrustedList>, Status> {
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn untrust(
+        &self,
+        _: Request<gannet_api::v1::DeviceRef>,
+    ) -> Result<Response<gannet_api::v1::TrustedList>, Status> {
+        Err(Status::unimplemented("fake"))
+    }
+
+    async fn start_pairing(
+        &self,
+        _: Request<gannet_api::v1::PairTarget>,
+    ) -> Result<Response<gannet_api::v1::Pairing>, Status> {
+        Err(Status::unimplemented("fake"))
+    }
+
+    async fn list_pairings(
+        &self,
+        _: Request<gannet_api::v1::ListPairingsRequest>,
+    ) -> Result<Response<gannet_api::v1::PairingList>, Status> {
+        Ok(Response::new(self.pairing_list()))
+    }
+
+    async fn answer_pairing(
+        &self,
+        r: Request<gannet_api::v1::PairingAnswer>,
+    ) -> Result<Response<gannet_api::v1::PairingList>, Status> {
+        let r = r.into_inner();
+        self.paired.lock().unwrap().push((r.fingerprint, r.accept));
+        Ok(Response::new(self.pairing_list()))
+    }
+
+    async fn set_trusted_ask(
+        &self,
+        _: Request<gannet_api::v1::TrustedAsk>,
+    ) -> Result<Response<gannet_api::v1::TrustedList>, Status> {
+        Ok(Response::new(Default::default()))
+    }
+
+    async fn set_visible(
+        &self,
+        r: Request<gannet_api::v1::Visibility>,
+    ) -> Result<Response<gannet_api::v1::Visibility>, Status> {
+        let visible = r.into_inner().visible;
+        self.visible.lock().unwrap().push(visible);
+        Ok(Response::new(gannet_api::v1::Visibility {
+            visible,
+            listen: if visible {
+                "0.0.0.0:7700".into()
+            } else {
+                String::new()
+            },
+        }))
+    }
+
+    async fn add_device(
+        &self,
+        _: Request<gannet_api::v1::DeviceAddress>,
+    ) -> Result<Response<gannet_api::v1::DeviceList>, Status> {
+        Err(Status::unimplemented("fake agent"))
+    }
+
+    async fn remove_device(
+        &self,
+        _: Request<gannet_api::v1::DeviceAddress>,
+    ) -> Result<Response<gannet_api::v1::DeviceList>, Status> {
+        Err(Status::unimplemented("fake agent"))
+    }
+
+    async fn list_job_files(
+        &self,
+        r: Request<gannet_api::v1::JobFilesRequest>,
+    ) -> Result<Response<gannet_api::v1::JobFiles>, Status> {
+        use gannet_api::v1::JobFile;
+        let r = r.into_inner();
+        let file = |path: &str, state: &str, note: &str| JobFile {
+            path: path.into(),
+            size: 1_000,
+            state: state.into(),
+            note: note.into(),
+        };
+        let all = vec![
+            file("r/a.dpx", "conflict", ""),
+            file("r/b.dpx", "conflict", ""),
+            file("r/c.dpx", "failed", "read error"),
+            file("r/d.dpx", "done", ""),
+        ];
+        let files: Vec<JobFile> = all
+            .into_iter()
+            .filter(|f| !r.problems_only || f.state != "done")
+            .collect();
+        Ok(Response::new(gannet_api::v1::JobFiles {
+            total: files.len() as u32,
+            files,
+        }))
+    }
+
+    async fn get_job_report(&self, r: Request<JobRef>) -> Result<Response<JobReport>, Status> {
+        let job = r.into_inner().id;
+        Ok(Response::new(JobReport {
+            job,
+            path: "/state/5.report.json".into(),
+            json: format!("{{\"job\": {job}}}"),
+        }))
+    }
+}
+
+fn test_endpoint(tag: &str) -> Endpoint {
+    let name = format!("gannet-gui-test-{tag}-{}", std::process::id());
+    #[cfg(windows)]
+    {
+        Endpoint(format!(r"\\.\pipe\{name}").into())
+    }
+    #[cfg(not(windows))]
+    {
+        Endpoint(std::env::temp_dir().join(format!("{name}.sock")))
+    }
+}
+
+/// Serve `agent` on `endpoint` from a thread of its own.
+fn serve(endpoint: Endpoint, agent: FakeAgent) {
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(gannet_api::serve(&endpoint, agent, std::future::pending()))
+            .unwrap();
+    });
+}
+
+/// Let real time pass for the link thread while GPUI's clock and tasks keep
+/// up, until `done` holds or a deadline passes.
+fn pump(cx: &mut TestAppContext, view: &Entity<JobsView>, done: impl Fn(&JobsView) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        if cx.read(|cx| done(view.read(cx))) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the window"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[gpui_kit::test]
+async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
+    let endpoint = test_endpoint("cancel");
+    let agent = FakeAgent::default();
+    serve(endpoint.clone(), agent.clone());
+    // The link runs on its own thread and wakes the window's tasks from
+    // there: real concurrency the test scheduler must allow.
+    cx.executor().allow_parking();
+    let link = AgentLink::start(endpoint).unwrap();
+
+    cx.update(gpui_kit::init);
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1100.), px(420.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| JobsView::new(link, window, cx)),
+            )
+        })
+        .await
+        .expect("open test window");
+
+    pump(cx, &view, |v| {
+        *v.connection() == Connection::Connected && v.has_jobs() && v.info().is_some()
+    });
+    cx.read(|cx| {
+        let info = view.read(cx).info().unwrap().to_string();
+        assert_eq!(
+            info,
+            "fake-host · gannet 9.9.9 · receive only · exports: reel"
+        );
+    });
+
+    // Each row names its state; the ended job with conflicts waits for a
+    // decision, and its progress says so.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find_by_label("Running").visible());
+        assert!(window.find_by_label("Needs decision").visible());
+        assert!(
+            window
+                .find_by_label("2 conflicts · 2 of 4 verified")
+                .visible()
+        );
+    })
+    .unwrap();
+
+    // The running job has a Cancel button; clicking it reaches the agent.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let cancel = window.find_by_label("Cancel");
+        assert!(cancel.visible());
+        let at = cancel.bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    pump(cx, &view, |_| !agent.cancelled.lock().unwrap().is_empty());
+    assert_eq!(*agent.cancelled.lock().unwrap(), [1]);
+    // Cancel acts on the row without opening its detail.
+    cx.read(|cx| assert_eq!(view.read(cx).job_detail().read(cx).id(), None));
+
+    // Once the agent reports the job cancelled, Cancel goes away.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        let gone = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.try_find_by_label("Cancel").is_none()
+            })
+            .unwrap();
+        if gone {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Cancel stayed after the job ended"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Pause in the detail reaches the agent; the paused job then offers
+/// Resume, which runs it again and moves the detail to the new job.
+#[gpui_kit::test]
+async fn a_job_pauses_and_resumes_from_its_detail(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "pause", RecentPeers::default()).await;
+    pump(cx, &view, |v| v.has_jobs());
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_detail(1, window, cx));
+    })
+    .unwrap();
+    wait_until(cx, "Pause on the card", |cx| shown(cx, handle, "pause-1"));
+    click(cx, handle, "pause-1");
+    wait_until(cx, "the pause to reach the agent", |_| {
+        !agent.paused.lock().unwrap().is_empty()
+    });
+    assert_eq!(*agent.paused.lock().unwrap(), [1]);
+
+    wait_until(cx, "Resume on the card", |cx| shown(cx, handle, "resume-1"));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find_by_label("Paused").visible());
+    })
+    .unwrap();
+    click(cx, handle, "resume-1");
+    wait_until(cx, "the resume to reach the agent", |_| {
+        !agent.resumed.lock().unwrap().is_empty()
+    });
+    assert_eq!(*agent.resumed.lock().unwrap(), [1]);
+    wait_until(cx, "the detail to show the new job", |cx| {
+        cx.read(|cx| view.read(cx).job_detail().read(cx).id() == Some(7))
+    });
+}
+
+/// Open the window on a fake agent; returns the window, its view and the
+/// agent.
+async fn open(
+    cx: &mut TestAppContext,
+    tag: &str,
+    recent: RecentPeers,
+) -> (AnyWindowHandle, Entity<JobsView>, FakeAgent) {
+    let endpoint = test_endpoint(tag);
+    let agent = FakeAgent::default();
+    serve(endpoint.clone(), agent.clone());
+    // The link runs on its own thread and wakes the window's tasks from
+    // there: real concurrency the test scheduler must allow.
+    cx.executor().allow_parking();
+    let link = AgentLink::start(endpoint).unwrap();
+    cx.update(gpui_kit::init);
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1100.), px(1600.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| JobsView::with_recent(link, recent, window, cx)),
+            )
+        })
+        .await
+        .expect("open test window");
+    pump(cx, &view, |v| *v.connection() == Connection::Connected);
+    (handle, view, agent)
+}
+
+/// Click the element with `id`, then type `text` into it (after what it
+/// holds).
+fn type_into(cx: &mut TestAppContext, handle: AnyWindowHandle, id: SharedString, text: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+        window.press("end", cx);
+        window.input(text, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Settle until `done` holds, letting real time pass for the link thread.
+fn wait_until(cx: &mut TestAppContext, what: &str, done: impl Fn(&mut TestAppContext) -> bool) {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !done(cx) {
+        assert!(Instant::now() < deadline, "timed out waiting: {what}");
+        settle(cx);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Whether element `id` is in the last frame and visible.
+fn shown(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> bool {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(SharedString::from(id.to_owned()))
+            .is_some_and(|e| e.visible())
+    })
+    .unwrap()
+}
+
+fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(SharedString::from(id.to_owned()), cx);
+    })
+    .unwrap();
+    settle(cx);
+}
+
+/// Let animations (the sheet sliding in) finish.
+fn settle(cx: &mut TestAppContext) {
+    for _ in 0..5 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+    }
+}
+
+#[gpui_kit::test]
+async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
+    let recent_file = std::env::temp_dir().join(format!(
+        "gannet-gui-recent-{}/recent-peers.txt",
+        std::process::id()
+    ));
+    let (handle, view, agent) =
+        open(cx, "submit", RecentPeers::load(Some(recent_file.clone()))).await;
+    let dest = if cfg!(windows) {
+        r"C:\gannet-ui-test\in"
+    } else {
+        "/tmp/gannet-ui-test/in"
+    };
+
+    // An empty form names what is missing and sends nothing. A copy from
+    // another PC is the second tab; the options are folded.
+    click(cx, handle, "new-copy");
+    let form = cx.read(|cx| view.read(cx).new_copy_form().clone());
+    cx.read(|cx| assert!(form.read(cx).values().local, "this PC comes first"));
+    cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
+    click(cx, handle, "toggle-options");
+    click(cx, handle, "new-copy-start");
+    let missing: Vec<Field> =
+        cx.read(|cx| form.read(cx).errors().iter().map(|(f, _)| *f).collect());
+    assert_eq!(missing, [Field::Peer, Field::Export, Field::Dest]);
+    assert!(agent.submitted.lock().unwrap().is_empty());
+
+    // Fill it in like a user, filters and options included.
+    for (f, text) in [
+        (Field::Peer, "scanner1:7700"),
+        (Field::Export, "scans"),
+        (Field::SubPath, "reel1"),
+        (Field::Dest, dest),
+        (Field::Streams, "4"),
+    ] {
+        type_into(cx, handle, field_id(f), text);
+    }
+    click(cx, handle, "toggle-filters");
+    for (f, text) in [
+        (Field::Include, "*.dpx; *.wav"),
+        (Field::Exclude, "*_old*"),
+        (Field::Frames, "1000-1999"),
+        (Field::MinSize, "1M"),
+        (Field::OlderThan, "2026-12-01"),
+    ] {
+        type_into(cx, handle, field_id(f), text);
+    }
+    click(cx, handle, "keep-created");
+    click(cx, handle, "verify");
+    // Each option changes its own setting only.
+    click(cx, handle, "auto-resume");
+    cx.read(|cx| {
+        let v = form.read(cx).values();
+        assert!(v.no_auto_resume && v.verify && v.keep_created && !v.keep_attributes);
+    });
+    // Existing files: open the menu and pick Rename (the job waiting for a
+    // decision, with its own Rename, filtered out of the way).
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            v.set_filter(gannet_gui::model::JobFilter::Active, cx)
+        })
+    });
+    click(cx, handle, "policy");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = window.find_by_label("Rename").bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.read(|cx| {
+        assert_eq!(
+            form.read(cx).values().on_conflict,
+            gannet_api::copy::ConflictPolicy::Rename
+        );
+    });
+    click(cx, handle, "new-copy-start");
+    pump(cx, &view, |_| !agent.submitted.lock().unwrap().is_empty());
+
+    let expected = gannet_cli::parse_copy([
+        "gannet",
+        "copy",
+        "--from",
+        "scanner1:7700",
+        "--src",
+        "scans/reel1",
+        "--dest",
+        dest,
+        "--streams",
+        "4",
+        "--include",
+        "*.dpx",
+        "--include",
+        "*.wav",
+        "--exclude",
+        "*_old*",
+        "--frames",
+        "1000-1999",
+        "--min-size",
+        "1M",
+        "--older-than",
+        "2026-12-01",
+        "--keep-created",
+        "--verify",
+        "--no-auto-resume",
+        "--on-conflict",
+        "rename",
+    ])
+    .unwrap()
+    .request();
+    assert_eq!(agent.submitted.lock().unwrap().as_slice(), [expected]);
+
+    // The sheet closes, the job is remembered, the sender is offered next time.
+    pump(cx, &view, |_| true);
+    cx.read(|cx| assert_eq!(form.read(cx).last_job(), Some(2)));
+    let open_sheet = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find_by_label("Start copy").is_some()
+        })
+        .unwrap();
+    assert!(!open_sheet, "the sheet stayed open");
+    assert_eq!(
+        RecentPeers::load(Some(recent_file.clone())).peers(),
+        ["scanner1:7700"]
+    );
+    let _ = std::fs::remove_dir_all(recent_file.parent().unwrap());
+}
+
+#[gpui_kit::test]
+async fn files_dropped_on_the_window_become_one_local_job_each(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "local", RecentPeers::load(None)).await;
+    let (a, b, dest) = if cfg!(windows) {
+        (r"C:\scans\reel1", r"C:\scans\take2.mov", r"D:\incoming")
+    } else {
+        ("/scans/reel1", "/scans/take2.mov", "/incoming")
+    };
+    // As a drop onto the Local tab does.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.copy_here(vec![a.into(), b.into()], window, cx)
+        });
+    })
+    .unwrap();
+    settle(cx);
+    let form = cx.read(|cx| view.read(cx).new_copy_form().clone());
+    cx.read(|cx| {
+        let v = form.read(cx).values();
+        assert!(v.local);
+        assert_eq!(v.local_sources, [a, b]);
+    });
+    // The sender fields are not shown for a copy on this PC.
+    assert!(!shown(cx, handle, &field_id(Field::Peer)));
+    click(cx, handle, "new-copy-start");
+    let missing: Vec<Field> =
+        cx.read(|cx| form.read(cx).errors().iter().map(|(f, _)| *f).collect());
+    assert_eq!(missing, [Field::Dest]);
+
+    type_into(cx, handle, field_id(Field::Dest), dest);
+    click(cx, handle, "new-copy-start");
+    pump(cx, &view, |_| agent.submitted.lock().unwrap().len() == 2);
+    let expected = gannet_cli::parse_copy(["gannet", "copy", a, b, "--dest", dest])
+        .unwrap()
+        .requests();
+    assert_eq!(
+        agent.submitted.lock().unwrap().as_slice(),
+        expected.as_slice()
+    );
+
+    // Removing a source, and back to a copy from another PC.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.copy_here(vec![a.into()], window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    click(cx, handle, "source-remove-0");
+    cx.read(|cx| assert!(form.read(cx).values().local_sources.is_empty()));
+    cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
+    settle(cx);
+    assert!(shown(cx, handle, &field_id(Field::Peer)));
+}
+
+#[gpui_kit::test]
+async fn a_rows_detail_lists_problems_and_resolves_conflicts(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "detail", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+
+    // Click job 5's row (its destination cell).
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = card_at(window, 5);
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(cx);
+    // A click selects the row; Ctrl+\ opens the side panel on it.
+    press(cx, handle, "ctrl-\\");
+    let detail = cx.read(|cx| view.read(cx).job_detail().clone());
+    cx.read(|cx| {
+        assert!(view.read(cx).is_detail_open());
+        let d = detail.read(cx);
+        assert_eq!(d.id(), Some(5));
+        assert_eq!(d.job().unwrap().conflicts.len(), 2);
+    });
+    // At the default window size the decisions are in view beside the list,
+    // and so is the list.
+    cx.simulate_window_resize(
+        handle,
+        size(
+            px(gannet_gui::prefs::DEFAULT_SIZE.0),
+            px(gannet_gui::prefs::DEFAULT_SIZE.1),
+        ),
+    );
+    settle(cx);
+    assert!(shown(cx, handle, "resolve-rename"));
+    // The detail is titled by the item, and a conflict shows both sides.
+    assert!(shown(cx, handle, "conflict-tag-r/a.dpx"));
+    assert!(
+        !shown(cx, handle, "conflict-tag-r/b.dpx"),
+        "no details from the agent"
+    );
+    assert!(shown(cx, handle, "detail-pane"));
+    assert!(shown(cx, handle, "job-card-5"), "the list stays in view");
+
+    // Scrolled down the open card, the report is in view too.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll(
+            "detail-body",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-2000.))),
+            cx,
+        );
+    })
+    .unwrap();
+    settle(cx);
+    // The report comes from the agent on request.
+    click(cx, handle, "show-report");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !cx.read(|cx| {
+        detail
+            .read(cx)
+            .report()
+            .is_some_and(|r| r.json == "{\"job\": 5}")
+    }) {
+        assert!(Instant::now() < deadline, "the report did not arrive");
+        settle(cx);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Tick one conflict and rename it: the agent gets exactly that, and the
+    // detail moves to the new job.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll(
+            "detail-body",
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(2000.))),
+            cx,
+        );
+    })
+    .unwrap();
+    settle(cx);
+    click(cx, handle, "conflict-r/b.dpx");
+    cx.read(|cx| assert_eq!(detail.read(cx).selected().len(), 1));
+    click(cx, handle, "resolve-rename");
+    pump(cx, &view, |_| !agent.resolved.lock().unwrap().is_empty());
+    let r = agent.resolved.lock().unwrap()[0].clone();
+    assert_eq!(
+        (r.job, r.decision, r.paths),
+        (5, ConflictPolicy::Rename as i32, vec!["r/b.dpx".to_owned()])
+    );
+    let detail2 = detail.clone();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while cx.read(|cx| detail2.read(cx).id()) != Some(6) {
+        assert!(
+            Instant::now() < deadline,
+            "the detail did not move to job 6"
+        );
+        settle(cx);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[gpui_kit::test]
+async fn the_source_is_picked_by_browsing_the_sender(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "browse", RecentPeers::load(None)).await;
+    let form = cx.read(|cx| view.read(cx).new_copy_form().clone());
+    click(cx, handle, "new-copy");
+    cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
+    settle(cx);
+    type_into(cx, handle, field_id(Field::Peer), "scanner1:7700");
+    click(cx, handle, "browse-source");
+
+    // Exports, then into scans, then into r1.
+    let wait_loaded = |cx: &mut TestAppContext| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while cx.read(|cx| {
+            form.read(cx)
+                .source_browser()
+                .is_none_or(|b| b.contents == Contents::Loading)
+        }) {
+            assert!(Instant::now() < deadline, "the sender did not answer");
+            settle(cx);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    wait_loaded(cx);
+    click(cx, handle, "browse-entry-scans");
+    wait_loaded(cx);
+    click(cx, handle, "browse-entry-r1");
+    wait_loaded(cx);
+    cx.read(|cx| {
+        let b = form.read(cx).source_browser().unwrap();
+        assert_eq!(b.place.source(), Some(("scans".into(), "r1".into())));
+        assert!(matches!(&b.contents, Contents::Dir(d) if d.entries[0].name == "f_0001.dpx"));
+    });
+    click(cx, handle, "browse-use");
+    cx.read(|cx| {
+        let f = form.read(cx);
+        assert!(f.source_browser().is_none());
+        assert_eq!(f.values().get(Field::Export), "scans");
+        assert_eq!(f.values().get(Field::SubPath), "r1");
+    });
+}
+
+#[gpui_kit::test]
+async fn settings_edits_are_saved_and_refusals_and_restarts_shown(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "settings", RecentPeers::load(None)).await;
+    let panel = cx.read(|cx| view.read(cx).settings_panel().clone());
+    click(cx, handle, "settings");
+    wait_until(cx, "the settings to load", |cx| {
+        cx.read(|cx| !panel.read(cx).is_loading())
+    });
+    cx.read(|cx| {
+        let v = panel.read(cx).values(cx);
+        assert_eq!(v.listen, "");
+        assert_eq!(
+            v.exports,
+            [ExportRow {
+                name: "reel".into(),
+                path: "/reel".into(),
+                ..Default::default()
+            }]
+        );
+        assert!(v.allowed_users.is_empty());
+        assert_eq!(v.device_name, "");
+    });
+    // This PC's name is offered first; nothing is changed yet.
+    assert!(shown(cx, handle, "settings-device-name"));
+    cx.read(|cx| assert!(!panel.read(cx).has_unsaved_changes(cx)));
+
+    // Rename the export, add one, add an account, start listening.
+    type_into(cx, handle, "settings-export-name-0".into(), "2");
+    click(cx, handle, "settings-add-export");
+    type_into(cx, handle, "settings-export-name-1".into(), "scans");
+    type_into(cx, handle, "settings-export-path-1".into(), "/scans");
+    click(cx, handle, "settings-add-user");
+    type_into(cx, handle, "settings-user-0".into(), r"OFFICE\anna");
+    type_into(cx, handle, "settings-listen".into(), "0.0.0.0:7701");
+    cx.read(|cx| assert!(panel.read(cx).has_unsaved_changes(cx), "the footer says so"));
+
+    // Save sends exactly that; the refusal shows under the second export.
+    click(cx, handle, "settings-save");
+    wait_until(cx, "the first save", |cx| {
+        !agent.saved.lock().unwrap().is_empty() && cx.read(|cx| !panel.read(cx).is_saving())
+    });
+    let export = |name: &str, path: &str| Export {
+        name: name.into(),
+        path: path.into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        agent.saved.lock().unwrap()[0],
+        AgentSettings {
+            listen: "0.0.0.0:7701".into(),
+            exports: vec![export("reel2", "/reel"), export("scans", "/scans")],
+            allowed_users: vec![r"OFFICE\anna".into()],
+            ..Default::default()
+        }
+    );
+    cx.read(|cx| {
+        assert_eq!(
+            panel.read(cx).error(),
+            Some(&SaveError {
+                field: Some(SettingField::Export(1)),
+                message: NOT_A_FOLDER.into(),
+            })
+        );
+        assert!(panel.read(cx).saved().is_none());
+    });
+    assert!(shown(cx, handle, "settings-export-error-1"));
+    assert!(!shown(cx, handle, "settings-export-error-0"));
+    assert!(!shown(cx, handle, "settings-restart"));
+
+    // Remove that export and save again: the agent takes it, and the sheet
+    // says how to restart the service for the listen change.
+    click(cx, handle, "settings-export-remove-1");
+    assert!(!shown(cx, handle, "settings-export-error-1"));
+    cx.read(|cx| assert!(panel.read(cx).error().is_none()));
+    click(cx, handle, "settings-save");
+    wait_until(cx, "the second save", |cx| {
+        agent.saved.lock().unwrap().len() == 2 && cx.read(|cx| panel.read(cx).saved().is_some())
+    });
+    assert_eq!(
+        agent.saved.lock().unwrap()[1].exports,
+        [export("reel2", "/reel")]
+    );
+    let note = cx
+        .read(|cx| panel.read(cx).restart_note())
+        .expect("a restart note");
+    assert!(note.starts_with(LISTEN_LATER), "{note}");
+    assert!(
+        note.contains("\"gannet-agent service stop\", then \"gannet-agent service start\""),
+        "{note}"
+    );
+    assert!(shown(cx, handle, "settings-restart"));
+    assert!(shown(cx, handle, "settings-save"), "the sheet stays open");
+}
+
+#[gpui_kit::test]
+async fn at_the_smallest_size_progress_and_cancel_stay(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "narrow", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let labels_shown = |cx: &mut TestAppContext, labels: &[&str]| -> Vec<bool> {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            labels
+                .iter()
+                .map(|l| window.find_all_by_label(l).iter().any(|e| e.visible()))
+                .collect()
+        })
+        .unwrap()
+    };
+    cx.simulate_window_resize(
+        handle,
+        size(
+            px(gannet_gui::prefs::MIN_SIZE.0),
+            px(gannet_gui::prefs::MIN_SIZE.1),
+        ),
+    );
+    settle(cx);
+    // Narrow: progress and Cancel stay in view.
+    assert_eq!(
+        labels_shown(cx, &["2 conflicts · 2 of 4 verified", "Cancel"]),
+        [true, true]
+    );
+}
+
+#[gpui_kit::test]
+async fn light_or_dark_is_chosen_in_settings_and_applies_at_once(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "theme", RecentPeers::load(None)).await;
+    click(cx, handle, "settings");
+    let panel = cx.read(|cx| view.read(cx).settings_panel().clone());
+    wait_until(cx, "the settings to load", |cx| {
+        cx.read(|cx| !panel.read(cx).is_loading())
+    });
+    click(cx, handle, "settings-theme-Dark");
+    cx.read(|cx| {
+        assert!(gpui_kit::component::Theme::global(cx).is_dark());
+        assert_eq!(
+            gannet_gui::prefs::current(cx).theme,
+            gannet_gui::prefs::ThemeChoice::Dark
+        );
+    });
+    click(cx, handle, "settings-theme-Light");
+    cx.read(|cx| assert!(!gpui_kit::component::Theme::global(cx).is_dark()));
+}
+
+#[gpui_kit::test]
+async fn the_detail_pane_closes_and_gives_the_list_its_width_back(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "pane", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = card_at(window, 5);
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(cx);
+    // A click selects the row; Ctrl+\ opens the side panel on it.
+    press(cx, handle, "ctrl-\\");
+    assert!(shown(cx, handle, "detail-pane"));
+    press(cx, handle, "ctrl-\\");
+    cx.read(|cx| {
+        assert!(!view.read(cx).is_detail_open());
+        assert_eq!(view.read(cx).job_detail().read(cx).id(), None);
+    });
+    assert!(!shown(cx, handle, "detail-pane"));
+}
+
+/// Press `key` in the window.
+fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(key, cx);
+    })
+    .unwrap();
+    settle(cx);
+}
+
+#[gpui_kit::test]
+async fn shortcuts_open_new_copy_and_settings(cx: &mut TestAppContext) {
+    let (handle, _view, _agent) = open(cx, "keys", RecentPeers::load(None)).await;
+    press(
+        cx,
+        handle,
+        if cfg!(target_os = "macos") {
+            "cmd-n"
+        } else {
+            "ctrl-n"
+        },
+    );
+    assert!(shown(cx, handle, "new-copy-start"), "Ctrl+N opens New copy");
+    press(cx, handle, "escape");
+    assert!(!shown(cx, handle, "new-copy-start"), "Escape closes it");
+    press(
+        cx,
+        handle,
+        if cfg!(target_os = "macos") {
+            "cmd-,"
+        } else {
+            "ctrl-,"
+        },
+    );
+    assert!(shown(cx, handle, "settings-save"), "Ctrl+, opens Settings");
+}
+
+#[gpui_kit::test]
+async fn escape_closes_the_detail_and_the_row_menu_copies_again(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "menu", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let at = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            card_at(window, 5)
+        })
+        .unwrap();
+
+    // A click opens the detail; Escape closes it again.
+    cx.update_window(handle, |_, window, cx| {
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(cx);
+    // A click selects the row; Ctrl+\ opens the side panel on it.
+    press(cx, handle, "ctrl-\\");
+    cx.read(|cx| assert!(view.read(cx).is_detail_open()));
+    press(cx, handle, "escape");
+    cx.read(|cx| assert!(!view.read(cx).is_detail_open()));
+
+    // The row's menu: Copy again… fills New copy in like that job.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.pointer_down(at, MouseButton::Right, cx);
+        window.pointer_up(at, MouseButton::Right, cx);
+    })
+    .unwrap();
+    settle(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find_by_label("Open destination folder").visible());
+        let item = window.find_by_label("Copy again…").bounds().center();
+        window.pointer_down(item, MouseButton::Left, cx);
+        window.pointer_up(item, MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(cx);
+    assert!(shown(cx, handle, "new-copy-start"));
+    let form = cx.read(|cx| view.read(cx).new_copy_form().clone());
+    cx.read(|cx| {
+        let v = form.read(cx).values();
+        assert_eq!(v.get(Field::Peer), "sender:7700");
+        assert_eq!(v.get(Field::Export), "reel");
+        assert_eq!(v.get(Field::Dest), "/dst2");
+    });
+}
+
+#[gpui_kit::test]
+async fn a_lost_agent_keeps_the_last_list_and_says_how_to_start_it(cx: &mut TestAppContext) {
+    let endpoint = test_endpoint("lost");
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    {
+        let endpoint = endpoint.clone();
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(gannet_api::serve(&endpoint, FakeAgent::default(), async {
+                let _ = stopped.await;
+            }))
+            .unwrap();
+        });
+    }
+    cx.executor().allow_parking();
+    let link = AgentLink::start(endpoint).unwrap();
+    cx.update(gpui_kit::init);
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        Default::default(),
+                        size(px(1100.), px(700.)),
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    cx.new(|cx| JobsView::with_recent(link, RecentPeers::load(None), window, cx))
+                },
+            )
+        })
+        .await
+        .expect("open test window");
+    pump(cx, &view, |v| v.has_jobs());
+    assert!(!shown(cx, handle, "agent-lost"));
+
+    stop.send(()).unwrap();
+    pump(cx, &view, |v| {
+        *v.connection() == Connection::AgentNotRunning
+    });
+    // The last list stays, with the banner above it.
+    assert!(shown(cx, handle, "agent-lost"));
+    cx.read(|cx| assert!(view.read(cx).has_jobs()));
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .find_by_label("2 conflicts · 2 of 4 verified")
+                .visible()
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "remote", RecentPeers::load(None)).await;
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = window.find_by_label("Remote (2)").bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(cx);
+    // A click selects the row; Ctrl+\ opens the side panel on it.
+    press(cx, handle, "ctrl-\\");
+    cx.read(|cx| {
+        assert_eq!(
+            view.read(cx).tab(),
+            gannet_gui::jobs_view::WindowTab::Remote
+        )
+    });
+    let remote = cx.read(|cx| view.read(cx).remote_view().clone());
+    // The device list arrives with the agent's info.
+    wait_until(cx, "the nearby list", |cx| {
+        cx.read(|cx| !remote.read(cx).rows().is_empty())
+    });
+    cx.read(|cx| {
+        let rows = remote.read(cx).rows();
+        assert_eq!(rows[0].name, "Scanner room");
+        assert!(
+            !remote.read(cx).is_visible(),
+            "the fake agent does not listen"
+        );
+    });
+
+    // The switch asks the agent to make this PC visible.
+    click(cx, handle, "visible-switch");
+    wait_until(cx, "the agent's answer", |cx| {
+        cx.read(|cx| remote.read(cx).is_visible())
+    });
+    assert_eq!(*agent.visible.lock().unwrap(), [true]);
+
+    // What another PC sends waits as a card; what this PC sent is listed.
+    wait_until(cx, "the offer", |cx| {
+        cx.read(|cx| !remote.read(cx).offers().is_empty())
+    });
+    cx.read(|cx| {
+        let offer = &remote.read(cx).offers()[0];
+        assert_eq!(offer.from, "Edit bay");
+        assert_eq!(
+            offer.what,
+            "reel1 \u{b7} folder \u{b7} 2 files \u{b7} 3.0 MB"
+        );
+        assert_eq!(offer.dest, "/in/Edit bay/reel1");
+        let sent = &remote.read(cx).sent()[0];
+        assert_eq!(
+            (sent.to.as_str(), sent.state.as_str()),
+            ("Scanner room", "Waiting for them to accept")
+        );
+        assert!(sent.live);
+    });
+    // Sending is possible now that this PC is visible.
+    cx.read(|cx| assert_eq!(remote.read(cx).rows()[0].cannot_send, None));
+
+    // A request to pair shows its code; Accept answers it.
+    wait_until(cx, "the request to pair", |cx| {
+        cx.read(|cx| !remote.read(cx).pairings().is_empty())
+    });
+    cx.read(|cx| {
+        let p = &remote.read(cx).pairings()[0];
+        assert_eq!((p.who.as_str(), p.code.as_str()), ("Edit bay", "042 917"));
+        assert!(p.incoming && p.waiting);
+    });
+    click(cx, handle, &format!("pair-accept-in-{}", "cd".repeat(32)));
+    wait_until(cx, "the pairing answer", |cx| {
+        cx.read(|cx| remote.read(cx).pairings().is_empty())
+    });
+    assert_eq!(*agent.paired.lock().unwrap(), [("cd".repeat(32), true)]);
+    // The PC nearby can be asked to pair, and has more commands.
+    cx.read(|cx| assert!(remote.read(cx).rows()[0].can_pair));
+
+    click(cx, handle, "accept-5");
+    wait_until(cx, "the accept", |cx| {
+        cx.read(|cx| remote.read(cx).offers().is_empty())
+    });
+    assert_eq!(
+        *agent.answered.lock().unwrap(),
+        [(5, true, String::new())],
+        "accepted into the receive folder"
+    );
+
+    click(cx, handle, "unsend-t0k3n");
+    wait_until(cx, "the take-back", |cx| {
+        cx.read(|cx| remote.read(cx).sent().first().is_some_and(|s| !s.live))
+    });
+    assert_eq!(*agent.unsent.lock().unwrap(), ["t0k3n"]);
+    assert!(cx.read(|cx| remote.read(cx).notice().is_none()));
+}
+
+/// The filter strip counts each kind of job and shows only the chosen
+/// kind; while a copy runs it shows the live total.
+#[gpui_kit::test]
+async fn the_filter_strip_counts_and_filters_the_jobs(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "filters", RecentPeers::default()).await;
+    pump(cx, &view, |v| v.has_jobs());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        for label in ["All 2", "Active 1", "Needs you 1", "Finished 0"] {
+            assert!(window.find_by_label(label).visible(), "{label}");
+        }
+        assert!(window.find_by_label("Cancel").visible());
+    })
+    .unwrap();
+    assert!(shown(cx, handle, "live-summary"));
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_filter(gannet_gui::model::JobFilter::NeedsYou, cx)
+        });
+        window.render_frame(cx);
+        assert!(
+            window.try_find_by_label("Cancel").is_none(),
+            "the running copy is filtered out"
+        );
+        assert!(window.find_by_label("Overwrite").visible());
+    })
+    .unwrap();
+}
+
+/// Files dropped onto a recent destination are copied there at once, with
+/// the form's options; a first run offers New copy… in the empty list.
+#[gpui_kit::test]
+async fn a_drop_on_a_recent_destination_copies_at_once(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "dropnow", RecentPeers::default()).await;
+    let (a, dest) = if cfg!(windows) {
+        (r"C:\scans\reel1", r"D:\in")
+    } else {
+        ("/scans/reel1", "/in")
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.copy_to(vec![a.into()], dest.to_owned(), window, cx)
+        });
+    })
+    .unwrap();
+    pump(cx, &view, |_| agent.submitted.lock().unwrap().len() == 1);
+    let sent = agent.submitted.lock().unwrap()[0].clone();
+    assert_eq!(sent.local_source, a);
+    assert_eq!(sent.dest, dest);
+    // No sheet was needed.
+    assert!(!shown(cx, handle, "new-copy-start"));
+}
+
+/// Dropped files wait in the list as a draft until it is started; Start
+/// copy says what is missing, then hands the copy to the agent, and the
+/// draft gives way to the job.
+#[gpui_kit::test]
+async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "drafts", RecentPeers::default()).await;
+    let (a, dest) = if cfg!(windows) {
+        (r"C:\scans\reel1", r"D:\in")
+    } else {
+        ("/scans/reel1", "/in")
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.copy_here(vec![a.into()], window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.drafts().len(), 1);
+        assert!(v.is_detail_open());
+        v.shown_draft().expect("the panel shows the draft")
+    });
+    assert!(shown(cx, handle, "draft-missing"), "says what is missing");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .find_by_label("Draft · needs a destination")
+                .visible()
+        );
+    })
+    .unwrap();
+    // Closing the panel keeps the draft.
+    press(cx, handle, "ctrl-\\");
+    cx.read(|cx| assert_eq!(view.read(cx).drafts().len(), 1));
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_draft(draft, window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    type_into(cx, handle, field_id(Field::Dest), dest);
+    assert!(!shown(cx, handle, "draft-missing"));
+    click(cx, handle, "new-copy-start");
+    pump(cx, &view, |v| v.drafts().is_empty());
+    let sent = agent.submitted.lock().unwrap()[0].clone();
+    assert_eq!((sent.local_source.as_str(), sent.dest.as_str()), (a, dest));
+    cx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.shown_draft(), None);
+        assert_eq!(
+            v.job_detail().read(cx).id(),
+            Some(2),
+            "the panel shows the job"
+        );
+    });
+}
+
+/// The Files tab lists the job's files (all, or the ones that need a
+/// look) and the Log tab what happened.
+#[gpui_kit::test]
+async fn the_files_and_log_tabs_show_the_jobs_files_and_events(cx: &mut TestAppContext) {
+    use gannet_gui::job_detail::PanelTab;
+    let (handle, view, _agent) = open(cx, "files", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_detail(5, window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    let detail = cx.read(|cx| view.read(cx).job_detail().clone());
+    cx.update(|cx| detail.update(cx, |d, cx| d.set_tab(PanelTab::Files, cx)));
+    wait_until(cx, "the files", |cx| {
+        cx.read(|cx| detail.read(cx).files().1 == 4)
+    });
+    assert!(shown(cx, handle, "files-count"));
+    cx.read(|cx| assert_eq!(detail.read(cx).files().0[2].note, "read error"));
+    cx.update_window(handle, |_, window, cx| {
+        let at = window.find_by_label("Needs a look").bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    wait_until(cx, "only problems", |cx| {
+        cx.read(|cx| detail.read(cx).files().1 == 3)
+    });
+
+    cx.update(|cx| detail.update(cx, |d, cx| d.set_tab(PanelTab::Log, cx)));
+    settle(cx);
+    assert!(shown(cx, handle, "detail-log"));
+    assert!(!shown(cx, handle, "files-count"));
+}
+
+/// The middle of job `id`'s card.
+fn card_at(window: &mut gpui_kit::Window, id: u64) -> gpui_kit::Point<gpui_kit::Pixels> {
+    window
+        .try_find(SharedString::from(format!("job-card-{id}")))
+        .expect("the card is shown")
+        .bounds()
+        .center()
+}
+
+/// Each job is a card: arrow keys move the selection and Enter opens the
+/// panel; a decision is taken on the card; a draft set up and started on
+/// its card gives way to its job without opening the panel.
+#[gpui_kit::test]
+async fn cards_are_selected_decided_and_started_in_place(cx: &mut TestAppContext) {
+    use gannet_api::v1::ConflictPolicy;
+    let (handle, view, agent) = open(cx, "cards", RecentPeers::default()).await;
+    pump(cx, &view, |v| v.has_jobs());
+    cx.read(|cx| assert_eq!(view.read(cx).card_ids(), [5, 1]));
+    press(cx, handle, "down");
+    cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(5)));
+    press(cx, handle, "down");
+    cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(1)));
+    press(cx, handle, "down");
+    cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(1), "stays on the last"));
+    press(cx, handle, "enter");
+    cx.read(|cx| {
+        assert!(view.read(cx).is_detail_open());
+        assert_eq!(view.read(cx).job_detail().read(cx).id(), Some(1));
+    });
+    press(cx, handle, "escape");
+    cx.read(|cx| assert!(!view.read(cx).is_detail_open()));
+
+    // Overwrite on the card decides all of job 5's conflicts.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = window.find_by_label("Overwrite").bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    wait_until(cx, "the decision to reach the agent", |_| {
+        !agent.resolved.lock().unwrap().is_empty()
+    });
+    let decided = agent.resolved.lock().unwrap()[0].clone();
+    assert_eq!(decided.job, 5);
+    assert_eq!(decided.decision, ConflictPolicy::Overwrite as i32);
+    assert!(decided.paths.is_empty(), "all of them");
+
+    // A draft from dropped files, its destination chosen on the card.
+    let (a, dest) = if cfg!(windows) {
+        (r"C:\scans\reel1", r"D:\in")
+    } else {
+        ("/scans/reel1", "/in")
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.copy_here(vec![a.into()], window, cx);
+            v.close_detail(window, cx);
+        });
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).drafts()[0].id);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_draft(draft, window, cx, |d| {
+                d.set(Field::Dest, dest);
+                d.move_sources = true;
+            });
+        });
+    })
+    .unwrap();
+    settle(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = window.find_by_label("Start move").bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    pump(cx, &view, |v| v.drafts().is_empty());
+    let sent = agent.submitted.lock().unwrap()[0].clone();
+    assert_eq!((sent.local_source.as_str(), sent.dest.as_str()), (a, dest));
+    assert!(sent.r#move);
+    cx.read(|cx| {
+        assert!(!view.read(cx).is_detail_open(), "the panel stays closed");
+        assert_eq!(view.read(cx).selected(), Some(2));
+    });
+}

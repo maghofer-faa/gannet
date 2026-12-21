@@ -1,0 +1,46 @@
+[package]
+name = "gannet-gui"
+description = "gannet desktop GUI: a client of the local gannet agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gannet-api.workspace = true
+# Pinned exactly: gpui-kit 1.0.0 pins gpui 0.3.0.
+gpui-kit = "=1.0.0"
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
+tokio-stream = "0.1.19"
+# Local times (conflicting files: when each side was changed).
+jiff = "1"
+# Drafts and default options kept on this PC.
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# The pin (always on top) reaches the window through its handle.
+raw-window-handle = "0.6"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+# The app icon in the Windows executable.
+winresource = "0.1"
+
+[dev-dependencies]
+# The New copy test compares the form's request with `gannet copy`'s.
+gannet-cli = { path = "../gannet-cli" }
+gpui-kit = { version = "=1.0.0", features = ["test-support"] }
+
+[features]
+# Drive the real window from a script for checks (debug builds only).
+driver = ["gpui-kit/driver"]
+
+[[bin]]
+name = "gannet-gui"
+path = "src/main.rs"

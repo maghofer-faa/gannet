@@ -1,0 +1,1583 @@
+//! The window's view model: what the agent reported, turned into rows and
+//! labels. Pure data and formatting, no GPUI, so it is unit-tested directly.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use gannet_api::v1::{
+    AgentInfo, DeviceList, DropList, JobState, JobStatus, PairingList, TrustedList,
+};
+
+/// How the GUI is connected to the local agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Connection {
+    /// Trying to reach the agent (first attempt, or after it went away).
+    Connecting,
+    /// The agent answers.
+    Connected,
+    /// Nothing answers on the endpoint; the GUI keeps retrying.
+    AgentNotRunning,
+    /// The agent runs but refuses this account.
+    AccessDenied,
+}
+
+impl Connection {
+    /// Short state for the header.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting",
+            Self::Connected => "Connected",
+            Self::AgentNotRunning => "Agent not running",
+            Self::AccessDenied => "Access denied",
+        }
+    }
+}
+
+/// Everything the agent link has learned, shared with the window.
+#[derive(Debug, Clone)]
+pub struct Snapshot {
+    /// Connection state.
+    pub connection: Connection,
+    /// Latest status per job ID.
+    pub jobs: BTreeMap<u64, JobStatus>,
+    /// Jobs whose cancellation was requested and that still run.
+    pub cancelling: BTreeSet<u64>,
+    /// Recent speed of each running job, from its statuses.
+    pub pace: BTreeMap<u64, Pace>,
+    /// Last error from a command (such as Cancel), for the header.
+    pub error: Option<String>,
+    /// What the agent says about itself, once known.
+    pub info: Option<AgentInfo>,
+    /// The devices the agent knows; `None` from an agent before discovery.
+    pub devices: Option<DeviceList>,
+    /// Drops sent and offers got; `None` from an agent before drops.
+    pub drops: Option<DropList>,
+    /// Pairings in progress; `None` from an agent before pairing.
+    pub pairings: Option<PairingList>,
+    /// The PCs this one trusts; `None` from an agent before pairing.
+    pub trusted: Option<TrustedList>,
+    /// Bumped on every change, so the window redraws only when needed.
+    pub revision: u64,
+}
+
+impl Default for Snapshot {
+    fn default() -> Self {
+        Self {
+            connection: Connection::Connecting,
+            jobs: BTreeMap::new(),
+            cancelling: BTreeSet::new(),
+            pace: BTreeMap::new(),
+            error: None,
+            info: None,
+            devices: None,
+            drops: None,
+            pairings: None,
+            trusted: None,
+            revision: 0,
+        }
+    }
+}
+
+impl Snapshot {
+    /// Record a new connection state.
+    pub fn set_connection(&mut self, connection: Connection) {
+        if self.connection != connection {
+            self.connection = connection;
+            self.revision += 1;
+        }
+    }
+
+    /// Record the agent's info.
+    pub fn set_info(&mut self, info: AgentInfo) {
+        if self.info.as_ref() != Some(&info) {
+            self.info = Some(info);
+            self.revision += 1;
+        }
+    }
+
+    /// Record the agent's device list.
+    pub fn set_devices(&mut self, devices: DeviceList) {
+        if self.devices.as_ref() != Some(&devices) {
+            self.devices = Some(devices);
+            self.revision += 1;
+        }
+    }
+
+    /// Record the agent's pairings and trusted PCs.
+    pub fn set_trust(&mut self, pairings: PairingList, trusted: TrustedList) {
+        if self.pairings.as_ref() != Some(&pairings) || self.trusted.as_ref() != Some(&trusted) {
+            self.pairings = Some(pairings);
+            self.trusted = Some(trusted);
+            self.revision += 1;
+        }
+    }
+
+    /// Record the agent's drops and offers.
+    pub fn set_drops(&mut self, drops: DropList) {
+        if self.drops.as_ref() != Some(&drops) {
+            self.drops = Some(drops);
+            self.revision += 1;
+        }
+    }
+
+    /// Replace the job list with the agent's (a ListJobs answer).
+    ///
+    /// A watched job may already hold a newer status than the list (watch
+    /// snapshots arrive more often); [`Snapshot::merge`] keeps the newer one.
+    pub fn apply_list(&mut self, jobs: Vec<JobStatus>) {
+        let ids: BTreeSet<u64> = jobs.iter().map(|j| j.id).collect();
+        let before = self.jobs.len();
+        self.jobs.retain(|id, _| ids.contains(id));
+        self.pace.retain(|id, _| ids.contains(id));
+        let mut changed = self.jobs.len() != before;
+        for job in jobs {
+            changed |= self.merge(job);
+        }
+        if changed {
+            self.revision += 1;
+        }
+    }
+
+    /// Take one job status (from ListJobs or WatchJob). Returns whether it
+    /// changed anything. Does not bump the revision; callers do.
+    pub fn merge(&mut self, job: JobStatus) -> bool {
+        let id = job.id;
+        if is_running(&job) {
+            self.pace
+                .entry(id)
+                .or_default()
+                .sample(job.elapsed_ms, job.bytes_done);
+        } else {
+            self.cancelling.remove(&id);
+            self.pace.remove(&id);
+        }
+        match self.jobs.get(&id) {
+            Some(old) if old == &job => false,
+            // An older snapshot of a job that is still running: keep ours.
+            Some(old) if is_running(&job) && job.elapsed_ms < old.elapsed_ms => false,
+            // A job that has ended does not start running again.
+            Some(old) if !is_running(old) && is_running(&job) => false,
+            _ => {
+                self.jobs.insert(id, job);
+                true
+            }
+        }
+    }
+
+    /// Rows for the table, newest job first.
+    pub fn rows(&self) -> Vec<JobRow> {
+        self.jobs
+            .values()
+            .rev()
+            .map(|j| {
+                let mut row =
+                    JobRow::with_pace(j, self.cancelling.contains(&j.id), self.pace.get(&j.id));
+                self.name_drop(&mut row);
+                row
+            })
+            .collect()
+    }
+
+    /// A job that copies something another PC sent is named by what it is
+    /// and who sent it, not by the drop's token.
+    pub fn name_drop(&self, row: &mut JobRow) {
+        if row.from == "local" {
+            // A copy on this PC: the item's name, the full path in the detail.
+            row.from = "This PC".to_owned();
+            if let Some(name) = std::path::Path::new(&row.source).file_name() {
+                row.source = name.to_string_lossy().into_owned();
+            }
+            return;
+        }
+        if !row.source.starts_with("drop/") {
+            // A PC this one knows goes by its name, not its address; the
+            // detail keeps the address.
+            let known = self.devices.as_ref().and_then(|d| {
+                d.devices
+                    .iter()
+                    .find(|dev| dev.addresses.contains(&row.from))
+            });
+            if let Some(dev) = known.filter(|d| !d.name.is_empty()) {
+                row.from = dev.name.clone();
+            } else if self
+                .info
+                .as_ref()
+                .is_some_and(|i| !i.listen.is_empty() && i.listen == row.from)
+            {
+                row.from = "This PC".to_owned();
+            }
+            return;
+        }
+        let offer = self
+            .drops
+            .as_ref()
+            .and_then(|d| d.offers.iter().find(|o| o.job == row.id));
+        match offer {
+            Some(o) => {
+                row.from = o.name.clone();
+                row.source = format!("{} (sent)", o.item);
+            }
+            None => row.source = "sent to this PC".to_owned(),
+        }
+    }
+}
+
+/// Whether the agent reports the job as running.
+pub fn is_running(job: &JobStatus) -> bool {
+    job.state == JobState::Running as i32 || job.state == JobState::Queued as i32
+}
+
+/// Whether the job moves its files (deletes the originals once copied).
+pub fn is_move(job: &JobStatus) -> bool {
+    job.request.as_ref().is_some_and(|r| r.r#move)
+}
+
+/// Whether Resume applies: the job stopped before every file was copied.
+pub fn is_resumable(job: &JobStatus) -> bool {
+    match JobState::try_from(job.state).unwrap_or(JobState::Unspecified) {
+        JobState::Paused | JobState::Cancelled | JobState::Failed | JobState::Interrupted => true,
+        JobState::Done => !job.failed.is_empty() || !job.flagged.is_empty(),
+        _ => false,
+    }
+}
+
+/// What a job's row says about it: its state, as people act on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowStatus {
+    /// Copying.
+    Running,
+    /// Cancel was asked for; still running.
+    Cancelling,
+    /// Ended with every file accounted for.
+    Done,
+    /// Ended with conflicts that wait for a decision.
+    NeedsDecision,
+    /// Ended, but some files failed or changed during the copy.
+    DoneWithErrors,
+    /// Did not run to the end.
+    Failed,
+    /// Stopped on request.
+    Cancelled,
+    /// Cut off by an agent stop; running the copy again resumes it.
+    Interrupted,
+    /// Waiting for another copy to the same disk.
+    Queued,
+    /// Stopped by Pause; Resume goes on.
+    Paused,
+    /// Not started: files picked or dropped, waiting for a destination or
+    /// for Start copy (it lives in the window, not the agent).
+    Draft,
+}
+
+impl RowStatus {
+    /// The status of `job`.
+    pub fn of(job: &JobStatus, cancelling: bool) -> Self {
+        match JobState::try_from(job.state).unwrap_or(JobState::Unspecified) {
+            JobState::Running if cancelling => Self::Cancelling,
+            JobState::Running => Self::Running,
+            JobState::Queued if cancelling => Self::Cancelling,
+            JobState::Queued => Self::Queued,
+            JobState::Paused => Self::Paused,
+            JobState::Done if !job.conflicts.is_empty() => Self::NeedsDecision,
+            JobState::Done if !job.failed.is_empty() || !job.flagged.is_empty() => {
+                Self::DoneWithErrors
+            }
+            JobState::Done => Self::Done,
+            JobState::Failed | JobState::Unspecified => Self::Failed,
+            JobState::Cancelled => Self::Cancelled,
+            JobState::Interrupted => Self::Interrupted,
+        }
+    }
+
+    /// The word shown with the state's icon.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Cancelling => "Cancelling",
+            Self::Done => "Done",
+            Self::NeedsDecision => "Needs decision",
+            Self::DoneWithErrors => "Done, with errors",
+            Self::Failed => "Failed",
+            Self::Cancelled => "Cancelled",
+            Self::Interrupted => "Interrupted",
+            Self::Queued => "Queued",
+            Self::Paused => "Paused",
+            Self::Draft => "Draft",
+        }
+    }
+}
+
+/// One table row, already formatted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobRow {
+    /// Job ID (stable identity of the row).
+    pub id: u64,
+    /// What the row says about the job.
+    pub status: RowStatus,
+    /// State label.
+    pub state: &'static str,
+    /// Whether Cancel and Pause apply (running or queued).
+    pub running: bool,
+    /// Whether Resume applies.
+    pub resumable: bool,
+    /// Whether Copy again applies: not to what another PC sent, which
+    /// only that PC can offer again.
+    pub can_copy_again: bool,
+    /// Cancellation requested, job still running.
+    pub cancelling: bool,
+    /// Sender, `host:port`.
+    pub from: String,
+    /// Export (and path inside it) on the sender.
+    pub source: String,
+    /// Destination folder here.
+    pub dest: String,
+    /// Its last folders, for a narrow column (the full path is in `dest`).
+    pub dest_short: String,
+    /// `done/total files`.
+    pub files: String,
+    /// `done / total` bytes.
+    pub bytes: String,
+    /// Completed share, 0–100.
+    pub percent: f32,
+    /// Whether a bar tells anything: not for a job that ended before it
+    /// knew what to copy.
+    pub show_bar: bool,
+    /// Short progress for the list: share and time left while running,
+    /// what was copied once ended, why it failed.
+    pub progress: String,
+    /// The full counts, for a tooltip.
+    pub progress_detail: String,
+    /// Transfer rate, empty once the job has ended without data.
+    pub speed: String,
+    /// Streams fetching now, empty when none.
+    pub streams: String,
+    /// Why the job failed, or empty.
+    pub error: String,
+}
+
+impl JobRow {
+    /// Format one job, with no recent pace to go by (time left from the
+    /// whole run's average).
+    pub fn new(job: &JobStatus, cancelling: bool) -> Self {
+        Self::with_pace(job, cancelling, None)
+    }
+
+    /// Format one job; `pace` is its recent speed, when followed.
+    pub fn with_pace(job: &JobStatus, cancelling: bool, pace: Option<&Pace>) -> Self {
+        let running = is_running(job);
+        let percent = if job.bytes_total > 0 {
+            (job.bytes_done as f64 / job.bytes_total as f64 * 100.0) as f32
+        } else if job.files_total > 0 {
+            (job.files_done as f64 / job.files_total as f64 * 100.0) as f32
+        } else if running || job.state == JobState::Interrupted as i32 {
+            0.0
+        } else {
+            100.0
+        };
+        let status = RowStatus::of(job, cancelling);
+        // A bar only where the share tells something: a copy that moves, or
+        // one that stopped part way. A finished copy is a receipt.
+        let known = job.files_total > 0 || job.bytes_total > 0;
+        let show_bar = match status {
+            RowStatus::Running | RowStatus::Cancelling => true,
+            RowStatus::Paused | RowStatus::Interrupted | RowStatus::Cancelled => {
+                known && percent < 100.0
+            }
+            _ => false,
+        };
+        let files = format!(
+            "{} of {} files",
+            thousands(job.files_done),
+            thousands(job.files_total)
+        );
+        let data = format!(
+            "{} of {}",
+            human_bytes(job.bytes_done),
+            human_bytes(job.bytes_total)
+        );
+        let short_data = format!(
+            "{} / {}",
+            human_bytes(job.bytes_done),
+            human_bytes(job.bytes_total)
+        );
+        let pct = format!("{:.0}%", percent.floor());
+        let count = |n: u64, one: &str, many: &str| {
+            format!("{} {}", thousands(n), if n == 1 { one } else { many })
+        };
+        let speed_now = pace.and_then(Pace::speed);
+        let progress = match status {
+            RowStatus::Draft => String::new(),
+            RowStatus::Queued => match disk_of(&job.dest) {
+                Some(disk) => format!("Waiting for {disk}"),
+                None => "Waiting for the copy to the same disk".to_owned(),
+            },
+            RowStatus::Running | RowStatus::Cancelling if !known => "Listing files…".to_owned(),
+            RowStatus::Running | RowStatus::Cancelling => {
+                let left = match (pace, time_left_with(job, speed_now)) {
+                    (Some(p), _) if p.stalled() => "Stalled".to_owned(),
+                    (_, Some(secs)) => time_left_text(secs),
+                    _ => "Calculating time left…".to_owned(),
+                };
+                format!("{pct} · {short_data} · {left}")
+            }
+            _ if !job.error.is_empty() => job.error.clone(),
+            RowStatus::Paused => format!("Paused at {pct} · {short_data}"),
+            RowStatus::Interrupted => format!("Interrupted at {pct} · {short_data}"),
+            RowStatus::Cancelled => format!(
+                "Cancelled at {pct} · {} copied",
+                human_bytes(job.bytes_done)
+            ),
+            RowStatus::NeedsDecision => {
+                let n = job.conflicts.len() as u64;
+                format!(
+                    "{} · {} of {} verified",
+                    count(n, "conflict", "conflicts"),
+                    thousands(job.files_total.saturating_sub(n)),
+                    thousands(job.files_total)
+                )
+            }
+            RowStatus::DoneWithErrors => {
+                let bad = (job.failed.len() + job.flagged.len()) as u64;
+                let why = job
+                    .failed
+                    .first()
+                    .or(job.flagged.first())
+                    .map(|f| format!(" · {}", one_line(&f.reason)))
+                    .unwrap_or_default();
+                format!(
+                    "{} of {} failed{why}",
+                    thousands(bad),
+                    thousands(job.files_total)
+                )
+            }
+            RowStatus::Done if is_move(job) => {
+                let kept = job.not_moved.len();
+                let moved = format!(
+                    "{} moved · {}",
+                    count(job.moved, "file", "files"),
+                    human_bytes(job.bytes_total)
+                );
+                if kept == 0 {
+                    moved
+                } else {
+                    format!("{moved} · {kept} left in place")
+                }
+            }
+            RowStatus::Done => format!(
+                "{} · {} · Verified",
+                count(job.files_total, "file", "files"),
+                human_bytes(job.bytes_total)
+            ),
+            RowStatus::Failed => "Failed".to_owned(),
+        };
+        let speed = match status {
+            RowStatus::Running | RowStatus::Cancelling => {
+                if pace.is_some_and(Pace::stalled) {
+                    "0 B/s".to_owned()
+                } else {
+                    format!("{}/s", human_bytes(speed_now.unwrap_or_else(|| rate(job))))
+                }
+            }
+            RowStatus::Queued | RowStatus::Paused | RowStatus::Interrupted | RowStatus::Draft => {
+                String::new()
+            }
+            // Ended: the run's average, when it moved data.
+            _ if job.bytes_done > job.bytes_skipped => format!("{}/s", human_bytes(rate(job))),
+            _ => String::new(),
+        };
+        Self {
+            id: job.id,
+            status,
+            state: status.label(),
+            running,
+            resumable: is_resumable(job),
+            can_copy_again: !job.source.starts_with("drop/"),
+            cancelling: cancelling && running,
+            from: job.from.clone(),
+            source: job.source.clone(),
+            dest: job.dest.clone(),
+            dest_short: short_path(&job.dest),
+            show_bar,
+            progress,
+            progress_detail: format!("{files} · {data}"),
+            files: format!("{}/{}", job.files_done, job.files_total),
+            bytes: short_data,
+            percent: percent.clamp(0.0, 100.0),
+            speed,
+            streams: if running {
+                job.streams.to_string()
+            } else {
+                String::new()
+            },
+            error: job.error.clone(),
+        }
+    }
+}
+
+/// Which jobs the list shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum JobFilter {
+    /// Every job.
+    #[default]
+    All,
+    /// Running, queued, paused or interrupted: copies not finished.
+    Active,
+    /// Conflicts to decide, or files that failed.
+    NeedsYou,
+    /// Done (with or without errors), failed or cancelled.
+    Finished,
+}
+
+impl JobFilter {
+    /// Every filter, in the strip's order.
+    pub const ALL: [Self; 4] = [Self::All, Self::Active, Self::NeedsYou, Self::Finished];
+
+    /// Its label in the strip.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Active => "Active",
+            Self::NeedsYou => "Needs you",
+            Self::Finished => "Finished",
+        }
+    }
+
+    /// Whether a row with `status` is shown.
+    pub fn keeps(self, status: RowStatus) -> bool {
+        use RowStatus::*;
+        match self {
+            Self::All => true,
+            Self::Active => matches!(
+                status,
+                Running | Cancelling | Queued | Paused | Interrupted | Draft
+            ),
+            Self::NeedsYou => matches!(status, NeedsDecision | DoneWithErrors | Failed),
+            Self::Finished => matches!(status, Done | DoneWithErrors | Failed | Cancelled),
+        }
+    }
+}
+
+/// When a job ended, in Unix seconds (its start plus its time); `None`
+/// while it runs.
+pub fn ended_unix(job: &JobStatus) -> Option<u64> {
+    (!is_running(job)).then(|| job.started_unix + job.elapsed_ms / 1000)
+}
+
+/// Whether Clear finished takes this row away: a quiet ending (done or
+/// cancelled), not one that still needs you.
+pub fn clears(status: RowStatus) -> bool {
+    matches!(status, RowStatus::Done | RowStatus::Cancelled)
+}
+
+/// The line on the right of the filter strip while copies run: total speed,
+/// how many run, and the longest time left. `None` when none runs.
+pub fn live_summary(snapshot: &Snapshot) -> Option<String> {
+    let running: Vec<&JobStatus> = snapshot
+        .jobs
+        .values()
+        .filter(|j| j.state == JobState::Running as i32)
+        .collect();
+    if running.is_empty() {
+        return None;
+    }
+    let pace = |j: &JobStatus| snapshot.pace.get(&j.id);
+    let speed: u64 = running
+        .iter()
+        .map(|j| pace(j).and_then(Pace::speed).unwrap_or_else(|| rate(j)))
+        .sum();
+    let left = running
+        .iter()
+        .map(|j| time_left_with(j, pace(j).and_then(Pace::speed)))
+        .collect::<Option<Vec<u64>>>()
+        .and_then(|v| v.into_iter().max());
+    let n = running.len();
+    let mut line = format!("{}/s · {n} running", human_bytes(speed));
+    if let Some(secs) = left {
+        line += &format!(" · {}", time_left_text(secs));
+    }
+    Some(line)
+}
+
+/// The drive or share a path is on, as people name it: `D:\`,
+/// `\\nas01\renders`; `None` for other paths.
+pub fn disk_of(path: &str) -> Option<String> {
+    let b = path.as_bytes();
+    if b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic() {
+        return Some(format!("{}:\\", (b[0] as char).to_ascii_uppercase()));
+    }
+    let rest = path.strip_prefix(r"\\")?;
+    let mut parts = rest.split('\\').filter(|p| !p.is_empty());
+    let (host, share) = (parts.next()?, parts.next()?);
+    Some(format!(r"\\{host}\{share}"))
+}
+
+/// An error cut to one short line for a row; the detail has all of it.
+fn one_line(reason: &str) -> String {
+    let r = reason.lines().next().unwrap_or("").trim();
+    if r.chars().count() > 60 {
+        let mut out: String = r.chars().take(59).collect();
+        out.push('…');
+        out
+    } else {
+        r.to_owned()
+    }
+}
+
+/// A followed job's recent speed: samples of (elapsed ms, bytes done) from
+/// the agent, kept for the last few seconds.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Pace {
+    samples: std::collections::VecDeque<(u64, u64)>,
+    /// Elapsed ms when bytes last grew.
+    moved_at: u64,
+    /// Speed over the last minute, one point a second or so: (elapsed ms,
+    /// bytes per second), for the detail's graph.
+    trail: std::collections::VecDeque<(u64, u64)>,
+    /// Where the last trail point was taken: (elapsed ms, bytes done).
+    trail_from: Option<(u64, u64)>,
+}
+
+/// How much of a copy's speed the graph shows.
+const TRAIL_MS: u64 = 60_000;
+
+/// How far back the recent speed looks.
+const PACE_WINDOW_MS: u64 = 8_000;
+/// Time left shows once the recent speed spans this much.
+const PACE_SETTLE_MS: u64 = 2_000;
+/// No new bytes for this long reads as stalled.
+const STALL_MS: u64 = 4_000;
+
+impl Pace {
+    /// Take a status of the job (its elapsed time and bytes done).
+    pub fn sample(&mut self, elapsed_ms: u64, bytes_done: u64) {
+        match self.samples.back() {
+            Some(&(t, _)) if elapsed_ms <= t => return,
+            Some(&(_, b)) if bytes_done > b => self.moved_at = elapsed_ms,
+            None => self.moved_at = elapsed_ms,
+            _ => {}
+        }
+        self.samples.push_back((elapsed_ms, bytes_done));
+        match self.trail_from {
+            Some((t, b)) if elapsed_ms >= t + 1000 => {
+                let bps = bytes_done.saturating_sub(b) * 1000 / (elapsed_ms - t);
+                self.trail.push_back((elapsed_ms, bps));
+                self.trail_from = Some((elapsed_ms, bytes_done));
+                while self
+                    .trail
+                    .front()
+                    .is_some_and(|&(t0, _)| elapsed_ms.saturating_sub(t0) > TRAIL_MS)
+                {
+                    self.trail.pop_front();
+                }
+            }
+            Some(_) => {}
+            None => self.trail_from = Some((elapsed_ms, bytes_done)),
+        }
+        while self.samples.len() > 2
+            && self
+                .samples
+                .front()
+                .is_some_and(|&(t, _)| elapsed_ms.saturating_sub(t) > PACE_WINDOW_MS)
+        {
+            self.samples.pop_front();
+        }
+    }
+
+    /// Bytes per second over the recent window, once it spans enough time.
+    pub fn speed(&self) -> Option<u64> {
+        let (&(t0, b0), &(t1, b1)) = (self.samples.front()?, self.samples.back()?);
+        let span = t1.saturating_sub(t0);
+        (span >= PACE_SETTLE_MS).then(|| b1.saturating_sub(b0) * 1000 / span.max(1))
+    }
+
+    /// The speed over the last minute: (elapsed ms, bytes per second).
+    pub fn trail(&self) -> Vec<(u64, u64)> {
+        self.trail.iter().copied().collect()
+    }
+
+    /// The highest speed in the last minute.
+    pub fn peak(&self) -> u64 {
+        self.trail.iter().map(|&(_, b)| b).max().unwrap_or(0)
+    }
+
+    /// No new bytes for a while, though the copy runs.
+    pub fn stalled(&self) -> bool {
+        self.samples
+            .back()
+            .is_some_and(|&(t, _)| t.saturating_sub(self.moved_at) >= STALL_MS)
+    }
+}
+
+/// Seconds until a running job ends at `speed` (its recent speed), or at
+/// this run's average once two seconds in; `None` while there is no rate
+/// to go by.
+pub fn time_left_with(job: &JobStatus, speed: Option<u64>) -> Option<u64> {
+    if !is_running(job) || job.bytes_total == 0 {
+        return None;
+    }
+    let rate = match speed {
+        Some(s) => s,
+        None if job.elapsed_ms >= PACE_SETTLE_MS => rate(job),
+        None => return None,
+    };
+    (rate > 0).then(|| {
+        job.bytes_total
+            .saturating_sub(job.bytes_done)
+            .div_ceil(rate)
+    })
+}
+
+/// Seconds until a running job ends at this run's average.
+pub fn time_left(job: &JobStatus) -> Option<u64> {
+    time_left_with(job, None)
+}
+
+/// `about 3 min left`, rounded the way people say it.
+pub fn time_left_text(secs: u64) -> String {
+    match secs {
+        0..60 => "less than a minute left".to_owned(),
+        60..3600 => format!("about {} min left", secs.div_ceil(60)),
+        _ => {
+            let mins = secs.div_ceil(60);
+            format!("about {} h {:02} min left", mins / 60, mins % 60)
+        }
+    }
+}
+
+/// The last two parts of a path, after `…`, when there are more: the
+/// folders that tell copies apart.
+pub fn short_path(path: &str) -> String {
+    let sep = if path.contains('\\') { '\\' } else { '/' };
+    let parts: Vec<&str> = path.split(sep).filter(|p| !p.is_empty()).collect();
+    if parts.len() <= 3 {
+        return path.to_owned();
+    }
+    format!("…{sep}{}", parts[parts.len() - 2..].join(&sep.to_string()))
+}
+
+/// `30,000`: digits in groups of three.
+pub fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Bytes per second transferred by this run: the same formula as the CLI's
+/// progress line, so bytes that were already complete (resume, skipped
+/// files) do not inflate it.
+pub fn rate(job: &JobStatus) -> u64 {
+    let secs = (job.elapsed_ms as f64 / 1000.0).max(0.001);
+    (job.bytes_done.saturating_sub(job.bytes_skipped) as f64 / secs) as u64
+}
+
+/// State label, as the CLI prints it.
+pub fn state_name(job: &JobStatus) -> &'static str {
+    match JobState::try_from(job.state).unwrap_or(JobState::Unspecified) {
+        JobState::Running => "running",
+        JobState::Done => "done",
+        JobState::Failed => "failed",
+        JobState::Cancelled => "cancelled",
+        JobState::Interrupted => "interrupted",
+        JobState::Queued => "queued",
+        JobState::Paused => "paused",
+        JobState::Unspecified => "unknown",
+    }
+}
+
+/// `path` with a zero-width space after each separator, so a long path
+/// wraps between folders rather than inside a name or after the drive.
+pub fn breakable_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + path.len() / 8);
+    for c in path.chars() {
+        out.push(c);
+        if c == '\\' || c == '/' {
+            out.push('\u{200b}');
+        }
+    }
+    out
+}
+
+/// The Setup tab's facts: Copy or Move, existing files, filters.
+pub fn setup_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
+    use gannet_api::v1::ConflictPolicy as Api;
+    let Some(r) = &job.request else {
+        return vec![("Settings", "Not recorded by this agent".to_owned())];
+    };
+    let policy = match Api::try_from(r.on_conflict) {
+        Ok(Api::Overwrite) => "Overwrite",
+        Ok(Api::Skip) => "Skip existing",
+        Ok(Api::Rename) => "Rename the old file",
+        Ok(Api::Ask) => "Ask",
+        _ => "Skip identical",
+    };
+    let mut facts = vec![
+        (
+            "Operation",
+            if r.r#move { "Move" } else { "Copy" }.to_owned(),
+        ),
+        ("Existing files", policy.to_owned()),
+    ];
+    let f = r.filter.clone().unwrap_or_default();
+    let mut filters = Vec::new();
+    if !f.include.is_empty() {
+        filters.push(format!("only {}", f.include.join(", ")));
+    }
+    if !f.exclude.is_empty() {
+        filters.push(format!("not {}", f.exclude.join(", ")));
+    }
+    if f.frame_first.is_some() || f.frame_last.is_some() {
+        filters.push(format!(
+            "frames {}–{}",
+            f.frame_first.map(|n| n.to_string()).unwrap_or_default(),
+            f.frame_last.map(|n| n.to_string()).unwrap_or_default()
+        ));
+    }
+    if f.min_size.is_some() || f.max_size.is_some() {
+        filters.push("by size".to_owned());
+    }
+    if f.newer_than.is_some() || f.older_than.is_some() {
+        filters.push("by date".to_owned());
+    }
+    facts.push((
+        "Filters",
+        if filters.is_empty() {
+            "Every file".to_owned()
+        } else {
+            filters.join(" · ")
+        },
+    ));
+    facts
+}
+
+/// The Options tab's facts: how the job checks and copies.
+pub fn option_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
+    let Some(r) = &job.request else {
+        return vec![("Options", "Not recorded by this agent".to_owned())];
+    };
+    let yes = |b: bool| if b { "Yes" } else { "No" }.to_owned();
+    vec![
+        (
+            "Verification",
+            if r.verify_read_back {
+                "XXH3 while copying, and read back from disk".to_owned()
+            } else {
+                "XXH3 while copying".to_owned()
+            },
+        ),
+        ("Compare by contents", yes(r.compare_hash)),
+        ("Keep creation times", yes(r.keep_created)),
+        ("Keep attributes", yes(r.keep_attributes)),
+        (
+            "Streams",
+            if r.streams == 0 {
+                "Automatic".to_owned()
+            } else {
+                r.streams.to_string()
+            },
+        ),
+        ("Continue after restart", yes(r.auto_resume != Some(false))),
+    ]
+}
+
+/// The detail pane's title and the line under it: the item the job
+/// copies, by its own name, then what kind of job it is and from where.
+pub fn detail_title(job: &JobStatus) -> (String, String) {
+    let local = job.from == "local";
+    let name = if local {
+        std::path::Path::new(&job.source)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| job.source.clone())
+    } else if job.source.starts_with("drop/") {
+        "Sent to this PC".to_owned()
+    } else {
+        job.source
+            .rsplit('/')
+            .find(|p| !p.is_empty())
+            .unwrap_or(&job.source)
+            .to_owned()
+    };
+    let kind = if is_move(job) { "Move" } else { "Copy" };
+    let from = if local { "This PC" } else { job.from.as_str() };
+    (name, format!("{kind} · from {from} · job {}", job.id))
+}
+
+/// Where the source is, in full: a path on this PC, or the PC and the
+/// export path on it.
+pub fn source_location(job: &JobStatus) -> String {
+    if job.from == "local" {
+        job.source.clone()
+    } else {
+        format!("{} · {}", job.from, job.source)
+    }
+}
+
+/// How the two sides of a conflict differ, in two words, and each side in
+/// a line: size and when it was changed, in this PC's time.
+pub fn conflict_lines(c: &gannet_api::v1::ConflictFile) -> (String, String, String) {
+    const SAME_TIME_NS: i64 = 2_000_000_000;
+    let tag = if c.source_mtime > c.dest_mtime + SAME_TIME_NS {
+        "Source newer"
+    } else if c.source_mtime + SAME_TIME_NS < c.dest_mtime {
+        "Source older"
+    } else if c.source_size != c.dest_size {
+        "Different size"
+    } else {
+        "Different contents"
+    };
+    let side = |size: u64, mtime: i64| format!("{} · {}", human_bytes(size), local_time(mtime));
+    (
+        tag.to_owned(),
+        format!("Source: {}", side(c.source_size, c.source_mtime)),
+        format!("Existing: {}", side(c.dest_size, c.dest_mtime)),
+    )
+}
+
+/// The local clock time of `ns` (Unix nanoseconds), with seconds.
+pub fn clock_time(ns: i64) -> String {
+    jiff::Timestamp::from_nanosecond(i128::from(ns))
+        .map(|at| {
+            at.to_zoned_datetime(jiff::tz::TimeZone::system())
+                .strftime("%H:%M:%S")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
+/// A file time (ns since the epoch) as people read it here: "today 14:22",
+/// "yesterday 09:10", else the date.
+pub fn local_time(ns: i64) -> String {
+    let tz = jiff::tz::TimeZone::system();
+    let Ok(at) = jiff::Timestamp::from_nanosecond(i128::from(ns)) else {
+        return String::new();
+    };
+    let at = at.to_zoned_datetime(tz.clone());
+    let today = jiff::Timestamp::now().to_zoned_datetime(tz).date();
+    let clock = at.strftime("%H:%M").to_string();
+    if at.date() == today {
+        format!("today {clock}")
+    } else if today.yesterday().is_ok_and(|y| y == at.date()) {
+        format!("yesterday {clock}")
+    } else {
+        format!("{} {clock}", at.strftime("%Y-%m-%d"))
+    }
+}
+
+/// The facts shown at the top of a job's detail, as (label, value) pairs;
+/// counts that are zero and do not tell anything are left out.
+pub fn detail_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
+    let mut facts = vec![
+        (
+            "Files",
+            format!("{} of {}", job.files_done, job.files_total),
+        ),
+        (
+            "Data",
+            format!(
+                "{} of {}",
+                human_bytes(job.bytes_done),
+                human_bytes(job.bytes_total)
+            ),
+        ),
+        ("Time", duration(job.elapsed_ms)),
+    ];
+    if is_running(job) || job.bytes_done > job.bytes_skipped {
+        facts.push(("Speed", format!("{}/s", human_bytes(rate(job)))));
+    }
+    if is_running(job) {
+        facts.push(("Streams", job.streams.to_string()));
+    }
+    // Every file the job looked at lands in one of these, so they add up to
+    // the files total once it ended.
+    let counts = [
+        ("Verified", job.verified),
+        ("Skipped", job.skipped),
+        ("Already there", job.identical),
+        ("Conflicts", job.conflicts.len() as u64),
+        ("Failed", job.failed.len() as u64),
+        ("Changed during the copy", job.flagged.len() as u64),
+        ("Left out by filter", job.filtered),
+        ("Left out by sender", job.sender_skipped),
+    ];
+    for (label, n) in counts {
+        if n > 0 {
+            facts.push((label, n.to_string()));
+        }
+    }
+    if is_move(job) && job.state == JobState::Done as i32 {
+        facts.push(("Originals deleted", job.moved.to_string()));
+    }
+    facts
+}
+
+/// `12.3 s`, `4 min 05 s`, `1 h 02 min`.
+pub fn duration(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 60 {
+        format!("{:.1} s", ms as f64 / 1000.0)
+    } else if s < 3600 {
+        format!("{} min {:02} s", s / 60, s % 60)
+    } else {
+        format!("{} h {:02} min", s / 3600, s / 60 % 60)
+    }
+}
+
+/// One line about the agent for the header: machine, version, exports.
+/// The uptime is left out so the line changes only when something does.
+pub fn info_line(info: &AgentInfo) -> String {
+    let exports = if info.exports.is_empty() {
+        "no exports".to_string()
+    } else {
+        let names: Vec<&str> = info.exports.iter().map(|e| e.name.as_str()).collect();
+        format!("exports: {}", names.join(", "))
+    };
+    let listen = if info.listen.is_empty() {
+        "receive only".to_string()
+    } else {
+        format!("listening on {}", info.listen)
+    };
+    format!(
+        "{} · gannet {} · {listen} · {exports}",
+        info.hostname, info.version
+    )
+}
+
+/// Decimal units, one decimal, as the CLI prints them.
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1000.0 && u < UNITS.len() - 1 {
+        v /= 1000.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// What to do when the agent does not answer: a sentence, and the command
+/// to run when there is one. `service` is how this PC's agent ran when the
+/// window last saw it: a Windows service's name, `""` for a console agent,
+/// `None` when it never answered.
+pub fn start_hint(service: Option<&str>) -> (String, Option<String>) {
+    const RECONNECTS: &str = "This window reconnects by itself.";
+    match service {
+        Some(name) if !name.is_empty() => {
+            let command = if name == "gannet-agent" {
+                "gannet-agent service start".to_owned()
+            } else {
+                format!("gannet-agent service start --name {name}")
+            };
+            (
+                format!(
+                    "The agent runs as the Windows service {name}. Start it from a command \
+                     prompt run as administrator. {RECONNECTS}"
+                ),
+                Some(command),
+            )
+        }
+        Some(_) => (
+            format!("Start gannet-agent on this PC again. {RECONNECTS}"),
+            Some("gannet-agent".to_owned()),
+        ),
+        None if cfg!(windows) => (
+            format!(
+                "Start gannet-agent on this PC, or its service with \"gannet-agent service \
+                 start\" as administrator. {RECONNECTS}"
+            ),
+            None,
+        ),
+        None => (
+            format!(
+                "Start gannet-agent on this PC, or its systemd unit with \"systemctl start \
+                 gannet-agent\". {RECONNECTS}"
+            ),
+            None,
+        ),
+    }
+}
+
+/// Why this account may not use the agent, and who can change that.
+pub fn access_denied_help(account: &str) -> String {
+    let who = if account.is_empty() {
+        "This account".to_owned()
+    } else {
+        format!("This account ({account})")
+    };
+    format!(
+        "{who} may not use the gannet agent on this PC. An administrator can add it under \
+         Settings, Allowed users, or to allowed_users in the agent's settings.toml, and then \
+         restart the agent."
+    )
+}
+
+/// The account this window runs as, for people: `DOMAIN\name` or a Unix
+/// user name; empty when it cannot be told.
+pub fn this_account() -> String {
+    let env = |k| std::env::var(k).ok().filter(|v: &String| !v.is_empty());
+    if cfg!(windows) {
+        match (env("USERDOMAIN"), env("USERNAME")) {
+            (Some(d), Some(u)) => format!("{d}\\{u}"),
+            (None, Some(u)) => u,
+            _ => String::new(),
+        }
+    } else {
+        env("USER").or_else(|| env("LOGNAME")).unwrap_or_default()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gannet_api::v1::SubmitJobRequest;
+
+    fn job(id: u64, state: JobState, done: u64, elapsed_ms: u64) -> JobStatus {
+        JobStatus {
+            id,
+            state: state as i32,
+            from: "192.0.2.54:7700".into(),
+            source: "scans".into(),
+            dest: r"F:\tmp\full".into(),
+            files_total: 10,
+            files_done: 4,
+            bytes_total: 10_000_000_000,
+            bytes_done: done,
+            elapsed_ms,
+            streams: 3,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_received_drop_is_named_by_what_and_who() {
+        let mut s = Snapshot::default();
+        let mut j = job(4, JobState::Running, 0, 0);
+        j.source = "drop/abc".into();
+        s.apply_list(vec![j]);
+        assert_eq!(s.rows()[0].source, "sent to this PC");
+        s.set_drops(DropList {
+            offers: vec![gannet_api::v1::IncomingOffer {
+                name: "Edit bay".into(),
+                item: "reel1".into(),
+                job: 4,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let row = &s.rows()[0];
+        assert_eq!(
+            (row.from.as_str(), row.source.as_str()),
+            ("Edit bay", "reel1 (sent)")
+        );
+    }
+
+    #[test]
+    fn detail_facts_skip_empty_counts() {
+        let mut j = job(3, JobState::Done, 10_000_000_000, 8_000);
+        j.verified = 4;
+        let facts = detail_facts(&j);
+        let labels: Vec<&str> = facts.iter().map(|(l, _)| *l).collect();
+        assert_eq!(labels, ["Files", "Data", "Time", "Speed", "Verified"]);
+        assert_eq!(source_location(&j), "192.0.2.54:7700 · scans");
+        assert_eq!(facts[2].1, "8.0 s");
+        assert_eq!(duration(245_000), "4 min 05 s");
+        assert_eq!(duration(3_720_000), "1 h 02 min");
+    }
+
+    #[test]
+    fn bytes_are_human() {
+        assert_eq!(human_bytes(999), "999 B");
+        assert_eq!(human_bytes(12_500_000), "12.5 MB");
+        assert_eq!(human_bytes(10_000_000_000_000), "10.0 TB");
+    }
+
+    #[test]
+    fn rate_ignores_bytes_skipped_on_resume() {
+        let s = JobStatus {
+            bytes_done: 6_000_000_000,
+            bytes_skipped: 5_000_000_000,
+            elapsed_ms: 1000,
+            ..Default::default()
+        };
+        assert_eq!(rate(&s), 1_000_000_000);
+        // No time yet: no division by zero.
+        assert_eq!(rate(&JobStatus::default()), 0);
+    }
+
+    #[test]
+    fn a_running_row_is_formatted_like_the_cli() {
+        let row = JobRow::new(&job(7, JobState::Running, 2_500_000_000, 2000), false);
+        assert_eq!(row.id, 7);
+        assert_eq!(row.state, "Running");
+        assert!(row.running && !row.cancelling);
+        assert_eq!(row.files, "4/10");
+        assert_eq!(row.bytes, "2.5 GB / 10.0 GB");
+        assert_eq!(row.speed, "1.2 GB/s");
+        assert_eq!(row.streams, "3");
+        assert!((row.percent - 25.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn ended_rows_show_no_streams_and_a_full_bar_when_empty() {
+        let mut j = job(1, JobState::Done, 0, 10);
+        j.bytes_total = 0;
+        j.files_total = 0;
+        let row = JobRow::new(&j, true);
+        assert_eq!(row.state, "Done", "a finished job is not cancelling");
+        assert!(!row.cancelling && !row.running);
+        assert_eq!(row.streams, "");
+        assert_eq!(row.percent, 100.0);
+        assert_eq!(row.speed, "", "nothing moved, no speed");
+    }
+
+    #[test]
+    fn cancelling_shows_until_the_job_ends() {
+        let mut s = Snapshot::default();
+        s.apply_list(vec![job(3, JobState::Running, 1, 100)]);
+        s.cancelling.insert(3);
+        assert_eq!(s.rows()[0].state, "Cancelling");
+        s.apply_list(vec![job(3, JobState::Cancelled, 1, 200)]);
+        assert_eq!(s.rows()[0].state, "Cancelled");
+        assert!(s.cancelling.is_empty());
+    }
+
+    #[test]
+    fn rows_are_newest_first_and_follow_the_list() {
+        let mut s = Snapshot::default();
+        s.apply_list(vec![
+            job(1, JobState::Done, 1, 1),
+            job(2, JobState::Running, 1, 1),
+        ]);
+        let r0 = s.revision;
+        assert_eq!(s.rows().iter().map(|r| r.id).collect::<Vec<_>>(), [2, 1]);
+        // The same list again changes nothing.
+        s.apply_list(vec![
+            job(1, JobState::Done, 1, 1),
+            job(2, JobState::Running, 1, 1),
+        ]);
+        assert_eq!(s.revision, r0);
+        // A job the agent no longer lists (agent restarted) disappears.
+        s.apply_list(vec![job(2, JobState::Running, 2, 2)]);
+        assert_eq!(s.rows().len(), 1);
+        assert!(s.revision > r0);
+    }
+
+    #[test]
+    fn an_older_snapshot_does_not_move_progress_back() {
+        let mut s = Snapshot::default();
+        assert!(s.merge(job(5, JobState::Running, 900, 900)));
+        // The list answer was taken before the last watch snapshot.
+        assert!(!s.merge(job(5, JobState::Running, 800, 800)));
+        assert_eq!(s.jobs[&5].bytes_done, 900);
+        // The end state always wins, and a late running snapshot cannot undo it.
+        assert!(s.merge(job(5, JobState::Done, 1000, 950)));
+        assert!(!s.merge(job(5, JobState::Running, 999, 999)));
+        assert_eq!(s.jobs[&5].state, JobState::Done as i32);
+    }
+
+    #[test]
+    fn interrupted_jobs_from_history_show_no_progress() {
+        let j = JobStatus {
+            id: 9,
+            state: JobState::Interrupted as i32,
+            error: "the agent stopped".into(),
+            ..Default::default()
+        };
+        let row = JobRow::new(&j, false);
+        assert_eq!(row.state, "Interrupted");
+        assert!(!row.running);
+        assert_eq!(row.percent, 0.0);
+        assert_eq!(row.speed, "");
+    }
+
+    #[test]
+    fn the_info_line_names_machine_version_and_exports() {
+        use gannet_api::v1::Export;
+        let mut i = AgentInfo {
+            hostname: "PC1".into(),
+            version: "0.1.0".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            info_line(&i),
+            "PC1 · gannet 0.1.0 · receive only · no exports"
+        );
+        i.listen = "0.0.0.0:7700".into();
+        i.exports = vec![
+            Export {
+                name: "big".into(),
+                path: "E:/big".into(),
+                ..Default::default()
+            },
+            Export {
+                name: "scans".into(),
+                path: "E:/m".into(),
+                ..Default::default()
+            },
+        ];
+        assert_eq!(
+            info_line(&i),
+            "PC1 · gannet 0.1.0 · listening on 0.0.0.0:7700 · exports: big, scans"
+        );
+        let mut s = Snapshot::default();
+        s.set_info(i.clone());
+        let r = s.revision;
+        s.set_info(i);
+        assert_eq!(s.revision, r, "the same info changes nothing");
+    }
+
+    #[test]
+    fn connection_changes_bump_the_revision_once() {
+        let mut s = Snapshot::default();
+        assert_eq!(s.connection.label(), "Connecting");
+        s.set_connection(Connection::AgentNotRunning);
+        let r = s.revision;
+        s.set_connection(Connection::AgentNotRunning);
+        assert_eq!(s.revision, r);
+        assert_eq!(s.connection.label(), "Agent not running");
+    }
+    #[test]
+    fn states_say_what_needs_attention() {
+        let mut j = job(4, JobState::Done, 5_000, 100);
+        assert_eq!(RowStatus::of(&j, false), RowStatus::Done);
+        j.failed = vec![gannet_api::v1::FailedFile::default()];
+        assert_eq!(RowStatus::of(&j, false), RowStatus::DoneWithErrors);
+        j.conflicts = vec!["a.dpx".into(), "b.dpx".into()];
+        let row = JobRow::new(&j, false);
+        assert_eq!(row.status, RowStatus::NeedsDecision);
+        assert_eq!(row.progress, "2 conflicts · 8 of 10 verified");
+        assert!(!row.show_bar, "an ended copy is a receipt, not a bar");
+        let failed = JobStatus {
+            id: 3,
+            state: JobState::Failed as i32,
+            error: "root \"archive\" is not exported".into(),
+            ..Default::default()
+        };
+        let row = JobRow::new(&failed, false);
+        assert_eq!(row.status, RowStatus::Failed);
+        assert!(!row.show_bar, "nothing was known to copy, so no bar");
+        assert_eq!(row.progress, failed.error);
+        assert_eq!(
+            RowStatus::of(&job(1, JobState::Running, 1, 1), true).label(),
+            "Cancelling"
+        );
+    }
+
+    #[test]
+    fn a_running_row_shows_share_and_time_left() {
+        // 2.5 of 10 GB in 2 s: 1.25 GB/s, 6 s to go.
+        let row = JobRow::new(&job(7, JobState::Running, 2_500_000_000, 2000), false);
+        assert_eq!(
+            row.progress,
+            "25% · 2.5 GB / 10.0 GB · less than a minute left"
+        );
+        assert_eq!(row.progress_detail, "4 of 10 files · 2.5 GB of 10.0 GB");
+        // Too early to tell.
+        let early = JobRow::new(&job(7, JobState::Running, 1_000, 500), false);
+        assert_eq!(
+            early.progress,
+            "0% · 1.0 KB / 10.0 GB · Calculating time left…"
+        );
+        assert_eq!(time_left_text(61), "about 2 min left");
+        assert_eq!(time_left_text(3_725), "about 1 h 03 min left");
+        let done = JobRow::new(&job(1, JobState::Done, 10_000_000_000, 9000), false);
+        assert_eq!(done.progress, "10 files · 10.0 GB · Verified");
+        assert!(!done.show_bar);
+    }
+
+    /// Time left follows the recent speed, not the whole run's average; a
+    /// copy that stops moving says so instead of counting up.
+    #[test]
+    fn time_left_follows_the_recent_speed_and_says_stalled() {
+        let mut pace = Pace::default();
+        // 1 GB/s for 10 s, then 100 MB/s.
+        for s in 0..=10u64 {
+            pace.sample(s * 1000, s * 1_000_000_000);
+        }
+        for s in 11..=20u64 {
+            pace.sample(s * 1000, 10_000_000_000 + (s - 10) * 100_000_000);
+        }
+        assert_eq!(pace.speed(), Some(100_000_000));
+        let j = JobStatus {
+            bytes_total: 20_000_000_000,
+            ..job(1, JobState::Running, 11_000_000_000, 20_000)
+        };
+        let row = JobRow::with_pace(&j, false, Some(&pace));
+        assert!(
+            row.progress.ends_with("about 2 min left"),
+            "{}",
+            row.progress
+        );
+        assert_eq!(row.speed, "100.0 MB/s");
+        // No bytes for 4 s.
+        for s in 21..=24u64 {
+            pace.sample(s * 1000, 11_000_000_000);
+        }
+        assert!(pace.stalled());
+        let row = JobRow::with_pace(&j, false, Some(&pace));
+        assert!(row.progress.ends_with("Stalled"), "{}", row.progress);
+        assert_eq!(row.speed, "0 B/s");
+    }
+
+    /// The Setup and Options tabs read the request the job was started
+    /// with, and say so when the agent did not record it.
+    #[test]
+    fn setup_and_options_tabs_read_the_request() {
+        let mut j = job(3, JobState::Done, 0, 0);
+        assert_eq!(setup_facts(&j)[0].1, "Not recorded by this agent");
+        j.request = Some(SubmitJobRequest {
+            r#move: true,
+            on_conflict: gannet_api::v1::ConflictPolicy::Rename as i32,
+            verify_read_back: true,
+            streams: 4,
+            auto_resume: Some(false),
+            filter: Some(gannet_api::v1::Filter {
+                exclude: vec!["*.tmp".into()],
+                frame_first: Some(1001),
+                frame_last: Some(1200),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let setup = setup_facts(&j);
+        assert_eq!(setup[0], ("Operation", "Move".to_owned()));
+        assert_eq!(setup[1].1, "Rename the old file");
+        assert_eq!(setup[2].1, "not *.tmp · frames 1001–1200");
+        let options = option_facts(&j);
+        assert!(options[0].1.contains("read back"));
+        assert_eq!(options[4], ("Streams", "4".to_owned()));
+        assert_eq!(options[5].1, "No");
+    }
+
+    /// The graph's trail takes a point a second and keeps the last minute.
+    #[test]
+    fn the_speed_trail_keeps_the_last_minute() {
+        let mut pace = Pace::default();
+        for s in 0..=90u64 {
+            pace.sample(s * 1000, s * 50_000_000);
+        }
+        let trail = pace.trail();
+        assert!(trail.len() >= 59 && trail.len() <= 61, "{}", trail.len());
+        assert!(trail.iter().all(|&(_, b)| b == 50_000_000));
+        assert_eq!(pace.peak(), 50_000_000);
+        assert!(trail[0].0 >= 30_000);
+    }
+
+    /// The strip's filters each keep their rows, and the drive or share a
+    /// copy waits for is named as people name it.
+    #[test]
+    fn filters_keep_their_rows_and_disks_have_names() {
+        use RowStatus::*;
+        assert!(JobFilter::Active.keeps(Queued) && JobFilter::Active.keeps(Paused));
+        assert!(!JobFilter::Active.keeps(Done));
+        assert!(JobFilter::NeedsYou.keeps(NeedsDecision) && JobFilter::NeedsYou.keeps(Failed));
+        assert!(JobFilter::Finished.keeps(Cancelled) && !JobFilter::Finished.keeps(Running));
+        assert!(clears(Done) && !clears(NeedsDecision) && !clears(Failed));
+        assert_eq!(disk_of(r"d:\renders\shot04").as_deref(), Some(r"D:\"));
+        assert_eq!(
+            disk_of(r"\\nas01\dailies\x").as_deref(),
+            Some(r"\\nas01\dailies")
+        );
+        assert_eq!(disk_of("/mnt/scans"), None);
+    }
+
+    /// A queued copy says what it waits for and can be cancelled; a paused
+    /// or cut-off one, or one that left failed files, offers Resume.
+    #[test]
+    fn queued_and_paused_rows_say_what_comes_next() {
+        let queued = JobRow::new(&job(3, JobState::Queued, 0, 0), false);
+        assert_eq!(queued.state, "Queued");
+        assert!(queued.running && !queued.resumable);
+        assert_eq!(queued.progress, r"Waiting for F:\");
+        assert_eq!(queued.speed, "");
+        let paused = JobRow::new(&job(3, JobState::Paused, 1_000, 1000), false);
+        assert_eq!(paused.state, "Paused");
+        assert!(!paused.running && paused.resumable);
+        for state in [JobState::Cancelled, JobState::Failed, JobState::Interrupted] {
+            assert!(
+                JobRow::new(&job(3, state, 0, 0), false).resumable,
+                "{state:?}"
+            );
+        }
+        let done = job(3, JobState::Done, 0, 0);
+        assert!(!JobRow::new(&done, false).resumable);
+        let with_failures = JobStatus {
+            failed: vec![gannet_api::v1::FailedFile {
+                path: "a".into(),
+                reason: "read error".into(),
+            }],
+            ..done
+        };
+        assert!(JobRow::new(&with_failures, false).resumable);
+        let sent = JobStatus {
+            source: "drop/abc".into(),
+            ..job(3, JobState::Done, 0, 0)
+        };
+        assert!(!JobRow::new(&sent, false).can_copy_again);
+    }
+
+    /// A finished move says how many originals went, and how many stayed.
+    #[test]
+    fn a_move_row_counts_what_was_moved() {
+        let moved = JobStatus {
+            request: Some(SubmitJobRequest {
+                r#move: true,
+                ..Default::default()
+            }),
+            moved: 9,
+            not_moved: vec![gannet_api::v1::FailedFile {
+                path: "b.dpx".into(),
+                reason: "changed since it was copied".into(),
+            }],
+            ..job(3, JobState::Done, 10_000, 1000)
+        };
+        let row = JobRow::new(&moved, false);
+        assert_eq!(row.progress, "9 files moved · 10.0 GB · 1 left in place");
+        assert!(detail_facts(&moved).contains(&("Originals deleted", "9".into())));
+    }
+
+    #[test]
+    fn long_destinations_keep_their_last_folders() {
+        assert_eq!(
+            short_path(r"C:\Users\alex\AppData\Local\Temp\inbox\grade"),
+            r"…\inbox\grade"
+        );
+        assert_eq!(short_path(r"F:\tmp\full"), r"F:\tmp\full");
+        assert_eq!(short_path("/mnt/scans/2026/reel1"), "…/2026/reel1");
+        assert_eq!(thousands(30_000), "30,000");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_234_567), "1,234,567");
+    }
+    #[test]
+    fn a_stopped_agent_says_how_to_start_it() {
+        let (text, cmd) = start_hint(Some("gannet-agent"));
+        assert!(text.contains("administrator"), "{text}");
+        assert_eq!(cmd.as_deref(), Some("gannet-agent service start"));
+        let (_, cmd) = start_hint(Some("gannet-b"));
+        assert_eq!(
+            cmd.as_deref(),
+            Some("gannet-agent service start --name gannet-b")
+        );
+        let (_, cmd) = start_hint(Some(""));
+        assert_eq!(cmd.as_deref(), Some("gannet-agent"));
+        let (text, cmd) = start_hint(None);
+        assert!(
+            text.ends_with("This window reconnects by itself."),
+            "{text}"
+        );
+        assert_eq!(cmd, None);
+        let help = access_denied_help(r"OFFICE\anna");
+        assert!(
+            help.starts_with(r"This account (OFFICE\anna) may not use"),
+            "{help}"
+        );
+        assert!(access_denied_help("").starts_with("This account may not use"));
+    }
+}

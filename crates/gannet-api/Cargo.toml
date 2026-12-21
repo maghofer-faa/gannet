@@ -1,0 +1,30 @@
+[package]
+name = "gannet-api"
+description = "Local control API types and transport for gannet"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gannet-core.workspace = true
+hyper-util = { version = "0.1", features = ["tokio"] }
+prost = "0.14"
+tokio = { version = "1", features = ["net", "rt-multi-thread", "macros", "time", "sync"] }
+tokio-stream = { version = "0.1.19", features = ["net", "sync"] }
+tonic = { version = "0.14", default-features = false, features = ["transport", "router", "codegen"] }
+tonic-prost = "0.14"
+tower = { version = "0.5", features = ["util"] }
+
+[target."cfg(windows)".dependencies]
+gannet-sys.workspace = true
+
+[build-dependencies]
+protox = "0.10"
+tonic-prost-build = "0.14"
+

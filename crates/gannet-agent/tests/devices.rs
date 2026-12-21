@@ -1,0 +1,109 @@
+//! Devices through the local API: those found on the network and those
+//! added by address. Real mDNS is tested in the discovery module (opt-in);
+//! here the found devices are recorded directly.
+
+use std::path::Path;
+use std::time::Duration;
+
+use gannet_agent::AgentService;
+use gannet_agent::discovery::{Announcement, Discovery};
+use gannet_api::Endpoint;
+use gannet_api::tonic::Code;
+use gannet_api::tonic::transport::Channel;
+use gannet_api::v1::agent_client::AgentClient;
+use gannet_api::v1::{DeviceAddress, ListDevicesRequest};
+
+fn endpoint(dir: &Path) -> Endpoint {
+    if cfg!(windows) {
+        Endpoint(
+            format!(
+                r"\\.\pipe\gannet-devices-test-{}-{}",
+                std::process::id(),
+                dir.file_name().unwrap().to_string_lossy()
+            )
+            .into(),
+        )
+    } else {
+        Endpoint(dir.join("api.sock"))
+    }
+}
+
+async fn serve(svc: AgentService, ep: &Endpoint) -> AgentClient<Channel> {
+    let server_ep = ep.clone();
+    tokio::spawn(async move { gannet_api::serve(&server_ep, svc, std::future::pending()).await });
+    for _ in 0..200 {
+        if let Ok(c) = gannet_api::connect(ep).await {
+            return c;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("agent did not come up on {ep}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn found_and_added_devices_are_listed_and_added_ones_kept() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let state = tmp.path().join("state");
+    let me = "c".repeat(64);
+    let discovery = Discovery::without_mdns(&me, &state);
+    discovery.record_seen(
+        "gannet-aaaa._gannet._tcp.local.",
+        Announcement {
+            fingerprint: "a".repeat(64),
+            words: "Wise Cherry".into(),
+            name: "Scanner room".into(),
+            os: "windows".into(),
+            protocol: 6,
+        },
+        vec!["10.0.0.5:7700".into()],
+    );
+    let svc = AgentService::builder(&state).discovery(discovery).build();
+    let mut client = serve(svc, &endpoint(tmp.path())).await;
+
+    let list = client
+        .list_devices(ListDevicesRequest {})
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(list.devices.len(), 1);
+    let d = &list.devices[0];
+    assert_eq!(
+        (d.name.as_str(), d.words.as_str(), d.os.as_str()),
+        ("Scanner room", "Wise Cherry", "windows")
+    );
+    assert!(d.discovered && !d.added);
+    assert_eq!(d.addresses, ["10.0.0.5:7700"]);
+    assert!(!list.announcing, "this agent does not listen");
+    assert!(!list.discovery_error.is_empty(), "mDNS is off in this test");
+
+    // Added by address: listed, and kept for the next start.
+    let list = client
+        .add_device(DeviceAddress {
+            address: "127.0.0.1:7709".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(list.devices.len(), 2);
+    let added = list.devices.iter().find(|d| d.added).unwrap();
+    assert_eq!(added.name, "127.0.0.1:7709");
+    assert!(!added.discovered);
+    let err = client
+        .add_device(DeviceAddress {
+            address: "no port here".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), Code::InvalidArgument);
+    let again = Discovery::without_mdns(&me, &state);
+    assert_eq!(again.devices().len(), 1, "the added device is remembered");
+
+    let list = client
+        .remove_device(DeviceAddress {
+            address: "127.0.0.1:7709".into(),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(list.devices.len(), 1);
+}

@@ -1,0 +1,1053 @@
+//! A job's detail, in a pane beside the list opened by clicking its row:
+//! what needs a decision, the files that need attention, what the job did,
+//! Cancel and the report.
+//!
+//! Primary task: after a copy, see whether anything needs attention and
+//! settle it, so what needs action comes first: conflicts with their
+//! decisions, then failed and flagged files with their reasons, then the
+//! facts. The view is one component with its own title and close button,
+//! so it can later sit in a window of its own as well.
+//!
+//! Failed and flagged files are listed with their reasons;
+//! conflicts (`--on-conflict ask`) can be decided here: Overwrite, Skip or
+//! Rename, for the selected conflicts or all of them, which runs the job
+//! again with those decisions and shows the new job. The detail follows the
+//! agent's live status while it is open.
+
+use std::collections::BTreeSet;
+
+use gannet_api::v1::{ConflictPolicy, JobReport, JobState, JobStatus};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+    alert::Alert,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex,
+    tab::{Tab, TabBar},
+    v_flex,
+};
+use gpui_kit::{
+    AnyElement, ClipboardItem, Context, EventEmitter, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+};
+
+use crate::agent_link::AgentLink;
+use crate::model::{conflict_lines, detail_facts, is_running, source_location};
+
+/// The side panel's tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelTab {
+    /// Where the job stands: progress, speed, decisions, counts.
+    #[default]
+    Status,
+    /// What it copies and where: paths, Copy or Move, existing files,
+    /// filters.
+    Setup,
+    /// How it checks and copies: verification, metadata, streams.
+    Options,
+    /// Every file and where it stands.
+    Files,
+    /// What happened, with times.
+    Log,
+}
+
+impl PanelTab {
+    /// Every tab, in order.
+    pub const ALL: [Self; 5] = [
+        Self::Status,
+        Self::Files,
+        Self::Log,
+        Self::Setup,
+        Self::Options,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Status => "Details",
+            Self::Setup => "Setup",
+            Self::Options => "Options",
+            Self::Files => "Files",
+            Self::Log => "Log",
+        }
+    }
+}
+
+/// What the detail asks of the window around it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DetailEvent {
+    /// Its close button was pressed.
+    Close,
+}
+
+impl EventEmitter<DetailEvent> for JobDetail {}
+
+/// Most entries listed per section; the rest are counted.
+const LIST_MAX: usize = 200;
+
+/// The job report, fetched on request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Report {
+    Hidden,
+    Loading,
+    Shown(JobReport),
+    Failed(String),
+}
+
+/// Files fetched per page.
+const FILES_PAGE: u32 = 500;
+
+/// The Files tab's list, fetched from the agent.
+#[derive(Debug, Clone, Default)]
+struct FileList {
+    /// The job, filter and job state (and file count) it was fetched for.
+    for_key: Option<(u64, bool, i32, u64)>,
+    problems_only: bool,
+    loading: bool,
+    files: Vec<gannet_api::v1::JobFile>,
+    total: u32,
+    error: Option<String>,
+}
+
+/// The detail of one job; lives as long as the window and is pointed at
+/// a job when its row is clicked.
+pub struct JobDetail {
+    link: AgentLink,
+    id: Option<u64>,
+    job: Option<JobStatus>,
+    cancelling: bool,
+    selected: BTreeSet<String>,
+    resolving: bool,
+    resolve_error: Option<String>,
+    /// The tab shown.
+    tab: PanelTab,
+    /// Resume was pressed and the agent has not answered yet.
+    resuming: bool,
+    resume_error: Option<String>,
+    report: Report,
+    files: FileList,
+}
+
+impl std::fmt::Debug for JobDetail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobDetail")
+            .field("id", &self.id)
+            .field("resolving", &self.resolving)
+            .finish_non_exhaustive()
+    }
+}
+
+impl JobDetail {
+    /// A detail that shows no job yet.
+    pub fn new(link: AgentLink) -> Self {
+        Self {
+            link,
+            id: None,
+            job: None,
+            cancelling: false,
+            selected: BTreeSet::new(),
+            resolving: false,
+            resolve_error: None,
+            resuming: false,
+            tab: PanelTab::Status,
+            resume_error: None,
+            report: Report::Hidden,
+            files: FileList::default(),
+        }
+    }
+
+    /// The Files tab's list as fetched: the files and how many match.
+    pub fn files(&self) -> (&[gannet_api::v1::JobFile], u32) {
+        (&self.files.files, self.files.total)
+    }
+
+    /// Show tab `tab`.
+    pub fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<'_, Self>) {
+        self.tab = tab;
+        self.refresh_files(cx);
+        cx.notify();
+    }
+
+    /// Fetch the first page of files again if the Files tab shows and
+    /// what it was fetched for changed (another job or filter, a new
+    /// state, files done while it runs).
+    fn refresh_files(&mut self, cx: &mut Context<'_, Self>) {
+        let (Some(id), Some(job), PanelTab::Files) = (self.id, &self.job, self.tab) else {
+            return;
+        };
+        let done = job.verified + job.skipped + job.files_failed;
+        // While it runs, again every 100 files.
+        let key = (id, self.files.problems_only, job.state, done / 100);
+        if self.files.for_key == Some(key) || self.files.loading {
+            return;
+        }
+        self.files.for_key = Some(key);
+        self.load_files(0, cx);
+    }
+
+    /// Fetch files from `offset` (0: replace the list, else add to it).
+    fn load_files(&mut self, offset: u32, cx: &mut Context<'_, Self>) {
+        let Some(id) = self.id else { return };
+        self.files.loading = true;
+        let problems_only = self.files.problems_only;
+        let answer = self.link.files(gannet_api::v1::JobFilesRequest {
+            job: id,
+            offset,
+            limit: FILES_PAGE,
+            problems_only,
+        });
+        cx.spawn(async move |this, cx| {
+            let result = answer
+                .await
+                .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.files.loading = false;
+                if this.id != Some(id) || this.files.problems_only != problems_only {
+                    // Shown something else meanwhile: fetch for that.
+                    this.files.for_key = None;
+                    this.refresh_files(cx);
+                    return;
+                }
+                match result {
+                    Ok(page) => {
+                        if offset == 0 {
+                            this.files.files = page.files;
+                        } else {
+                            this.files.files.extend(page.files);
+                        }
+                        this.files.total = page.total;
+                        this.files.error = None;
+                    }
+                    Err(e) => this.files.error = Some(format!("Couldn't list the files: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The job shown.
+    pub fn id(&self) -> Option<u64> {
+        self.id
+    }
+
+    /// The latest status of the job shown, once the agent reported it.
+    pub fn job(&self) -> Option<&JobStatus> {
+        self.job.as_ref()
+    }
+
+    /// Conflicts ticked for the next decision.
+    pub fn selected(&self) -> &BTreeSet<String> {
+        &self.selected
+    }
+
+    /// The report, once fetched.
+    pub fn report(&self) -> Option<&JobReport> {
+        match &self.report {
+            Report::Shown(r) => Some(r),
+            _ => None,
+        }
+    }
+
+    /// Stop showing a job.
+    pub fn clear(&mut self, cx: &mut Context<'_, Self>) {
+        self.id = None;
+        self.job = None;
+        self.selected.clear();
+        self.resolve_error = None;
+        self.resume_error = None;
+        self.report = Report::Hidden;
+        self.files = FileList::default();
+        cx.notify();
+    }
+
+    /// Show job `id` (its status follows with the next [`JobDetail::update`]).
+    pub fn show(&mut self, id: u64, job: Option<JobStatus>, cx: &mut Context<'_, Self>) {
+        if self.id != Some(id) {
+            self.selected.clear();
+            self.resolve_error = None;
+            self.resume_error = None;
+            self.report = Report::Hidden;
+            self.files = FileList::default();
+            self.tab = PanelTab::Status;
+        }
+        self.id = Some(id);
+        self.job = job;
+        cx.notify();
+    }
+
+    /// Take the agent's latest status of the job shown.
+    pub fn update(
+        &mut self,
+        job: Option<&JobStatus>,
+        cancelling: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.job.as_ref() != job || self.cancelling != cancelling {
+            self.job = job.cloned();
+            self.cancelling = cancelling;
+            if let Some(j) = &self.job {
+                self.selected.retain(|p| j.conflicts.contains(p));
+            }
+            self.refresh_files(cx);
+            cx.notify();
+        }
+    }
+
+    /// Decide the selected conflicts (all, if none is selected): the job
+    /// runs again with `decision`, and the detail moves to the new job.
+    pub fn resolve(
+        &mut self,
+        decision: ConflictPolicy,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(id) = self.id else { return };
+        if self.resolving {
+            return;
+        }
+        self.resolving = true;
+        self.resolve_error = None;
+        cx.notify();
+        let answer = self
+            .link
+            .resolve(id, decision, self.selected.iter().cloned().collect());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = answer
+                .await
+                .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.resolving = false;
+                match result {
+                    Ok(new) => this.show(new, None, cx),
+                    Err(e) => this.resolve_error = Some(format!("Couldn't run the job again: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Run the shown job again from where it stopped; the detail moves to
+    /// the new job.
+    pub fn resume(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(id) = self.id else { return };
+        if self.resuming {
+            return;
+        }
+        self.resuming = true;
+        self.resume_error = None;
+        cx.notify();
+        let answer = self.link.resume(id);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = answer
+                .await
+                .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
+            let _ = this.update(cx, |this, cx| {
+                this.resuming = false;
+                match result {
+                    Ok(new) => this.show(new, None, cx),
+                    Err(e) => this.resume_error = Some(format!("Couldn't resume: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_report(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(id) = self.id else { return };
+        self.report = Report::Loading;
+        cx.notify();
+        let answer = self.link.report(id);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = answer
+                .await
+                .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
+            let _ = this.update(cx, |this, cx| {
+                if this.id == Some(id) {
+                    this.report = match result {
+                        Ok(r) => Report::Shown(r),
+                        Err(e) => Report::Failed(format!("Couldn't load the report: {e}")),
+                    };
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn render_files(
+        &self,
+        id: &'static str,
+        title: &str,
+        rows: Vec<(String, String)>,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if rows.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let more = rows.len().saturating_sub(LIST_MAX);
+        Some(
+            section(id, format!("{title} ({})", rows.len()), cx)
+                .children(rows.into_iter().take(LIST_MAX).map(|(path, why)| {
+                    v_flex()
+                        .py_1()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(div().text_sm().child(path))
+                        .when(!why.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(why),
+                            )
+                        })
+                }))
+                .when(more > 0, |this| this.child(more_line(more, cx)))
+                .into_any_element(),
+        )
+    }
+
+    fn render_conflicts(&self, job: &JobStatus, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        if job.conflicts.is_empty() {
+            return None;
+        }
+        let ended = job.state == JobState::Done as i32;
+        let n = self.selected.len();
+        let scope = if n == 0 {
+            format!("Applies to all {}", job.conflicts.len())
+        } else {
+            format!("Applies to {n} selected")
+        };
+        let more = job.conflicts.len().saturating_sub(LIST_MAX);
+        let decide = |id: &'static str, label: &'static str, decision: ConflictPolicy| {
+            let button = Button::new(id).small().label(label);
+            // Overwrite replaces what is there: it reads as destructive.
+            let button = if decision == ConflictPolicy::Overwrite {
+                button.danger()
+            } else {
+                button.outline()
+            };
+            button
+                .disabled(!ended || self.resolving)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.resolve(decision, window, cx);
+                }))
+        };
+        let theme = cx.theme();
+        let detail_of = |path: &str| job.conflict_files.iter().find(|c| c.path == path);
+        Some(
+            section(
+                "conflicts",
+                format!("Conflicts ({})", job.conflicts.len()),
+                cx,
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child("These files exist at the destination and differ."),
+                    )
+                    .child({
+                        let all: Vec<String> = job.conflicts.clone();
+                        let every = n == all.len();
+                        Button::new("conflicts-select-all")
+                            .xsmall()
+                            .ghost()
+                            .label(if every { "Select none" } else { "Select all" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if every {
+                                    this.selected.clear();
+                                } else {
+                                    this.selected.extend(all.iter().cloned());
+                                }
+                                cx.notify();
+                            }))
+                    }),
+            )
+            .children(job.conflicts.iter().take(LIST_MAX).map(|path| {
+                let p = path.clone();
+                let check = Checkbox::new(SharedString::from(format!("conflict-{path}")))
+                    .label(path.clone())
+                    .text_sm()
+                    .checked(self.selected.contains(path))
+                    .on_change(cx.listener(move |this, checked: &bool, _, cx| {
+                        if *checked {
+                            this.selected.insert(p.clone());
+                        } else {
+                            this.selected.remove(&p);
+                        }
+                        cx.notify();
+                    }));
+                // Both sides, so the choice needs no guessing.
+                let compare = detail_of(path).map(conflict_lines);
+                v_flex()
+                    .py_1()
+                    .gap_0p5()
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(check))
+                            .when_some(compare.as_ref(), |this, (tag, _, _)| {
+                                this.child(
+                                    div()
+                                        .id(SharedString::from(format!("conflict-tag-{path}")))
+                                        .test_support()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(theme.warning)
+                                        .child(tag.clone()),
+                                )
+                            }),
+                    )
+                    .when_some(compare, |this, (_, source, existing)| {
+                        this.child(
+                            v_flex()
+                                .pl_6()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(source)
+                                .child(existing),
+                        )
+                    })
+            }))
+            .when(more > 0, |this| this.child(more_line(more, cx)))
+            .child(
+                h_flex()
+                    .pt_2()
+                    .gap_2()
+                    .child(decide("resolve-rename", "Rename", ConflictPolicy::Rename))
+                    .child(decide("resolve-skip", "Skip", ConflictPolicy::Skip))
+                    .child(decide(
+                        "resolve-overwrite",
+                        "Overwrite",
+                        ConflictPolicy::Overwrite,
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(scope),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "Rename keeps each existing file as \"name (old).ext\". Nothing \
+                             changes until you choose.",
+                    ),
+            )
+            .when_some(self.resolve_error.clone(), |this, e| {
+                this.child(Alert::error("resolve-error", e).small())
+            })
+            .into_any_element(),
+        )
+    }
+
+    fn render_report(&self, job: &JobStatus, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        if is_running(job) || job.report_path.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let path = job.report_path.clone();
+        let buttons = h_flex()
+            .gap_2()
+            .when(!matches!(self.report, Report::Shown(_)), |this| {
+                this.child(
+                    Button::new("show-report")
+                        .small()
+                        .outline()
+                        .label("Show report")
+                        .loading(self.report == Report::Loading)
+                        .on_click(cx.listener(|this, _, window, cx| this.load_report(window, cx))),
+                )
+            })
+            .child(
+                Button::new("reveal-report")
+                    .small()
+                    .ghost()
+                    .label("Show in folder")
+                    .tooltip(path.clone())
+                    .on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&path))),
+            );
+        let shown = match &self.report {
+            Report::Shown(r) => Some(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(theme.muted)
+                    .text_xs()
+                    .font_family("monospace")
+                    .whitespace_normal()
+                    .child(r.json.clone())
+                    .into_any_element(),
+            ),
+            Report::Failed(e) => Some(
+                Alert::error("report-error", e.clone())
+                    .small()
+                    .into_any_element(),
+            ),
+            Report::Hidden | Report::Loading => None,
+        };
+        Some(
+            section("report", "Report".into(), cx)
+                .child(buttons)
+                .children(shown)
+                .into_any_element(),
+        )
+    }
+}
+
+impl JobDetail {
+    /// The Setup tab: where from and where to, Copy or Move, existing files
+    /// and filters, as the job was started.
+    fn render_setup(&self, job: &JobStatus, cx: &Context<'_, Self>) -> AnyElement {
+        tab_body("detail-setup")
+            .child(self.render_paths(job, cx))
+            .child(fact_rows("setup-facts", crate::model::setup_facts(job), cx))
+            .into_any_element()
+    }
+
+    /// Source and destination in full, each with Copy path, and Reveal for
+    /// the destination folder.
+    fn render_paths(&self, job: &JobStatus, cx: &Context<'_, Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let row = |id: &'static str, label: &'static str, path: String, reveal: bool| {
+            let copy = path.clone();
+            let open = path.clone();
+            v_flex()
+                .id(id)
+                .gap_1()
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(label),
+                        )
+                        .when(reveal, |this| {
+                            this.child(
+                                Button::new(SharedString::from(format!("{id}-reveal")))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(IconName::FolderOpen)
+                                    .tooltip("Open folder")
+                                    .on_click(move |_, _, cx| {
+                                        cx.open_with_system(std::path::Path::new(&open));
+                                    }),
+                            )
+                        })
+                        .child(
+                            Button::new(SharedString::from(format!("{id}-copy")))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Copy)
+                                .tooltip("Copy path")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                                }),
+                        ),
+                )
+                .child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .bg(theme.muted)
+                        .text_sm()
+                        .font_family("monospace")
+                        .whitespace_normal()
+                        // Break long paths after a separator, not inside a name.
+                        .child(crate::model::breakable_path(&path)),
+                )
+        };
+        v_flex()
+            .gap_3()
+            .child(row("detail-source", "Source", source_location(job), false))
+            .child(row("detail-dest", "Destination", job.dest.clone(), true))
+    }
+}
+
+impl JobDetail {
+    /// The Files tab: every file with its size and where it stands, or
+    /// only the ones that need a look.
+    fn render_file_list(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let theme = cx.theme();
+        let list = &self.files;
+        let filter = TabBar::new("files-filter")
+            .segmented()
+            .xsmall()
+            .selected_index(usize::from(list.problems_only))
+            .child(Tab::new().label("All files"))
+            .child(Tab::new().label("Needs a look"))
+            .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                this.files.problems_only = *ix == 1;
+                this.files.for_key = None;
+                this.refresh_files(cx);
+                cx.notify();
+            }));
+        let count = if list.loading && list.files.is_empty() {
+            "Loading…".to_owned()
+        } else if list.total as usize > list.files.len() {
+            format!(
+                "{} of {} files",
+                crate::model::thousands(list.files.len() as u64),
+                crate::model::thousands(u64::from(list.total))
+            )
+        } else {
+            format!("{} files", crate::model::thousands(u64::from(list.total)))
+        };
+        let empty = (!list.loading && list.files.is_empty() && list.error.is_none()).then(|| {
+            div()
+                .py_6()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(if list.problems_only {
+                    "Nothing needs a look."
+                } else {
+                    "No files yet. They are listed once the copy has scanned its source."
+                })
+        });
+        let more = list.total as usize - list.files.len().min(list.total as usize);
+        v_flex()
+            .id("detail-files")
+            .flex_1()
+            .min_h_0()
+            .child(
+                h_flex()
+                    .flex_none()
+                    .px_4()
+                    .pt_3()
+                    .pb_2()
+                    .gap_2()
+                    .child(filter)
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("files-count")
+                            .test_support()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(count),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .id("files-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_4()
+                    .pb_4()
+                    .when_some(list.error.clone(), |this, e| {
+                        this.child(Alert::error("files-error", e).small())
+                    })
+                    .children(empty)
+                    .children(list.files.iter().map(|f| file_row(f, cx)))
+                    .when(more > 0, |this| {
+                        this.child(
+                            div().pt_2().child(
+                                Button::new("files-more")
+                                    .small()
+                                    .ghost()
+                                    .label(format!(
+                                        "Show {} more",
+                                        crate::model::thousands(
+                                            more.min(FILES_PAGE as usize) as u64
+                                        )
+                                    ))
+                                    .loading(list.loading)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let offset = this.files.files.len() as u32;
+                                        this.load_files(offset, cx);
+                                        cx.notify();
+                                    })),
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+}
+
+/// One file of the Files tab: its path, size and state (and why, when it
+/// needs a look).
+fn file_row(f: &gannet_api::v1::JobFile, cx: &Context<'_, JobDetail>) -> impl IntoElement {
+    let theme = cx.theme();
+    let (label, color) = match f.state.as_str() {
+        "done" => ("Copied", theme.muted_foreground),
+        "verified" => ("Verified", theme.muted_foreground),
+        "copying" => ("Copying", theme.primary),
+        "pending" => ("Waiting", theme.muted_foreground),
+        "failed" => ("Failed", theme.danger),
+        "changed" => ("Changed", theme.warning),
+        "conflict" => ("Differs", theme.warning),
+        "kept" => ("Kept", theme.muted_foreground),
+        _ => ("", theme.muted_foreground),
+    };
+    v_flex()
+        .py_1()
+        .border_b_1()
+        .border_color(theme.border.opacity(0.5))
+        .child(
+            h_flex()
+                .gap_3()
+                .text_sm()
+                .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(crate::model::human_bytes(f.size)),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(64.))
+                        .text_xs()
+                        .text_color(color)
+                        .child(label),
+                ),
+        )
+        .when(!f.note.is_empty(), |this| {
+            this.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(f.note.clone()),
+            )
+        })
+}
+
+/// The Log tab: what happened to the job, oldest first.
+fn render_log(job: &JobStatus, cx: &Context<'_, JobDetail>) -> AnyElement {
+    let theme = cx.theme();
+    if job.log.is_empty() {
+        return tab_body("detail-log")
+            .test_support()
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Nothing logged. Agents before this version keep no log."),
+            )
+            .into_any_element();
+    }
+    tab_body("detail-log")
+        .test_support()
+        .gap_1()
+        .children(job.log.iter().map(|line| {
+            let color = match line.level.as_str() {
+                "error" => theme.danger,
+                "warn" => theme.warning,
+                _ => theme.foreground,
+            };
+            let at = i64::try_from(line.unix_ms)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000);
+            h_flex()
+                .gap_3()
+                .items_start()
+                .text_sm()
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(64.))
+                        .text_xs()
+                        .pt(px(2.))
+                        .text_color(theme.muted_foreground)
+                        .child(crate::model::clock_time(at)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(color)
+                        .child(crate::model::breakable_path(&line.text)),
+                )
+        }))
+        .into_any_element()
+}
+
+/// The scrolling body of a panel tab.
+fn tab_body(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .p_4()
+        .gap_5()
+}
+
+/// Label and value rows, labels in one column.
+fn fact_rows(
+    id: &'static str,
+    facts: Vec<(&'static str, String)>,
+    cx: &Context<'_, JobDetail>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    v_flex()
+        .id(id)
+        .gap_1()
+        .children(facts.into_iter().map(|(label, value)| {
+            h_flex()
+                .gap_2()
+                .items_start()
+                .text_sm()
+                .child(
+                    div()
+                        .w(px(140.))
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .child(div().flex_1().min_w_0().child(value))
+        }))
+}
+
+fn section(
+    id: &'static str,
+    title: String,
+    cx: &Context<'_, JobDetail>,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    v_flex().id(id).gap_1().child(
+        div()
+            .pb_1()
+            .text_sm()
+            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+            .text_color(cx.theme().foreground)
+            .child(title),
+    )
+}
+
+fn more_line(more: usize, cx: &Context<'_, JobDetail>) -> impl IntoElement {
+    div()
+        .pt_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(format!("and {more} more; the report lists all"))
+}
+
+impl Render for JobDetail {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let Some(job) = self.job.clone() else {
+            let title = match self.id {
+                Some(id) => format!("Job {id}"),
+                None => "Job details".to_owned(),
+            };
+            let _ = title;
+            return v_flex()
+                .size_full()
+                .child(
+                    div()
+                        .p_4()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(if self.id.is_some() {
+                            "Waiting for the agent…"
+                        } else {
+                            "Select a job to see it here."
+                        }),
+                )
+                .into_any_element();
+        };
+        let facts = detail_facts(&job);
+        let failed: Vec<_> = job
+            .failed
+            .iter()
+            .map(|f| (f.path.clone(), f.reason.clone()))
+            .collect();
+        let flagged: Vec<_> = job
+            .flagged
+            .iter()
+            .map(|f| (f.path.clone(), f.reason.clone()))
+            .collect();
+        let renamed: Vec<_> = job
+            .renamed
+            .iter()
+            .map(|r| (r.path.clone(), format!("old file kept as {}", r.new_path)))
+            .collect();
+        let kept: Vec<_> = job
+            .kept
+            .iter()
+            .map(|k| (k.clone(), String::new()))
+            .collect();
+        let status_body = v_flex()
+            .id("detail-body")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_4()
+            .gap_5()
+            .when(!job.error.is_empty(), |this| {
+                this.child(Alert::error("job-error", job.error.clone()).small())
+            })
+            // What needs a decision or a look, first.
+            .children(self.render_conflicts(&job, cx))
+            .children(self.render_files("failed", "Failed", failed, cx))
+            .children(self.render_files("flagged", "Changed during the copy", flagged, cx))
+            // What the job did.
+            .child(fact_rows("facts", facts, cx))
+            .children(self.render_files("renamed", "Renamed", renamed, cx))
+            .children(self.render_files("kept", "Kept as they were", kept, cx))
+            .children(
+                self.render_files(
+                    "not-moved",
+                    "Originals not deleted",
+                    job.not_moved
+                        .iter()
+                        .map(|f| (f.path.clone(), f.reason.clone()))
+                        .collect(),
+                    cx,
+                ),
+            )
+            .children(self.render_report(&job, cx));
+        let body = match self.tab {
+            PanelTab::Status => status_body.into_any_element(),
+            PanelTab::Setup => self.render_setup(&job, cx),
+            PanelTab::Options => tab_body("detail-options")
+                .child(fact_rows(
+                    "options-facts",
+                    crate::model::option_facts(&job),
+                    cx,
+                ))
+                .into_any_element(),
+            PanelTab::Files => self.render_file_list(cx),
+            PanelTab::Log => render_log(&job, cx),
+        };
+        let selected = PanelTab::ALL.iter().position(|t| *t == self.tab);
+        v_flex()
+            .size_full()
+            .child(
+                div().px_4().pt_1().child(
+                    TabBar::new("panel-tabs")
+                        .segmented()
+                        .small()
+                        .selected_index(selected.unwrap_or(0))
+                        .children(PanelTab::ALL.map(|t| Tab::new().label(t.label())))
+                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                            this.set_tab(PanelTab::ALL[*ix], cx);
+                        })),
+                ),
+            )
+            .child(body)
+            .into_any_element()
+    }
+}

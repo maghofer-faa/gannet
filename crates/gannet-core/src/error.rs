@@ -1,0 +1,36 @@
+//! Error type for the core library.
+
+use std::io;
+
+use crate::manifest::FileId;
+
+/// Errors produced by the core library.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// Destination filesystem error.
+    #[error("destination I/O error: {0}")]
+    Io(#[from] io::Error),
+    /// Journal backend error.
+    #[error("journal error: {0}")]
+    Journal(String),
+    /// The journal has no record for a file the caller referenced.
+    #[error("file {0} is not in the journal")]
+    UnknownFile(FileId),
+    /// The job was cancelled; unfinished files stay `Pending`.
+    #[error("cancelled")]
+    Cancelled,
+    /// The network transfer could not continue.
+    #[error("transfer error: {0}")]
+    Network(String),
+    /// Fetching data from the sender failed.
+    #[error("source error for file {id}: {msg}")]
+    Source {
+        /// File that failed.
+        id: FileId,
+        /// Description of the failure.
+        msg: String,
+    },
+}
+
+/// Result alias for the core library.
+pub type Result<T, E = Error> = std::result::Result<T, E>;

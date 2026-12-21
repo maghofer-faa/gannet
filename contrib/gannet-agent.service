@@ -1,0 +1,40 @@
+# systemd unit for the gannet agent on Linux.
+#
+# Install (as root):
+#   useradd --system --home-dir /var/lib/gannet --shell /usr/sbin/nologin gannet
+#   install -m 755 gannet-agent /usr/local/bin/
+#   install -m 644 contrib/gannet-agent.service /etc/systemd/system/
+#   systemctl daemon-reload && systemctl enable --now gannet-agent
+#
+# Settings live in /var/lib/gannet/settings.toml (exports, listen,
+# allowed_users = ["group:gannet"] to let members of the gannet group use
+# the agent's socket). Logs: journalctl -u gannet-agent.
+# Stopping the service stops running copies so that the next start
+# continues them.
+
+[Unit]
+Description=gannet agent (fast, resumable LAN copies)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=gannet
+Group=gannet
+StateDirectory=gannet
+RuntimeDirectory=gannet
+ExecStart=/usr/local/bin/gannet-agent --state-dir /var/lib/gannet --api /run/gannet/gannet-agent.sock
+# SIGINT is what the agent treats as "stop": copies wind down resumably.
+KillSignal=SIGINT
+TimeoutStopSec=60
+Restart=on-failure
+RestartSec=10
+# The agent writes only its state, the socket and the copies' destinations;
+# widen ReadWritePaths for the folders it copies into.
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=read-only
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,26 @@
+[package]
+name = "gannet-cli"
+description = "gannet: command-line client for the gannet agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+gannet-api.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+tokio-stream = "0.1.19"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "gannet"
+path = "src/main.rs"

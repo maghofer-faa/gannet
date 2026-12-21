@@ -1,0 +1,528 @@
+//! Local copies: a file or folder on the agent's own machine, copied by
+//! the same engine as a copy from another PC (through the agent's private
+//! loopback sender), with resume and verify.
+
+use std::path::Path;
+use std::time::Duration;
+
+use gannet_agent::AgentService;
+use gannet_api::Endpoint;
+use gannet_api::tonic::Code;
+use gannet_api::tonic::transport::Channel;
+use gannet_api::v1::agent_client::AgentClient;
+use gannet_api::v1::{JobRef, JobState, JobStatus, SubmitJobRequest};
+use tokio_stream::StreamExt;
+
+fn endpoint(dir: &Path) -> Endpoint {
+    if cfg!(windows) {
+        Endpoint(
+            format!(
+                r"\\.\pipe\gannet-local-test-{}-{}",
+                std::process::id(),
+                dir.file_name().unwrap().to_string_lossy()
+            )
+            .into(),
+        )
+    } else {
+        Endpoint(dir.join("api.sock"))
+    }
+}
+
+async fn agent(dir: &Path) -> AgentClient<Channel> {
+    agent_on(dir, endpoint(dir)).await
+}
+
+/// An agent on `dir`'s state, answering at `ep` (a second agent on the
+/// same state stands for the agent after a restart).
+async fn agent_on(dir: &Path, ep: Endpoint) -> AgentClient<Channel> {
+    let svc = AgentService::new(dir.join("state"));
+    let server_ep = ep.clone();
+    tokio::spawn(async move { gannet_api::serve(&server_ep, svc, std::future::pending()).await });
+    for _ in 0..200 {
+        if let Ok(c) = gannet_api::connect(&ep).await {
+            return c;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("agent did not come up");
+}
+
+async fn run(c: &mut AgentClient<Channel>, source: &Path, dest: &Path) -> JobStatus {
+    let id = c
+        .submit_job(SubmitJobRequest {
+            local_source: source.display().to_string(),
+            dest: dest.display().to_string(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    let mut stream = c.watch_job(JobRef { id }).await.unwrap().into_inner();
+    let mut last = None;
+    while let Some(s) = stream.next().await {
+        last = Some(s.unwrap());
+    }
+    last.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_folder_lands_in_the_destination_under_its_name_and_resumes() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let reel = tmp.path().join("src").join("reel1");
+    for i in 0..20 {
+        let p = reel.join(format!("sub{}/f_{i:03}.dpx", i % 3));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, vec![i as u8; 50_000 + i * 997]).unwrap();
+    }
+    let dest = tmp.path().join("dst");
+    let mut c = agent(tmp.path()).await;
+
+    let s = run(&mut c, &reel, &dest).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!(s.verified, 20);
+    assert_eq!(s.from, "local");
+    for i in 0..20 {
+        let rel = format!("sub{}/f_{i:03}.dpx", i % 3);
+        assert_eq!(
+            std::fs::read(dest.join("reel1").join(&rel)).unwrap(),
+            std::fs::read(reel.join(&rel)).unwrap(),
+            "{rel}"
+        );
+    }
+
+    // Its files, a page at a time, and what happened.
+    use gannet_api::v1::JobFilesRequest;
+    let page = c
+        .list_job_files(JobFilesRequest {
+            job: s.id,
+            offset: 5,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!((page.total, page.files.len()), (20, 10));
+    assert!(
+        page.files
+            .iter()
+            .all(|f| f.state == "done" && f.size >= 50_000),
+        "{page:?}"
+    );
+    let problems = c
+        .list_job_files(JobFilesRequest {
+            job: s.id,
+            problems_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(problems.total, 0);
+    let log: Vec<&str> = s.log.iter().map(|l| l.text.as_str()).collect();
+    assert!(log[0].starts_with("Started: "), "{log:?}");
+    assert!(
+        log.last().unwrap().starts_with("Finished: 20 verified"),
+        "{log:?}"
+    );
+    assert!(s.log.iter().all(|l| l.unix_ms > 1_700_000_000_000));
+
+    // The same copy again: nothing left to fetch.
+    let s = run(&mut c, &reel, &dest).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!((s.verified, s.skipped), (0, 20));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_file_lands_directly_in_the_destination() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let file = tmp.path().join("take_01.mov");
+    std::fs::write(&file, vec![9u8; 123_456]).unwrap();
+    let dest = tmp.path().join("dst");
+    let mut c = agent(tmp.path()).await;
+    let s = run(&mut c, &file, &dest).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!(
+        std::fs::read(dest.join("take_01.mov")).unwrap().len(),
+        123_456
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_missing_or_relative_local_source_is_refused() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let mut c = agent(tmp.path()).await;
+    for source in [
+        tmp.path().join("nope").display().to_string(),
+        "relative/x".into(),
+    ] {
+        let e = c
+            .submit_job(SubmitJobRequest {
+                local_source: source,
+                dest: tmp.path().join("dst").display().to_string(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(e.code(), Code::InvalidArgument, "{e:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicts_of_a_local_folder_copy_resolve_into_the_same_folder() {
+    use gannet_api::v1::{ConflictPolicy, ResolveConflictsRequest};
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let reel = tmp.path().join("src").join("reel1");
+    std::fs::create_dir_all(&reel).unwrap();
+    std::fs::write(reel.join("a.dpx"), vec![1u8; 5000]).unwrap();
+    let dest = tmp.path().join("dst");
+    let mut c = agent(tmp.path()).await;
+    // A different file is there already; copying with Ask lists it.
+    std::fs::create_dir_all(dest.join("reel1")).unwrap();
+    std::fs::write(dest.join("reel1").join("a.dpx"), b"changed").unwrap();
+    let id = c
+        .submit_job(SubmitJobRequest {
+            local_source: reel.display().to_string(),
+            dest: dest.display().to_string(),
+            on_conflict: ConflictPolicy::Ask as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    let mut stream = c.watch_job(JobRef { id }).await.unwrap().into_inner();
+    let mut last = None;
+    while let Some(s) = stream.next().await {
+        last = Some(s.unwrap());
+    }
+    let s = last.unwrap();
+    assert_eq!(s.conflicts, ["a.dpx"], "{s:?}");
+    let problems = c
+        .list_job_files(gannet_api::v1::JobFilesRequest {
+            job: id,
+            problems_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(problems.files.len(), 1, "{problems:?}");
+    assert_eq!(
+        (
+            problems.files[0].path.as_str(),
+            problems.files[0].state.as_str()
+        ),
+        ("a.dpx", "conflict")
+    );
+    assert!(
+        s.log
+            .iter()
+            .any(|l| l.level == "warn" && l.text.contains("waiting for a decision")),
+        "{:?}",
+        s.log
+    );
+
+    // Overwrite: the file is copied again in place, not into reel1/reel1.
+    let again = c
+        .resolve_conflicts(ResolveConflictsRequest {
+            job: id,
+            decision: ConflictPolicy::Overwrite as i32,
+            paths: vec!["a.dpx".into()],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    let mut stream = c
+        .watch_job(JobRef { id: again })
+        .await
+        .unwrap()
+        .into_inner();
+    let mut last = None;
+    while let Some(s) = stream.next().await {
+        last = Some(s.unwrap());
+    }
+    assert_eq!(last.unwrap().state, JobState::Done as i32);
+    assert_eq!(
+        std::fs::read(dest.join("reel1").join("a.dpx")).unwrap(),
+        vec![1u8; 5000]
+    );
+    assert!(!dest.join("reel1").join("reel1").exists());
+}
+
+async fn submit(c: &mut AgentClient<Channel>, source: &Path, dest: &Path) -> u64 {
+    c.submit_job(SubmitJobRequest {
+        local_source: source.display().to_string(),
+        dest: dest.display().to_string(),
+        ..Default::default()
+    })
+    .await
+    .unwrap()
+    .into_inner()
+    .id
+}
+
+async fn last_status(c: &mut AgentClient<Channel>, id: u64) -> JobStatus {
+    let mut stream = c.watch_job(JobRef { id }).await.unwrap().into_inner();
+    let mut last = None;
+    while let Some(s) = stream.next().await {
+        last = Some(s.unwrap());
+    }
+    last.unwrap()
+}
+
+async fn state_now(c: &mut AgentClient<Channel>, id: u64) -> i32 {
+    let mut stream = c.watch_job(JobRef { id }).await.unwrap().into_inner();
+    stream.next().await.unwrap().unwrap().state
+}
+
+/// Two copies to the same disk run one after another: the second waits
+/// as Queued. Pause stops the first and lets the second run; Resume runs
+/// the first again from where it stopped, under a new ID.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn copies_to_one_disk_queue_and_a_paused_one_resumes() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    // Large enough to still run while the next copy is submitted; sparse,
+    // so it costs no time to make.
+    let big = src.join("big.bin");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(256 << 20)
+        .unwrap();
+    let small = src.join("small.bin");
+    std::fs::write(&small, vec![7u8; 4096]).unwrap();
+    let dest = tmp.path().join("dst");
+    let mut c = agent(tmp.path()).await;
+
+    let first = submit(&mut c, &big, &dest).await;
+    let second = submit(&mut c, &small, &dest).await;
+    assert_eq!(state_now(&mut c, second).await, JobState::Queued as i32);
+
+    c.pause_job(JobRef { id: first }).await.unwrap();
+    let paused = last_status(&mut c, first).await;
+    assert_eq!(paused.state, JobState::Paused as i32, "{paused:?}");
+    // The queue moves on.
+    let done = last_status(&mut c, second).await;
+    assert_eq!(done.state, JobState::Done as i32, "{done:?}");
+    assert_eq!(
+        std::fs::read(dest.join("small.bin")).unwrap(),
+        vec![7u8; 4096]
+    );
+
+    let again = c
+        .resume_job(JobRef { id: first })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    assert_ne!(again, first);
+    let s = last_status(&mut c, again).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!(
+        std::fs::metadata(dest.join("big.bin")).unwrap().len(),
+        256 << 20
+    );
+    // The paused entry gave way to the resumed one.
+    let jobs = c
+        .list_jobs(gannet_api::v1::ListJobsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    assert!(jobs.iter().all(|j| j.id != first));
+    // A running job cannot be resumed, an ended one cannot be paused.
+    let e = c.pause_job(JobRef { id: again }).await.unwrap_err();
+    assert_eq!(e.code(), Code::FailedPrecondition);
+}
+
+/// A queued copy can be cancelled or paused before it runs: it never
+/// starts, and Resume starts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_copy_is_cancelled_or_paused_without_running() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let src = tmp.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let big = src.join("big.bin");
+    std::fs::File::create(&big)
+        .unwrap()
+        .set_len(256 << 20)
+        .unwrap();
+    let (a, b) = (src.join("a.bin"), src.join("b.bin"));
+    std::fs::write(&a, b"a").unwrap();
+    std::fs::write(&b, b"b").unwrap();
+    let dest = tmp.path().join("dst");
+    let mut c = agent(tmp.path()).await;
+
+    let first = submit(&mut c, &big, &dest).await;
+    let qa = submit(&mut c, &a, &dest).await;
+    let qb = submit(&mut c, &b, &dest).await;
+    assert_eq!(state_now(&mut c, qa).await, JobState::Queued as i32);
+    c.cancel_job(JobRef { id: qa }).await.unwrap();
+    c.pause_job(JobRef { id: qb }).await.unwrap();
+    assert_eq!(
+        last_status(&mut c, qa).await.state,
+        JobState::Cancelled as i32
+    );
+    assert_eq!(last_status(&mut c, qb).await.state, JobState::Paused as i32);
+    assert_eq!(
+        last_status(&mut c, first).await.state,
+        JobState::Done as i32
+    );
+    assert!(!dest.join("a.bin").exists() && !dest.join("b.bin").exists());
+
+    let again = c
+        .resume_job(JobRef { id: qb })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    assert_eq!(
+        last_status(&mut c, again).await.state,
+        JobState::Done as i32
+    );
+    assert_eq!(std::fs::read(dest.join("b.bin")).unwrap(), b"b");
+}
+
+/// Conflicts of a copy from before an agent restart can still be decided:
+/// the job's saved request is run again with the decisions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn conflicts_are_resolved_after_an_agent_restart() {
+    use gannet_api::v1::{ConflictPolicy, ListJobsRequest, ResolveConflictsRequest};
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let file = tmp.path().join("src").join("a.dpx");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, vec![1u8; 5000]).unwrap();
+    let dest = tmp.path().join("dst");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("a.dpx"), b"older").unwrap();
+
+    let mut c = agent(tmp.path()).await;
+    let id = c
+        .submit_job(SubmitJobRequest {
+            local_source: file.display().to_string(),
+            dest: dest.display().to_string(),
+            on_conflict: ConflictPolicy::Ask as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    assert_eq!(last_status(&mut c, id).await.conflicts, ["a.dpx"]);
+
+    // The agent restarts: the job is now one of an earlier run.
+    let mut ep = endpoint(tmp.path());
+    ep.0 = format!("{}-again", ep.0.display()).into();
+    let mut c = agent_on(tmp.path(), ep).await;
+    let jobs = c
+        .list_jobs(ListJobsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    let past = jobs
+        .iter()
+        .find(|j| j.conflicts == ["a.dpx"])
+        .expect("listed");
+    assert!(past.request.is_some(), "the request is kept for Copy again");
+    let again = c
+        .resolve_conflicts(ResolveConflictsRequest {
+            job: past.id,
+            decision: ConflictPolicy::Overwrite as i32,
+            paths: Vec::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    assert_eq!(
+        last_status(&mut c, again).await.state,
+        JobState::Done as i32
+    );
+    assert_eq!(std::fs::read(dest.join("a.dpx")).unwrap(), vec![1u8; 5000]);
+}
+
+async fn move_to(c: &mut AgentClient<Channel>, source: &Path, dest: &Path) -> JobStatus {
+    let id = c
+        .submit_job(SubmitJobRequest {
+            local_source: source.display().to_string(),
+            dest: dest.display().to_string(),
+            r#move: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    last_status(c, id).await
+}
+
+/// Move: a folder's files land in the destination and the originals,
+/// with their folders, are gone; a single file moves too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_deletes_the_originals_once_copied() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let reel = tmp.path().join("src").join("reel1");
+    std::fs::create_dir_all(reel.join("sub")).unwrap();
+    std::fs::write(reel.join("a.dpx"), vec![1u8; 3000]).unwrap();
+    std::fs::write(reel.join("sub").join("b.dpx"), vec![2u8; 3000]).unwrap();
+    let single = tmp.path().join("src").join("take.mov");
+    std::fs::write(&single, vec![3u8; 9000]).unwrap();
+    let dest = tmp.path().join("dst");
+    let mut c = agent(tmp.path()).await;
+
+    let s = move_to(&mut c, &reel, &dest).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!((s.moved, s.not_moved.len()), (2, 0), "{s:?}");
+    assert!(!reel.exists(), "the moved folder is gone");
+    assert_eq!(
+        std::fs::read(dest.join("reel1").join("sub").join("b.dpx")).unwrap(),
+        vec![2u8; 3000]
+    );
+
+    let s = move_to(&mut c, &single, &dest).await;
+    assert_eq!(s.moved, 1, "{s:?}");
+    assert!(!single.exists());
+    assert_eq!(
+        std::fs::read(dest.join("take.mov")).unwrap(),
+        vec![3u8; 9000]
+    );
+}
+
+/// A file the move did not copy (it was already there) keeps its
+/// original, and so does its folder; the report says why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_keeps_originals_it_did_not_copy() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let reel = tmp.path().join("src").join("reel1");
+    std::fs::create_dir_all(&reel).unwrap();
+    std::fs::write(reel.join("a.dpx"), vec![1u8; 3000]).unwrap();
+    std::fs::write(reel.join("b.dpx"), vec![2u8; 3000]).unwrap();
+    let dest = tmp.path().join("dst");
+    let mut c = agent(tmp.path()).await;
+    // b.dpx is at the destination already, so the move skips it.
+    let first = tmp.path().join("first");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::copy(reel.join("b.dpx"), first.join("b.dpx")).unwrap();
+    assert_eq!(
+        run(&mut c, &first.join("b.dpx"), &dest.join("reel1"))
+            .await
+            .state,
+        JobState::Done as i32
+    );
+
+    let s = move_to(&mut c, &reel, &dest).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!(s.moved, 1, "{s:?}");
+    assert_eq!(s.not_moved.len(), 1, "{s:?}");
+    assert_eq!(s.not_moved[0].path, "b.dpx");
+    assert!(!reel.join("a.dpx").exists());
+    assert!(
+        reel.join("b.dpx").exists(),
+        "not copied by the move, so kept"
+    );
+}
