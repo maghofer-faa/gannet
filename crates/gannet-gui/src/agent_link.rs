@@ -69,7 +69,7 @@ pub enum Command {
         oneshot::Sender<Result<gannet_api::v1::PreviewPage, String>>,
     ),
     /// Stop listing those sources.
-    CancelPreview(Vec<String>),
+    CancelPreview(gannet_api::v1::PreviewCancel),
     /// Fetch a page of a job's files.
     Files(JobFilesRequest, oneshot::Sender<Result<JobFiles, String>>),
     /// Ask a sender for its exports.
@@ -370,9 +370,9 @@ impl AgentLink {
         rx
     }
 
-    /// Stop listing `sources` for previews.
-    pub fn cancel_preview(&self, sources: Vec<String>) {
-        let _ = self.commands.send(Command::CancelPreview(sources));
+    /// Stop listing what `cancel` names for previews.
+    pub fn cancel_preview(&self, cancel: gannet_api::v1::PreviewCancel) {
+        let _ = self.commands.send(Command::CancelPreview(cancel));
     }
 
     pub fn report(&self, id: u64) -> oneshot::Receiver<Result<JobReport, String>> {
@@ -749,13 +749,9 @@ async fn serve(
                         Err(_) => Err("the agent did not answer in time".into()),
                     });
                 }
-                Command::CancelPreview(sources) => {
+                Command::CancelPreview(cancel) => {
                     let mut c = client.clone();
-                    let _ = tokio::time::timeout(
-                        CALL_TIMEOUT,
-                        c.cancel_preview(gannet_api::v1::PreviewCancel { sources }),
-                    )
-                    .await;
+                    let _ = tokio::time::timeout(CALL_TIMEOUT, c.cancel_preview(cancel)).await;
                 }
                 Command::DiskSpace(path, reply) => {
                     let mut c = client.clone();

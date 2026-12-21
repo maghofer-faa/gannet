@@ -11,6 +11,37 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use gannet_api::v1::{ExtensionCount, PreviewFile, PreviewPage};
 use gannet_core::filter::{Filter, extension};
+use gannet_core::receiver::browse::BrowseConfig;
+
+/// What a preview lists.
+#[derive(Debug, Clone)]
+pub enum Source {
+    /// Files and folders on this PC, each its own job.
+    Local(Vec<String>),
+    /// A folder of another PC's export.
+    Remote {
+        addr: std::net::SocketAddr,
+        cfg: BrowseConfig,
+        root: String,
+        path: Option<String>,
+    },
+}
+
+impl Source {
+    /// What tells two previews' sources apart.
+    pub fn key(&self) -> Vec<String> {
+        match self {
+            Self::Local(paths) => paths.clone(),
+            Self::Remote {
+                addr, root, path, ..
+            } => vec![
+                format!("peer:{addr}"),
+                root.clone(),
+                path.clone().unwrap_or_default(),
+            ],
+        }
+    }
+}
 
 /// Lists kept for later calls.
 const KEPT: usize = 4;
@@ -29,6 +60,7 @@ pub struct Previews {
 #[derive(Debug)]
 pub struct Listing {
     sources: Vec<String>,
+    source: Source,
     files: Mutex<Vec<Item>>,
     /// Per source: shown before its files' paths ("" for none).
     prefixes: Mutex<Vec<String>>,
@@ -51,8 +83,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 impl Previews {
-    /// The listing of `sources`, started now if it is not kept.
-    pub fn listing(&self, sources: Vec<String>) -> Arc<Listing> {
+    /// The listing of `source`, started now if it is not kept.
+    pub fn listing(&self, source: Source) -> Arc<Listing> {
+        let sources = source.key();
         let mut lists = lock(&self.lists);
         if let Some(i) = lists.iter().position(|l| l.sources == sources) {
             let l = lists.remove(i);
@@ -61,6 +94,7 @@ impl Previews {
         }
         let listing = Arc::new(Listing {
             sources,
+            source,
             files: Mutex::new(Vec::new()),
             prefixes: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
@@ -97,8 +131,46 @@ impl Previews {
 
 impl Listing {
     fn run(&self) {
-        let several = self.sources.len() > 1;
-        for (ix, source) in self.sources.iter().enumerate() {
+        let paths = match &self.source {
+            Source::Local(paths) => paths.clone(),
+            Source::Remote {
+                addr,
+                cfg,
+                root,
+                path,
+            } => {
+                lock(&self.prefixes).push(String::new());
+                let result = gannet_core::receiver::browse::list_files(
+                    *addr,
+                    cfg,
+                    root,
+                    path.as_deref(),
+                    &self.stop,
+                    |batch| {
+                        let mut files = lock(&self.files);
+                        if files.len() + batch.len() > MAX_FILES {
+                            self.stop.store(true, Ordering::Relaxed);
+                            *lock(&self.error) =
+                                Some(format!("more than {MAX_FILES} files; counted the first"));
+                            return;
+                        }
+                        files.extend(batch.into_iter().map(|w| Item {
+                            source: 0,
+                            rel: w.path,
+                            size: w.size,
+                            mtime: w.mtime,
+                        }));
+                    },
+                );
+                if let Err(e) = result {
+                    *lock(&self.error) = Some(e.to_string());
+                }
+                self.done.store(true, Ordering::Relaxed);
+                return;
+            }
+        };
+        let several = paths.len() > 1;
+        for (ix, source) in paths.iter().enumerate() {
             let path = Path::new(source);
             let dir = path.is_dir();
             lock(&self.prefixes).push(match path.file_name() {
@@ -206,7 +278,7 @@ mod tests {
 
     fn listed(dir: &Path) -> Arc<Listing> {
         let previews = Previews::default();
-        let l = previews.listing(vec![dir.to_string_lossy().into_owned()]);
+        let l = previews.listing(Source::Local(vec![dir.to_string_lossy().into_owned()]));
         for _ in 0..500 {
             if l.done.load(Ordering::Relaxed) {
                 break;

@@ -51,13 +51,76 @@ const FIELDS: [Field; 7] = [
     Field::OlderThan,
 ];
 
+/// What a draft's Files & Filters lists: files and folders on this PC, or
+/// a folder of another PC's export.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewSource {
+    pub sources: Vec<String>,
+    pub from: String,
+    pub root: String,
+    pub sub_path: String,
+}
+
+impl PreviewSource {
+    /// What draft values `v` copy, once there is something to list.
+    pub fn of(v: &FormValues) -> Option<Self> {
+        if v.send_to.is_some() {
+            return None;
+        }
+        if v.local {
+            return (!v.local_sources.is_empty()).then(|| Self {
+                sources: v.local_sources.clone(),
+                from: String::new(),
+                root: String::new(),
+                sub_path: String::new(),
+            });
+        }
+        let (from, root) = (v.get(Field::Peer).trim(), v.get(Field::Export).trim());
+        (!from.is_empty() && !root.is_empty()).then(|| Self {
+            sources: Vec::new(),
+            from: from.to_owned(),
+            root: root.to_owned(),
+            sub_path: v.get(Field::SubPath).trim().to_owned(),
+        })
+    }
+
+    /// The preview request for it.
+    pub fn request(
+        &self,
+        filter: Option<gannet_api::v1::Filter>,
+        show: u32,
+        offset: u64,
+        limit: u32,
+    ) -> PreviewRequest {
+        PreviewRequest {
+            sources: self.sources.clone(),
+            filter,
+            show,
+            offset,
+            limit,
+            from: self.from.clone(),
+            root: self.root.clone(),
+            sub_path: self.sub_path.clone(),
+        }
+    }
+
+    fn cancel(&self) -> gannet_api::v1::PreviewCancel {
+        gannet_api::v1::PreviewCancel {
+            sources: self.sources.clone(),
+            from: self.from.clone(),
+            root: self.root.clone(),
+            sub_path: self.sub_path.clone(),
+        }
+    }
+}
+
 /// Called with the filters when the user applies them.
 pub type OnApply = Rc<dyn Fn(FormValues, &mut Window, &mut App)>;
 
 /// The dialog's state.
 pub struct FilesDialog {
     link: AgentLink,
-    sources: Vec<String>,
+    source: PreviewSource,
     /// The draft's values with the filters as edited here.
     values: FormValues,
     inputs: Vec<(Field, Entity<InputState>)>,
@@ -79,7 +142,7 @@ pub struct FilesDialog {
 impl std::fmt::Debug for FilesDialog {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FilesDialog")
-            .field("sources", &self.sources)
+            .field("source", &self.source)
             .field("show", &self.show)
             .finish_non_exhaustive()
     }
@@ -127,7 +190,12 @@ impl FilesDialog {
         }
         let mut this = Self {
             link,
-            sources: values.local_sources.clone(),
+            source: PreviewSource::of(&values).unwrap_or(PreviewSource {
+                sources: values.local_sources.clone(),
+                from: String::new(),
+                root: String::new(),
+                sub_path: String::new(),
+            }),
             values,
             inputs,
             errors: Vec::new(),
@@ -223,13 +291,12 @@ impl FilesDialog {
 
     fn request(&self, offset: u64, limit: u64) -> Option<PreviewRequest> {
         let filter = self.values.filter_of().ok()?;
-        Some(PreviewRequest {
-            sources: self.sources.clone(),
-            filter: filter.to_api(),
-            show: self.show,
+        Some(self.source.request(
+            filter.to_api(),
+            self.show,
             offset,
-            limit: u32::try_from(limit).unwrap_or(u32::MAX),
-        })
+            u32::try_from(limit).unwrap_or(u32::MAX),
+        ))
     }
 
     /// Ask for the counts and the rows wanted; while the sources are being
@@ -285,7 +352,7 @@ impl FilesDialog {
     fn stop(&mut self, cx: &mut Context<'_, Self>) {
         self.stopped = true;
         self.generation += 1;
-        self.link.cancel_preview(self.sources.clone());
+        self.link.cancel_preview(self.source.cancel());
         cx.notify();
     }
 

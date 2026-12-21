@@ -1517,6 +1517,45 @@ fn read_back_catches_data_damaged_on_the_way_to_disk() {
 }
 
 #[test]
+fn every_file_of_a_folder_is_listed_without_opening_a_job() {
+    use crate::receiver::browse::{self, BrowseConfig};
+    use std::sync::atomic::AtomicBool;
+    let e = env(&[
+        ("reel1/f_0001.dpx", 10),
+        ("reel1/sub/f_0002.dpx", 20),
+        ("Notes.txt", 5),
+    ]);
+    let cfg = BrowseConfig::default();
+    let stop = AtomicBool::new(false);
+    let mut all = Vec::new();
+    let skipped = browse::list_files(e.addr, &cfg, "src", None, &stop, |b| all.extend(b)).unwrap();
+    let mut paths: Vec<(String, u64)> = all.into_iter().map(|w| (w.path, w.size)).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [
+            ("Notes.txt".to_owned(), 5),
+            ("reel1/f_0001.dpx".to_owned(), 10),
+            ("reel1/sub/f_0002.dpx".to_owned(), 20),
+        ]
+    );
+    assert_eq!(skipped, 0);
+    // Inside a folder, paths are relative to it.
+    let mut inner = Vec::new();
+    browse::list_files(e.addr, &cfg, "src", Some("reel1"), &stop, |b| {
+        inner.extend(b)
+    })
+    .unwrap();
+    assert!(inner.iter().any(|w| w.path == "sub/f_0002.dpx"));
+    let err = browse::list_files(e.addr, &cfg, "nope", None, &stop, |_| {}).unwrap_err();
+    assert!(err.to_string().contains("not exported"), "{err}");
+    // A copy still works afterwards.
+    let mut journal = MemJournal::default();
+    e.run(&mut journal, 2).unwrap();
+    e.assert_mirrored();
+}
+
+#[test]
 fn a_sender_can_be_browsed_before_a_copy() {
     use crate::receiver::browse::{self, BrowseConfig};
     let e = env(&[

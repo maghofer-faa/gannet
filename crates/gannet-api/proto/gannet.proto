@@ -142,6 +142,11 @@ message PreviewRequest {
   uint64 offset = 4;
   // At most this many (at most 500).
   uint32 limit = 5;
+  // Instead of `sources`: a folder of another PC's export, `from` as
+  // host:port (that PC needs protocol 9).
+  string from = 6;
+  string root = 7;
+  string sub_path = 8;
 }
 
 message PreviewPage {
@@ -178,6 +183,9 @@ message PreviewFile {
 
 message PreviewCancel {
   repeated string sources = 1;
+  string from = 2;
+  string root = 3;
+  string sub_path = 4;
 }
 
 message DiskSpaceRequest {

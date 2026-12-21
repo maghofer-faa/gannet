@@ -39,10 +39,15 @@ use crate::scan::{PathProblem, validate_rel_path};
 /// file); version 6 adds [`Msg::ListExports`] / [`Msg::ListDir`] (browsing
 /// a sender's exports before a copy); version 7 adds the key handshake
 /// ([`Msg::AuthHello`], see [`crate::auth`]) and pairing ([`Msg::Pair`]);
-/// version 8 adds drops ([`Msg::Offer`], [`Msg::DropClosed`]).
-/// Everything else is unchanged, so protocol 2 to 7 peers still work except
+/// version 8 adds drops ([`Msg::Offer`], [`Msg::DropClosed`]); version 9
+/// adds [`Msg::ListFiles`] (every file of a folder, for Files & Filters).
+/// Everything else is unchanged, so protocol 2 to 8 peers still work except
 /// for those features.
-pub const PROTO_VERSION: u32 = 8;
+pub const PROTO_VERSION: u32 = 9;
+/// First protocol version that lists every file of an export folder.
+pub const LIST_FILES_VERSION: u32 = 9;
+/// Most entries a [`Msg::FileList`] batch carries.
+pub const MAX_FILE_LIST_BATCH: usize = 5000;
 /// First protocol version that can browse a sender.
 pub const BROWSE_VERSION: u32 = 6;
 /// First protocol version whose connections prove both keys.
@@ -469,6 +474,27 @@ pub enum Msg {
     },
     /// Sending PC → receiving PC (protocol 8): `DropClosed` was heard.
     Ack,
+    /// Receiver → sender (protocol 9), a browse request: every file under
+    /// `path` of export `root`, as a copy of it would list them. Answered
+    /// with [`Msg::FileList`] batches (or an `Error`); the receiver may
+    /// hang up to stop the listing.
+    ListFiles {
+        /// Name of the exported root.
+        root: String,
+        /// Folder inside the root (validated like file paths); `None` for
+        /// the root itself.
+        path: Option<String>,
+    },
+    /// Sender → receiver (protocol 9): part of a `ListFiles` answer.
+    FileList {
+        /// Files with paths relative to the folder listed.
+        entries: Vec<WireEntry>,
+        /// Whether this is the final batch.
+        last: bool,
+        /// On the final batch: entries a copy would leave out (bad names,
+        /// unreadable, links).
+        skipped: u64,
+    },
 }
 
 impl Msg {
@@ -686,11 +712,14 @@ fn validate_msg(msg: &Msg) -> Result<(), ProtoError> {
         })
     };
     match msg {
-        Msg::ManifestBatch { entries, .. } => entries.iter().try_for_each(|e| check(&e.path)),
+        Msg::ManifestBatch { entries, .. } | Msg::FileList { entries, .. } => {
+            entries.iter().try_for_each(|e| check(&e.path))
+        }
         Msg::OpenJob {
             sub_path: Some(p), ..
         }
-        | Msg::ListDir { path: Some(p), .. } => check(p),
+        | Msg::ListDir { path: Some(p), .. }
+        | Msg::ListFiles { path: Some(p), .. } => check(p),
         Msg::AuthReply { sig: Some(s), .. } | Msg::AuthProof { sig: Some(s) } if s.len() != 64 => {
             Err(ProtoError::Malformed(format!(
                 "a signature of {} bytes (Ed25519 has 64)",

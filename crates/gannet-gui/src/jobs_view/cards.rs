@@ -1481,6 +1481,18 @@ impl JobsView {
             v.set(Field::Export, e);
             v.set(Field::SubPath, p);
         });
+        self.load_tile(id, peer, export, sub, cx);
+    }
+
+    /// Ask what is in `export`/`sub` at `peer` for draft `id`'s Source tile.
+    fn load_tile(
+        &mut self,
+        id: u64,
+        peer: String,
+        export: String,
+        sub: String,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.tile_browse.insert(
             id,
             TileBrowse {
@@ -1489,7 +1501,7 @@ impl JobsView {
             },
         );
         let answer = self.link.peer_dir(peer, export, sub);
-        cx.spawn_in(window, async move |this, cx| {
+        cx.spawn(async move |this, cx| {
             let result = answer
                 .await
                 .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
@@ -2233,12 +2245,11 @@ impl JobsView {
         let policy = values.on_conflict;
         let filters = values.filters_set();
         // One file has nothing to filter; no source, nothing to show.
-        let single_file = values.local
-            && match values.local_sources.as_slice() {
-                [] => true,
-                [one] => std::path::Path::new(one).is_file(),
-                _ => false,
-            };
+        let listable = crate::files_dialog::PreviewSource::of(values).is_some();
+        let single_file = !listable
+            || values.local
+                && matches!(values.local_sources.as_slice(),
+                    [one] if std::path::Path::new(one).is_file());
         let files_button = Button::new(SharedString::from(format!("chip-more-{id}")))
             .xsmall()
             .outline()
@@ -2248,18 +2259,14 @@ impl JobsView {
                 format!("Files & Filters · {filters}")
             })
             .disabled(single_file)
-            .tooltip(if single_file {
-                "Add a folder or several files to choose among them"
-            } else {
-                "See the files and choose which to copy"
+            .tooltip(match (single_file, values.local) {
+                (true, true) => "Add a folder or several files to choose among them",
+                (true, false) => "Choose a device's folder first",
+                _ => "See the files and choose which to copy",
             })
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                if this.drafts.get(id).is_some_and(|d| d.values.local) {
-                    this.open_files(id, window, cx);
-                } else {
-                    this.open_draft(id, window, cx);
-                }
+                this.open_files(id, window, cx);
             }));
         let files_button = h_flex()
             .gap_2()
@@ -2583,18 +2590,41 @@ impl JobsView {
     /// Count what each draft copying files on this PC takes, again when its
     /// sources or filters change; while the agent lists, ask again.
     pub(super) fn ask_counts(&mut self, cx: &mut Context<'_, Self>) {
+        // A device's folder kept in a draft (from an earlier run): its
+        // Source tile shows what is in it.
+        let unbrowsed: Vec<(u64, String, String, String)> = self
+            .drafts
+            .list()
+            .iter()
+            .filter(|d| !d.values.local && !self.tile_browse.contains_key(&d.id))
+            .filter_map(|d| {
+                let v = &d.values;
+                let (peer, export) = (v.get(Field::Peer).trim(), v.get(Field::Export).trim());
+                (!peer.is_empty() && !export.is_empty()).then(|| {
+                    (
+                        d.id,
+                        peer.to_owned(),
+                        export.to_owned(),
+                        v.get(Field::SubPath).trim().trim_matches('/').to_owned(),
+                    )
+                })
+            })
+            .collect();
+        for (id, peer, export, sub) in unbrowsed {
+            self.load_tile(id, peer, export, sub, cx);
+        }
         let now = std::time::Instant::now();
         let mut wanted = Vec::new();
         for d in self.drafts.list() {
             let v = &d.values;
-            if !v.local || v.local_sources.is_empty() || v.send_to.is_some() {
+            let Some(source) = crate::files_dialog::PreviewSource::of(v) else {
                 continue;
-            }
+            };
             let Ok(filter) = v.filter_of() else {
                 continue;
             };
             let filter = filter.to_api();
-            let key = format!("{:?}|{filter:?}", v.local_sources);
+            let key = format!("{source:?}|{filter:?}");
             let ask = match self.counts.get(&d.id) {
                 None => true,
                 Some(c) if c.key != key => true,
@@ -2605,7 +2635,7 @@ impl JobsView {
                 }
             };
             if ask {
-                wanted.push((d.id, key, v.local_sources.clone(), filter));
+                wanted.push((d.id, key, source, filter));
             }
         }
         let ids: std::collections::HashSet<u64> = self.drafts.list().iter().map(|d| d.id).collect();
@@ -2623,13 +2653,7 @@ impl JobsView {
             }
             entry.asking = true;
             entry.asked = now;
-            let answer = self.link.preview(gannet_api::v1::PreviewRequest {
-                sources,
-                filter,
-                show: 0,
-                offset: 0,
-                limit: 1,
-            });
+            let answer = self.link.preview(sources.request(filter, 0, 0, 1));
             cx.spawn(async move |this, cx| {
                 let result = answer.await;
                 let _ = this.update(cx, |this, cx| {

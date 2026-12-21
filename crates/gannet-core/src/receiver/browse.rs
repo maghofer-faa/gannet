@@ -141,6 +141,57 @@ pub fn list_dir(
     }
 }
 
+/// Every file under `path` of export `root` (protocol 9), handed to
+/// `emit` batch by batch as the sender scans. Stops (and hangs up) soon
+/// after `stop` is set. Returns how many entries a copy would skip.
+pub fn list_files(
+    addr: SocketAddr,
+    cfg: &BrowseConfig,
+    root: &str,
+    path: Option<&str>,
+    stop: &std::sync::atomic::AtomicBool,
+    mut emit: impl FnMut(Vec<proto::WireEntry>),
+) -> Result<u64> {
+    let (mut conn, mut fr, version, _) = open(addr, cfg)?;
+    if version < proto::LIST_FILES_VERSION {
+        return Err(Error::Network(format!(
+            "the other PC speaks protocol {version}; listing its files needs {} (update \
+             gannet there)",
+            proto::LIST_FILES_VERSION
+        )));
+    }
+    let path = path.map(|p| p.trim_matches('/')).filter(|p| !p.is_empty());
+    write_msg(
+        &mut conn,
+        &Msg::ListFiles {
+            root: root.to_owned(),
+            path: path.map(str::to_owned),
+        },
+    )
+    .map_err(net)?;
+    loop {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            // Hanging up ends the sender's scan.
+            return Ok(0);
+        }
+        match recv(&mut fr, &mut conn)? {
+            Msg::FileList {
+                entries,
+                last,
+                skipped,
+            } => {
+                emit(entries);
+                if last {
+                    let _ = write_msg(&mut conn, &Msg::Bye);
+                    return Ok(skipped);
+                }
+            }
+            Msg::Error { msg, .. } => return Err(Error::Network(msg)),
+            other => return Err(unexpected(&other)),
+        }
+    }
+}
+
 /// Offer drop `offer` to the PC at `addr` (the receiving PC). Returns
 /// once it took the offer in; its user decides later. With `cfg.expect`
 /// set, only that device is offered it.

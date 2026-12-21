@@ -922,6 +922,39 @@ impl AgentService {
         self.inner.identity.as_ref().map(|i| i.signing_key())
     }
 
+    /// What a preview request lists: files here, or another PC's folder.
+    #[allow(clippy::result_large_err)]
+    fn preview_source(
+        &self,
+        sources: &[String],
+        from: &str,
+        root: &str,
+        sub_path: &str,
+    ) -> Result<crate::preview::Source, Status> {
+        if from.trim().is_empty() {
+            if sources.is_empty() || sources.iter().any(|s| !Path::new(s).is_absolute()) {
+                return Err(Status::invalid_argument("give the sources as full paths"));
+            }
+            return Ok(crate::preview::Source::Local(sources.to_vec()));
+        }
+        let addr = resolve(from).map_err(Status::invalid_argument)?;
+        let path = sub_path.trim_matches('/').to_owned();
+        if !path.is_empty() {
+            gannet_core::scan::validate_rel_path(&path).map_err(|p| {
+                Status::invalid_argument(format!("{path:?} is not a valid folder path: {p:?}"))
+            })?;
+        }
+        if root.trim().is_empty() {
+            return Err(Status::invalid_argument("give the export"));
+        }
+        Ok(crate::preview::Source::Remote {
+            addr,
+            cfg: self.browse_config(),
+            root: root.to_owned(),
+            path: (!path.is_empty()).then_some(path),
+        })
+    }
+
     /// Browsing as this PC.
     fn browse_config(&self) -> gannet_core::receiver::browse::BrowseConfig {
         gannet_core::receiver::browse::BrowseConfig {
@@ -2427,11 +2460,9 @@ impl Agent for AgentService {
         req: Request<gannet_api::v1::PreviewRequest>,
     ) -> Result<Response<gannet_api::v1::PreviewPage>, Status> {
         let r = req.into_inner();
-        if r.sources.is_empty() || r.sources.iter().any(|s| !Path::new(s).is_absolute()) {
-            return Err(Status::invalid_argument("give the sources as full paths"));
-        }
+        let source = self.preview_source(&r.sources, &r.from, &r.root, &r.sub_path)?;
         let filter = to_filter(r.filter.unwrap_or_default()).map_err(Status::invalid_argument)?;
-        let listing = self.inner.previews.listing(r.sources);
+        let listing = self.inner.previews.listing(source);
         let page =
             tokio::task::spawn_blocking(move || listing.page(&filter, r.show, r.offset, r.limit))
                 .await
@@ -2444,7 +2475,8 @@ impl Agent for AgentService {
         req: Request<gannet_api::v1::PreviewCancel>,
     ) -> Result<Response<gannet_api::v1::PreviewCancel>, Status> {
         let r = req.into_inner();
-        self.inner.previews.cancel(&r.sources);
+        let source = self.preview_source(&r.sources, &r.from, &r.root, &r.sub_path)?;
+        self.inner.previews.cancel(&source.key());
         Ok(Response::new(r))
     }
 

@@ -531,6 +531,9 @@ impl Sender {
                             Err((code, msg)) => send_error(&mut conn, None, code, msg)?,
                         }
                     }
+                    Msg::ListFiles { root, path } if version >= proto::LIST_FILES_VERSION => {
+                        self.list_files(&mut conn, &root, path.as_deref(), peer.as_ref())?;
+                    }
                     Msg::Pair { name } if auth::authenticates(version) => {
                         write_msg(&mut conn, &self.pair(peer, &name))?;
                     }
@@ -744,6 +747,79 @@ impl Sender {
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
         Ok(Msg::DirListing { entries, truncated })
+    }
+
+    /// Answer `ListFiles`: every file under `path` of export `root`, in
+    /// batches as the scan finds them (at least each second). Stops when
+    /// the receiver hangs up.
+    fn list_files<S: Write>(
+        &self,
+        conn: &mut S,
+        root: &str,
+        path: Option<&str>,
+        peer: Option<&Fingerprint>,
+    ) -> Result<(), ProtoError> {
+        let Some(export) = self.root_path(root, peer) else {
+            return send_error(conn, None, ErrorCode::NoSuchRoot, not_exported(root));
+        };
+        let shown = path.map_or_else(|| root.to_owned(), |p| format!("{root}/{p}"));
+        let dir = match inside(&export, path) {
+            Ok(d) => d,
+            Err(why) => {
+                return send_error(
+                    conn,
+                    None,
+                    ErrorCode::NoSuchRoot,
+                    format!("cannot list {shown:?}: {why}"),
+                );
+            }
+        };
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let mut batch = Vec::new();
+        let mut sent = std::time::Instant::now();
+        let mut failed: Option<ProtoError> = None;
+        let scanned = crate::scan::scan_stream_stoppable(&dir, &stop, |e| {
+            if failed.is_some() {
+                return;
+            }
+            batch.push(proto::WireEntry::from(&e));
+            if batch.len() >= proto::MAX_FILE_LIST_BATCH
+                || sent.elapsed() >= std::time::Duration::from_secs(1)
+            {
+                let entries = std::mem::take(&mut batch);
+                if let Err(e) = write_msg(
+                    conn,
+                    &Msg::FileList {
+                        entries,
+                        last: false,
+                        skipped: 0,
+                    },
+                ) {
+                    failed = Some(e);
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                sent = std::time::Instant::now();
+            }
+        });
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        match scanned {
+            Ok(issues) => write_msg(
+                conn,
+                &Msg::FileList {
+                    entries: batch,
+                    last: true,
+                    skipped: issues.len() as u64,
+                },
+            ),
+            Err(e) => send_error(
+                conn,
+                None,
+                ErrorCode::NoSuchRoot,
+                format!("cannot list {shown:?}: {e}"),
+            ),
+        }
     }
 
     /// Register a job on `root`/`sub`. The scan itself runs in

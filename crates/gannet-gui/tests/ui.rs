@@ -1134,6 +1134,51 @@ async fn files_and_filters_shows_what_a_filter_leaves_out_and_applies_it(cx: &mu
 }
 
 #[gpui_kit::test]
+async fn files_and_filters_lists_a_devices_folder(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "files-remote", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    click(cx, handle, "new-copy");
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    // Before a device's folder is chosen there is nothing to list.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_draft(draft, window, cx, |d| d.local = false)
+        });
+    })
+    .unwrap();
+    settle(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_draft(draft, window, cx, |d| {
+                d.set(Field::Peer, "10.0.0.5:7700");
+                d.set(Field::Export, "scans");
+                d.set(Field::SubPath, "reel");
+            });
+        });
+    })
+    .unwrap();
+    settle(cx);
+    wait_until(cx, "the count on the card", |cx| {
+        shown(cx, handle, &format!("draft-count-{draft}"))
+    });
+    click(cx, handle, &format!("chip-more-{draft}"));
+    let dialog = cx.read(|cx| view.read(cx).files_dialog().unwrap().clone());
+    wait_until(cx, "the files", |cx| {
+        cx.read(|cx| dialog.read(cx).page().is_some())
+    });
+    let last = agent.previews.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(
+        (
+            last.from.as_str(),
+            last.root.as_str(),
+            last.sub_path.as_str()
+        ),
+        ("10.0.0.5:7700", "scans", "reel")
+    );
+    assert!(last.sources.is_empty());
+}
+
+#[gpui_kit::test]
 async fn a_rows_detail_lists_problems_and_resolves_conflicts(cx: &mut TestAppContext) {
     let (handle, view, agent) = open(cx, "detail", RecentPeers::load(None)).await;
     pump(cx, &view, |v| v.has_jobs());

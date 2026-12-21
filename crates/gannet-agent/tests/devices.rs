@@ -154,3 +154,57 @@ async fn a_devices_exports_are_listed() {
     let d = seen.expect("the exports were never asked");
     assert_eq!(d.exports, ["scans"]);
 }
+
+#[tokio::test]
+async fn a_devices_folder_is_previewed_with_a_filter() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let state = tmp.path().join("state");
+    let scans = tmp.path().join("scans");
+    std::fs::create_dir_all(scans.join("reel")).unwrap();
+    for f in ["f_0001.dpx", "f_0002.dpx", "f_0003.dpx", "sound.wav"] {
+        std::fs::write(scans.join("reel").join(f), b"xy").unwrap();
+    }
+    let mut cfg = gannet_core::sender::SenderConfig::default();
+    cfg.exports.insert("scans".into(), scans);
+    let sender = gannet_core::sender::Sender::new(cfg);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || sender.listen(listener));
+
+    let discovery = Discovery::without_mdns(&"c".repeat(64), &state);
+    let svc = AgentService::builder(&state).discovery(discovery).build();
+    let mut client = serve(svc, &endpoint(tmp.path())).await;
+    let request = gannet_api::v1::PreviewRequest {
+        from: addr.clone(),
+        root: "scans".into(),
+        sub_path: "reel".into(),
+        filter: Some(gannet_api::v1::Filter {
+            frame_first: Some(1),
+            frame_last: Some(2),
+            frames_keep_other: true,
+            ..Default::default()
+        }),
+        show: 2,
+        limit: 10,
+        ..Default::default()
+    };
+    let mut page = None;
+    for _ in 0..200 {
+        let p = client
+            .preview_files(request.clone())
+            .await
+            .unwrap()
+            .into_inner();
+        if p.complete {
+            page = Some(p);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let p = page.expect("the listing never ended");
+    assert_eq!(p.error, "");
+    assert_eq!((p.files, p.included, p.bytes), (4, 3, 8));
+    assert_eq!(p.entries.len(), 1);
+    assert_eq!(p.entries[0].path, "f_0003.dpx");
+    assert_eq!(p.entries[0].why, "frame 3 is outside the range");
+}
