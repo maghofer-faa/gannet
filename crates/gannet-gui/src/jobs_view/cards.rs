@@ -50,6 +50,17 @@ struct DeviceChoice {
     address: String,
     fingerprint: String,
     detail: String,
+    exports: Vec<String>,
+}
+
+/// Browsing a device's export in a Source tile: the folder shown and
+/// what is in it.
+#[derive(Debug, Clone, Default)]
+pub struct TileBrowse {
+    pub loading: bool,
+    pub folders: Vec<String>,
+    pub files: usize,
+    pub error: Option<String>,
 }
 
 /// Card ids of copies other PCs make from this one.
@@ -1379,6 +1390,8 @@ impl JobsView {
         remote
             .rows()
             .into_iter()
+            // A source must export something to this PC.
+            .filter(|r| target || (r.exports_state == 1 && !r.exports.is_empty()))
             .filter_map(|r| {
                 let address = r.send_to.clone()?;
                 let why = if target && !visible {
@@ -1388,17 +1401,113 @@ impl JobsView {
                 } else {
                     None
                 };
+                let detail = if target {
+                    if r.trusted {
+                        "Trusted · usually takes it at once".to_owned()
+                    } else {
+                        "Its user is asked to accept".to_owned()
+                    }
+                } else {
+                    format!("Exports {}", r.exports.join(", "))
+                };
                 Some((
                     DeviceChoice {
                         name: r.name.clone(),
                         address,
                         fingerprint: r.fingerprint.clone(),
-                        detail: r.detail.clone(),
+                        detail,
+                        exports: r.exports.clone(),
                     },
                     why,
                 ))
             })
             .collect()
+    }
+
+    /// Why devices are missing from a Source tile's list, if any are.
+    fn left_out_note(&self, cx: &App) -> Option<String> {
+        let rows = self.remote.read(cx).rows();
+        let checking = rows
+            .iter()
+            .filter(|r| r.exports_state == 0 && r.send_to.is_some())
+            .count();
+        let none = rows
+            .iter()
+            .filter(|r| r.exports_state == 1 && r.exports.is_empty())
+            .count();
+        let unreachable = rows
+            .iter()
+            .filter(|r| r.exports_state == 2 && r.found)
+            .count();
+        let mut parts = Vec::new();
+        if checking > 0 {
+            parts.push(format!("asking {checking} more…"));
+        }
+        if none > 0 {
+            parts.push(format!(
+                "{none} share{} nothing with this PC (trusted PCs may see more)",
+                if none == 1 { "s" } else { "" }
+            ));
+        }
+        if unreachable > 0 {
+            parts.push(format!("{unreachable} can't be reached"));
+        }
+        (!parts.is_empty()).then(|| capitalized(&parts.join(" · ")))
+    }
+
+    /// Show what is in `export`/`sub` of the device at `peer` in draft
+    /// `id`'s Source tile.
+    fn browse_tile(
+        &mut self,
+        id: u64,
+        peer: String,
+        export: String,
+        sub: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (e, p) = (export.clone(), sub.clone());
+        self.edit_draft(id, window, cx, move |v| {
+            v.local = false;
+            v.set(Field::Export, e);
+            v.set(Field::SubPath, p);
+        });
+        self.tile_browse.insert(
+            id,
+            TileBrowse {
+                loading: true,
+                ..Default::default()
+            },
+        );
+        let answer = self.link.peer_dir(peer, export, sub);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = answer
+                .await
+                .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
+            let _ = this.update(cx, |this, cx| {
+                let browse = match result {
+                    Ok(dir) => TileBrowse {
+                        loading: false,
+                        folders: dir
+                            .entries
+                            .iter()
+                            .filter(|e| e.dir)
+                            .map(|e| e.name.clone())
+                            .collect(),
+                        files: dir.entries.iter().filter(|e| !e.dir).count(),
+                        error: None,
+                    },
+                    Err(e) => TileBrowse {
+                        loading: false,
+                        error: Some(e),
+                        ..Default::default()
+                    },
+                };
+                this.tile_browse.insert(id, browse);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// A list of devices inside a tile; picking one calls `pick`.
@@ -1430,6 +1539,8 @@ impl JobsView {
                 let choice = d.clone();
                 h_flex()
                     .id(SharedString::from(format!("{key}-pick-{id}-{ix}")))
+                    .test_support()
+                    .aria_label(d.name.clone())
                     .gap_2()
                     .px_2()
                     .py_1()
@@ -1467,7 +1578,22 @@ impl JobsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.draft_from_device(id, &d.address, window, cx);
+        let address = d.address.clone();
+        let first = d.exports.first().cloned();
+        self.edit_draft(id, window, cx, move |v| {
+            v.local = false;
+            v.send_to = None;
+            v.move_sources = false;
+            v.set(Field::Peer, address);
+            v.set(Field::Export, "");
+            v.set(Field::SubPath, "");
+        });
+        // One export: straight into it.
+        if d.exports.len() == 1
+            && let Some(export) = first
+        {
+            self.browse_tile(id, d.address, export, String::new(), window, cx);
+        }
     }
 
     fn pick_target_device(
@@ -1600,7 +1726,7 @@ impl JobsView {
                 )
                 .into_any_element();
         }
-        // A device's export: picked here, browsed in the open card.
+        // A device's export: picked and browsed right here.
         let peer = values.get(Field::Peer).trim().to_owned();
         if peer.is_empty() {
             return tile
@@ -1611,61 +1737,194 @@ impl JobsView {
                     Self::pick_source_device,
                     cx,
                 ))
+                .children(self.left_out_note(cx).map(|note| {
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(note)
+                }))
                 .into_any_element();
         }
-        let export = values.get(Field::Export).trim().to_owned();
-        let sub = values.get(Field::SubPath).trim().to_owned();
-        let what = match (export.is_empty(), sub.is_empty()) {
-            (true, _) => "Choose an export…".to_owned(),
-            (false, true) => export,
-            (false, false) => format!("{export}/{sub}"),
-        };
-        let open = self.expanded(cx) == Some(id) && bound;
-        let name = self
+        let _ = bound;
+        let choice = self
             .device_choices(false, cx)
             .into_iter()
-            .find(|(d, _)| d.address == peer)
-            .map_or(peer.clone(), |(d, _)| d.name);
-        tile.child(
-            h_flex()
-                .gap_1p5()
-                .child(device_dot(&peer, cx))
-                .child(div().text_sm().truncate().child(name)),
-        )
-        .child(
-            div()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .truncate()
-                .child(what),
-        )
-        .child(
-            h_flex()
-                .gap_1()
-                .when(!open, |this| {
-                    this.child(
-                        Button::new(("from-browse", id))
+            .map(|(d, _)| d)
+            .find(|d| d.address == peer);
+        let name = choice.as_ref().map_or(peer.clone(), |d| d.name.clone());
+        let exports = choice.map(|d| d.exports).unwrap_or_default();
+        let export = values.get(Field::Export).trim().to_owned();
+        let sub = values
+            .get(Field::SubPath)
+            .trim()
+            .trim_matches('/')
+            .to_owned();
+        let device_line = h_flex()
+            .gap_1p5()
+            .child(device_dot(&peer, cx))
+            .child(div().flex_1().text_sm().truncate().child(name))
+            .child(
+                Button::new(("from-other", id))
+                    .xsmall()
+                    .ghost()
+                    .label("Another device")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.tile_browse.remove(&id);
+                        this.edit_draft(id, window, cx, |v| {
+                            v.set(Field::Peer, "");
+                            v.set(Field::Export, "");
+                            v.set(Field::SubPath, "");
+                        });
+                    })),
+            );
+        if export.is_empty() {
+            // Its exports to choose from.
+            return tile
+                .child(device_line)
+                .child(
+                    v_flex()
+                        .gap_0p5()
+                        .children(exports.into_iter().enumerate().map(|(ix, name)| {
+                            let (p, n) = (peer.clone(), name.clone());
+                            h_flex()
+                                .id(SharedString::from(format!("export-{id}-{ix}")))
+                                .test_support()
+                                .aria_label(name.clone())
+                                .gap_2()
+                                .px_2()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.list_hover))
+                                .child(Icon::new(IconName::Folder).small())
+                                .child(div().text_sm().child(name))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.browse_tile(
+                                        id,
+                                        p.clone(),
+                                        n.clone(),
+                                        String::new(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
+                        })),
+                )
+                .into_any_element();
+        }
+        // Inside an export: where we are, its folders, and Up.
+        let browse = self.tile_browse.get(&id).cloned().unwrap_or_default();
+        let mut crumbs = vec![export.clone()];
+        crumbs.extend(sub.split('/').filter(|p| !p.is_empty()).map(str::to_owned));
+        let up = {
+            let (p, e, s) = (peer.clone(), export.clone(), sub.clone());
+            move |this: &mut Self, window: &mut Window, cx: &mut Context<'_, Self>| match s
+                .rsplit_once('/')
+            {
+                Some((parent, _)) => {
+                    this.browse_tile(id, p.clone(), e.clone(), parent.to_owned(), window, cx)
+                }
+                None if !s.is_empty() => {
+                    this.browse_tile(id, p.clone(), e.clone(), String::new(), window, cx)
+                }
+                None => {
+                    this.tile_browse.remove(&id);
+                    this.edit_draft(id, window, cx, |v| v.set(Field::Export, ""));
+                }
+            }
+        };
+        tile.child(device_line)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new(SharedString::from(format!("browse-up-{id}")))
                             .xsmall()
                             .ghost()
-                            .label("Browse its exports…")
+                            .icon(IconName::ArrowUp)
+                            .tooltip("Up one folder")
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
-                                this.open_draft(id, window, cx);
+                                up(this, window, cx);
                             })),
                     )
-                })
-                .child(
-                    Button::new(("from-other", id))
-                        .xsmall()
-                        .ghost()
-                        .label("Another device")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.edit_draft(id, window, cx, |v| v.set(Field::Peer, ""));
-                        })),
-                ),
-        )
-        .into_any_element()
+                    .child(
+                        div()
+                            .id(("browse-path", id))
+                            .test_support()
+                            .min_w_0()
+                            .truncate()
+                            .text_base()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .child(crumbs.join(" › ")),
+                    ),
+            )
+            .child(match (&browse.error, browse.loading) {
+                (Some(e), _) => div()
+                    .text_xs()
+                    .text_color(crate::palette::semantic(cx).failed)
+                    .child(format!("Couldn't look inside: {e}"))
+                    .into_any_element(),
+                (None, true) => div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Looking…")
+                    .into_any_element(),
+                (None, false) => v_flex()
+                    .id(("browse-folders", id))
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .gap_0p5()
+                    .children(browse.folders.iter().enumerate().map(|(ix, f)| {
+                        let (p, e) = (peer.clone(), export.clone());
+                        let deeper = if sub.is_empty() {
+                            f.clone()
+                        } else {
+                            format!("{sub}/{f}")
+                        };
+                        h_flex()
+                            .id(SharedString::from(format!("folder-{id}-{ix}")))
+                            .test_support()
+                            .aria_label(f.clone())
+                            .gap_2()
+                            .px_2()
+                            .py_0p5()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.list_hover))
+                            .child(Icon::new(IconName::Folder).small())
+                            .child(div().text_sm().truncate().child(f.clone()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.browse_tile(
+                                    id,
+                                    p.clone(),
+                                    e.clone(),
+                                    deeper.clone(),
+                                    window,
+                                    cx,
+                                );
+                            }))
+                    }))
+                    .child(
+                        div()
+                            .px_2()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(match (browse.folders.len(), browse.files) {
+                                (0, 0) => "Empty".to_owned(),
+                                (_, 0) => "This folder is copied, with all in it".to_owned(),
+                                (_, n) => format!(
+                                    "{n} file{} here · this folder is copied, with all in it",
+                                    if n == 1 { "" } else { "s" }
+                                ),
+                            }),
+                    )
+                    .into_any_element(),
+            })
+            .into_any_element()
     }
 
     /// The TARGET tile: a folder on this PC (browsed, recent, pasted with
@@ -1730,6 +1989,7 @@ impl JobsView {
                     )
                     .into_any_element(),
                 None => tile
+                    .children(self.reachability_banner(cx))
                     .child(self.device_list(
                         "target",
                         id,
@@ -1841,6 +2101,55 @@ impl JobsView {
                     .children(space),
             )
             .into_any_element()
+    }
+
+    /// Sending needs this PC reachable (the other PC copies from it): say
+    /// so, with the fix, when it is not.
+    fn reachability_banner(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        let remote = self.remote.read(cx);
+        let attention = crate::palette::semantic(cx).attention;
+        let (text, button): (&str, AnyElement) = if !remote.is_visible() {
+            (
+                "This PC isn't visible, so the other PC can't copy from it.",
+                Button::new("reach-visible")
+                    .xsmall()
+                    .outline()
+                    .label("Make visible")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.remote
+                            .update(cx, |r, cx| r.set_visible(true, window, cx));
+                    }))
+                    .into_any_element(),
+            )
+        } else if remote.is_loopback_only() {
+            (
+                "This PC only listens to itself (127.0.0.1), so other PCs can't copy from it.",
+                Button::new("reach-settings")
+                    .xsmall()
+                    .outline()
+                    .label("Network settings…")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        cx.stop_propagation();
+                        crate::settings_view::open(&this.settings, window, cx);
+                    }))
+                    .into_any_element(),
+            )
+        } else {
+            return None;
+        };
+        Some(
+            h_flex()
+                .id("reach-banner")
+                .test_support()
+                .gap_2()
+                .p_2()
+                .rounded_md()
+                .bg(attention.opacity(0.1))
+                .child(div().flex_1().text_xs().text_color(attention).child(text))
+                .child(button)
+                .into_any_element(),
+        )
     }
 
     /// Free space where `dest` is, once the agent told.
@@ -2255,26 +2564,6 @@ impl JobsView {
         self.selected_id = Some(id);
         self.seen_revision = None;
         self.refresh(cx);
-    }
-
-    /// Copy draft `id` from the device at `address`: the card opens on
-    /// its exports.
-    fn draft_from_device(
-        &mut self,
-        id: u64,
-        address: &str,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let peer = address.to_owned();
-        self.edit_draft(id, window, cx, move |d| {
-            d.local = false;
-            d.set(Field::Peer, peer);
-        });
-        self.open_draft(id, window, cx);
-        let address = address.to_owned();
-        self.new_copy
-            .update(cx, |form, cx| form.browse_peer(&address, window, cx));
     }
 
     /// Ask for a folder to copy draft `id` into.

@@ -370,6 +370,13 @@ message Device {
   uint64 last_seen_unix = 9;
   // This PC trusts it.
   bool trusted = 10;
+  // What it exports to this PC, as last asked (in the background, about
+  // every half minute while devices are listed).
+  repeated string exports = 11;
+  // 0: not asked yet, 1: `exports` is what it shares, 2: could not be
+  // reached (`exports_error` says why).
+  uint32 exports_state = 12;
+  string exports_error = 13;
 }
 
 message DeviceList {

@@ -933,7 +933,7 @@ impl Render for NewCopyForm {
                                 .child(self.render_sources(cx)),
                         )
                     })
-                    .when(!local, |this| {
+                    .when(!local && !compact, |this| {
                         this.child(
                             field()
                                 .label(Field::Peer.label())
@@ -979,12 +979,14 @@ impl Render for NewCopyForm {
                                 ),
                         )
                     })
-                    .when(!local, |this| {
+                    .when(!local && !compact, |this| {
                         this.when_some(self.browser.as_ref(), |this, b| {
                             this.child(field().child(self.render_browser(b, cx)))
                         })
                     })
-                    .when(!local, |this| this.child(self.text_field(Field::SubPath)))
+                    .when(!local && !compact, |this| {
+                        this.child(self.text_field(Field::SubPath))
+                    })
                     .when(!compact, |this| {
                         this.child(
                             field()

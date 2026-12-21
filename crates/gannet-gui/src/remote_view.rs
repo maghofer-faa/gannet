@@ -162,6 +162,11 @@ pub struct DeviceRow {
     pub can_pair: bool,
     /// Trusted, and this PC asks before taking what it sends.
     pub asks: bool,
+    /// What it exports to this PC, as the agent last asked; whether that is
+    /// known yet (0 not yet, 1 known, 2 unreachable) and why not.
+    pub exports: Vec<String>,
+    pub exports_state: u32,
+    pub exports_error: String,
 }
 
 /// The rows for the agent's device list, in its order (by name).
@@ -210,6 +215,9 @@ fn row(d: &Device) -> DeviceRow {
         send_to: best_address(&d.addresses),
         can_pair: !d.trusted && !d.fingerprint.is_empty() && d.protocol_version >= PAIR_VERSION,
         asks: false,
+        exports: d.exports.clone(),
+        exports_state: d.exports_state,
+        exports_error: d.exports_error.clone(),
         cannot_send: if d.fingerprint.is_empty() {
             Some("Not seen on the network yet")
         } else if d.protocol_version < DROP_VERSION {
@@ -251,6 +259,9 @@ pub fn offline_trusted_row(d: &gannet_api::v1::TrustedDevice) -> DeviceRow {
         cannot_send: Some("Not on the network now"),
         can_pair: false,
         asks: d.ask_before_receiving,
+        exports: Vec::new(),
+        exports_state: 2,
+        exports_error: "not on the network now".into(),
     }
 }
 
@@ -797,6 +808,13 @@ impl RemoteView {
         .detach();
     }
 
+    /// Visible, but only to programs on this PC (listening on loopback).
+    pub fn is_loopback_only(&self) -> bool {
+        self.info
+            .as_ref()
+            .is_some_and(|i| i.listen.starts_with("127.") || i.listen.starts_with("[::1]"))
+    }
+
     /// Whether this PC listens (is visible) now.
     pub fn is_visible(&self) -> bool {
         self.info.as_ref().is_some_and(|i| !i.listen.is_empty())
@@ -923,6 +941,7 @@ impl RemoteView {
             "Other PCs cannot find this one or copy from it. It can still copy from them."
                 .to_owned()
         };
+        let loopback = visible && self.is_loopback_only();
         v_flex()
             .id("this-pc")
             .gap_3()
@@ -960,10 +979,26 @@ impl RemoteView {
             )
             .child(
                 div()
+                    .id("visible-help")
+                    .test_support()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    // Visible in name only: say so in the warning color.
+                    .text_color(if loopback {
+                        crate::palette::semantic(cx).attention
+                    } else {
+                        theme.muted_foreground
+                    })
                     .child(help),
             )
+            .when(loopback, |this| {
+                this.child(
+                    Button::new("visible-fix")
+                        .small()
+                        .outline()
+                        .label("Network settings…")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(RemoteEvent::OpenSettings))),
+                )
+            })
             .when_some(self.switch_error.clone(), |this, e| {
                 this.child(field_error(
                     "visible-error",

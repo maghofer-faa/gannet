@@ -107,3 +107,50 @@ async fn found_and_added_devices_are_listed_and_added_ones_kept() {
         .into_inner();
     assert_eq!(list.devices.len(), 1);
 }
+
+/// What a device exports is asked in the background while devices are
+/// listed, and listed with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_devices_exports_are_listed() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let state = tmp.path().join("state");
+    // Another PC that exports "scans".
+    let scans = tmp.path().join("scans");
+    std::fs::create_dir_all(&scans).unwrap();
+    let mut cfg = gannet_core::sender::SenderConfig::default();
+    cfg.exports.insert("scans".into(), scans);
+    let sender = gannet_core::sender::Sender::new(cfg);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || sender.listen(listener));
+
+    let discovery = Discovery::without_mdns(&"c".repeat(64), &state);
+    let svc = AgentService::builder(&state).discovery(discovery).build();
+    let mut client = serve(svc, &endpoint(tmp.path())).await;
+    client
+        .add_device(DeviceAddress {
+            address: addr.clone(),
+        })
+        .await
+        .unwrap();
+    let mut seen = None;
+    for _ in 0..200 {
+        let list = client
+            .list_devices(ListDevicesRequest {})
+            .await
+            .unwrap()
+            .into_inner();
+        let d = list
+            .devices
+            .into_iter()
+            .find(|d| d.addresses == [addr.clone()])
+            .unwrap();
+        if d.exports_state == 1 {
+            seen = Some(d);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let d = seen.expect("the exports were never asked");
+    assert_eq!(d.exports, ["scans"]);
+}

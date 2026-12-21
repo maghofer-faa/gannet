@@ -174,6 +174,8 @@ pub struct JobsView {
     tile_modes: std::collections::HashMap<u64, (bool, bool)>,
     /// The draft whose target path is being typed.
     editing_dest: Option<u64>,
+    /// What a Source tile shows of a device's export, per draft.
+    tile_browse: std::collections::HashMap<u64, cards::TileBrowse>,
     /// Drafts whose options are folded to one line.
     options_folded: std::collections::HashSet<u64>,
     /// Free and total space where a target folder is, by its path, and the
@@ -358,6 +360,7 @@ impl JobsView {
             outbound_seen: Default::default(),
             tile_modes: Default::default(),
             editing_dest: None,
+            tile_browse: Default::default(),
             options_folded: Default::default(),
             disk_space: Default::default(),
             space_asked: Default::default(),

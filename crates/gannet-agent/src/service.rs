@@ -128,8 +128,24 @@ struct Listening {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
+/// What a device exports to this PC, as last asked.
+#[derive(Debug, Clone, Default)]
+struct DeviceExports {
+    asked: Option<Instant>,
+    asking: bool,
+    /// 0 not asked yet, 1 known, 2 unreachable (as in the API).
+    state: u32,
+    names: Vec<String>,
+    error: String,
+}
+
+/// How long a device's export list is kept before it is asked again.
+const EXPORTS_FRESH: Duration = Duration::from_secs(30);
+
 #[derive(Debug)]
 struct Inner {
+    /// What each device exports, by its fingerprint (or address).
+    exports_index: Mutex<HashMap<String, DeviceExports>>,
     /// Journals live here, one per (source, destination) pair.
     state_dir: PathBuf,
     /// This run's jobs.
@@ -332,6 +348,7 @@ impl AgentBuilder {
                     .unwrap_or_else(|| self.state_dir.join(settings::FILE_NAME)),
                 state_dir: self.state_dir,
                 jobs: Mutex::new(BTreeMap::new()),
+                exports_index: Mutex::new(HashMap::new()),
                 history: Mutex::new(history),
                 next_id: AtomicU64::new(next_id),
                 allowed_at_start: self.settings.allowed_users.clone(),
@@ -771,11 +788,70 @@ impl AgentService {
                         .as_ref()
                         .and_then(|a| gannet_api::identity::parse_fingerprint(&a.fingerprint))
                         .is_some_and(|fp| self.is_trusted(&fp)),
+                    ..Default::default()
+                })
+                .map(|mut d| {
+                    self.fill_exports(&mut d);
+                    d
                 })
                 .collect(),
             announcing: discovery.is_announcing(),
             discovery_error: discovery.error().unwrap_or_default(),
         })
+    }
+
+    /// What `d` exports to this PC, as last asked; asks again in the
+    /// background when that is old (only devices that can be reached).
+    fn fill_exports(&self, d: &mut ApiDevice) {
+        let Some(address) = d.addresses.first().cloned() else {
+            return;
+        };
+        let key = if d.fingerprint.is_empty() {
+            address.clone()
+        } else {
+            d.fingerprint.clone()
+        };
+        let mut index = lock(&self.inner.exports_index);
+        let entry = index.entry(key.clone()).or_default();
+        d.exports = entry.names.clone();
+        d.exports_state = entry.state;
+        d.exports_error = entry.error.clone();
+        let stale = entry.asked.is_none_or(|at| at.elapsed() >= EXPORTS_FRESH);
+        if !stale || entry.asking || !(d.discovered || d.added) {
+            return;
+        }
+        entry.asking = true;
+        drop(index);
+        let inner = Arc::clone(&self.inner);
+        let cfg = gannet_core::receiver::browse::BrowseConfig {
+            connect_timeout: Duration::from_secs(2),
+            answer_timeout: Duration::from_secs(5),
+            ..self.browse_config()
+        };
+        let _ = std::thread::Builder::new()
+            .name("gannet-exports".into())
+            .spawn(move || {
+                let answer = resolve(&address).and_then(|addr| {
+                    gannet_core::receiver::browse::list_exports(addr, &cfg)
+                        .map_err(|e| e.to_string())
+                });
+                let mut index = lock(&inner.exports_index);
+                let entry = index.entry(key).or_default();
+                entry.asking = false;
+                entry.asked = Some(Instant::now());
+                match answer {
+                    Ok(names) => {
+                        entry.state = 1;
+                        entry.names = names;
+                        entry.error.clear();
+                    }
+                    Err(e) => {
+                        entry.state = 2;
+                        entry.names.clear();
+                        entry.error = e;
+                    }
+                }
+            });
     }
 
     /// Where this PC listens now; empty while it is not visible.

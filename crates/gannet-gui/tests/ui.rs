@@ -20,7 +20,6 @@ use gannet_gui::model::Connection;
 use gannet_gui::new_copy::field_id;
 use gannet_gui::recent::RecentPeers;
 use gannet_gui::settings_model::{ExportRow, SaveError};
-use gannet_gui::source_browser::Contents;
 use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, SharedString, TestAppContext,
@@ -337,6 +336,8 @@ impl Agent for FakeAgent {
                 os: "windows".into(),
                 discovered: true,
                 protocol_version: 8,
+                exports: vec!["scans".into()],
+                exports_state: 1,
                 ..Default::default()
             }],
             ..Default::default()
@@ -829,14 +830,19 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
     click(cx, handle, "new-copy-start");
     assert!(agent.submitted.lock().unwrap().is_empty());
 
-    // Fill it in like a user, filters and options included.
-    for (f, text) in [
-        (Field::Peer, "scanner1:7700"),
-        (Field::Export, "scans"),
-        (Field::SubPath, "reel1"),
-    ] {
-        type_into(cx, handle, field_id(f), text);
-    }
+    // Fill it in, filters and options included (picking the device's
+    // export in the tile has its own test).
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_draft(draft, window, cx, |d| {
+                d.set(Field::Peer, "scanner1:7700");
+                d.set(Field::Export, "scans");
+                d.set(Field::SubPath, "reel1");
+            });
+        });
+    })
+    .unwrap();
+    settle(cx);
     // The target path: typed after a click on the Target tile.
     click(cx, handle, &format!("dest-edit-{draft}"));
     type_into(cx, handle, field_id(Field::Dest), dest);
@@ -970,8 +976,8 @@ async fn files_dropped_on_the_window_become_one_local_job_each(cx: &mut TestAppC
     // card.
     cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
     settle(cx);
-    press(cx, handle, PANEL_KEY);
-    assert!(shown(cx, handle, &field_id(Field::Peer)));
+    // The Source tile lists the devices to copy from.
+    assert!(shown(cx, handle, &format!("source-pick-{draft}-0")));
 }
 
 #[gpui_kit::test]
@@ -1078,43 +1084,49 @@ async fn a_rows_detail_lists_problems_and_resolves_conflicts(cx: &mut TestAppCon
 #[gpui_kit::test]
 async fn the_source_is_picked_by_browsing_the_sender(cx: &mut TestAppContext) {
     let (handle, view, _agent) = open(cx, "browse", RecentPeers::load(None)).await;
-    let form = cx.read(|cx| view.read(cx).new_copy_form().clone());
+    pump(cx, &view, |v| v.has_jobs());
     click(cx, handle, "new-copy");
-    cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
-    settle(cx);
-    press(cx, handle, PANEL_KEY);
-    type_into(cx, handle, field_id(Field::Peer), "scanner1:7700");
-    click(cx, handle, "browse-source");
-
-    // Exports, then into scans, then into r1.
-    let wait_loaded = |cx: &mut TestAppContext| {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while cx.read(|cx| {
-            form.read(cx)
-                .source_browser()
-                .is_none_or(|b| b.contents == Contents::Loading)
-        }) {
-            assert!(Instant::now() < deadline, "the sender did not answer");
-            settle(cx);
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    let values = |cx: &mut TestAppContext| {
+        cx.read(|cx| view.read(cx).new_copy_form().read(cx).values().clone())
     };
-    wait_loaded(cx);
-    click(cx, handle, "browse-entry-scans");
-    wait_loaded(cx);
-    click(cx, handle, "browse-entry-r1");
-    wait_loaded(cx);
-    cx.read(|cx| {
-        let b = form.read(cx).source_browser().unwrap();
-        assert_eq!(b.place.source(), Some(("scans".into(), "r1".into())));
-        assert!(matches!(&b.contents, Contents::Dir(d) if d.entries[0].name == "f_0001.dpx"));
+    // Source on a device: the devices that export something to this PC.
+    click(cx, handle, &format!("source-device-{draft}"));
+    wait_until(cx, "the device list", |cx| {
+        shown(cx, handle, &format!("source-pick-{draft}-0"))
     });
-    click(cx, handle, "browse-use");
-    cx.read(|cx| {
-        let f = form.read(cx);
-        assert!(f.source_browser().is_none());
-        assert_eq!(f.values().get(Field::Export), "scans");
-        assert_eq!(f.values().get(Field::SubPath), "r1");
+    // Its one export opens at once; then into r1.
+    click(cx, handle, &format!("source-pick-{draft}-0"));
+    wait_until(cx, "the export's folders", |cx| {
+        shown(cx, handle, &format!("folder-{draft}-0"))
+    });
+    let v = values(cx);
+    assert_eq!(
+        (v.local, v.get(Field::Peer), v.get(Field::Export)),
+        (false, "10.0.0.5:7700", "scans")
+    );
+    click(cx, handle, &format!("folder-{draft}-0"));
+    wait_until(cx, "inside r1", |cx| {
+        cx.read(|cx| {
+            view.read(cx)
+                .new_copy_form()
+                .read(cx)
+                .values()
+                .get(Field::SubPath)
+                == "r1"
+        })
+    });
+    // Up goes back to the export.
+    click(cx, handle, &format!("browse-up-{draft}"));
+    wait_until(cx, "back up", |cx| {
+        cx.read(|cx| {
+            view.read(cx)
+                .new_copy_form()
+                .read(cx)
+                .values()
+                .get(Field::SubPath)
+                .is_empty()
+        })
     });
 }
 
@@ -1913,6 +1925,8 @@ async fn the_composer_tiles_and_options_follow_their_rules(cx: &mut TestAppConte
     // Target on a device, then Source on a device: Target goes back to
     // this PC (nothing was picked there).
     click(cx, handle, &format!("target-device-{draft}"));
+    // This PC is not visible: sending needs it, and the tile says so.
+    assert!(shown(cx, handle, "reach-banner"));
     click(cx, handle, &format!("source-device-{draft}"));
     assert!(!values(cx).local, "the source is a device");
     assert!(shown(cx, handle, &format!("target-here-{draft}")));
