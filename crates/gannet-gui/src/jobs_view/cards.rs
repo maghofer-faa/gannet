@@ -5,7 +5,7 @@
 
 use gannet_api::v1::{ConflictPolicy, JobStatus};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
@@ -501,178 +501,42 @@ impl JobsView {
             .into_any_element()
     }
 
-    /// A draft, set up in its card: what it copies (add or take away),
-    /// where to (recent destinations or Browse), its options (the panel)
-    /// and Copy or Move; Start copy once nothing is missing.
+    /// A draft, set up in its card: From → To tiles, then the options as
+    /// chips; the rest (filters, streams, another device's exports) opens
+    /// with the card.
     fn draft_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
         let theme = cx.theme();
         let row = &card.row;
         let id = row.id;
-        let values = card.draft.clone().unwrap_or_default();
-        let missing = crate::drafts::missing(&values);
-        let expanded = self.expanded(cx) == Some(id);
-        let moving = values.local && values.move_sources;
-        let dest = values.get(Field::Dest).trim().to_owned();
-        let recent = self.new_copy.read(cx).recent_destinations();
-        let view = self.view();
-        let sources = if values.local {
-            h_flex()
-                .gap_1()
-                .flex_wrap()
-                .children(values.local_sources.iter().enumerate().map(|(ix, path)| {
-                    let name = std::path::Path::new(path)
-                        .file_name()
-                        .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
-                    let gone = path.clone();
-                    Button::new(SharedString::from(format!("draft-{id}-source-{ix}")))
-                        .xsmall()
-                        .outline()
-                        .label(name)
-                        .icon(IconName::Close)
-                        .tooltip(format!("{path} · click to take it out"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            let gone = gone.clone();
-                            this.edit_draft(id, window, cx, move |v| {
-                                v.local_sources.retain(|p| *p != gone);
-                            });
-                        }))
-                }))
-                .child(
-                    Button::new(("draft-add", id))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Plus)
-                        .label("Add files")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.add_to_draft(id, window, cx);
-                        })),
-                )
-                .into_any_element()
+        // The draft the form holds: its fields are the form's.
+        let bound = self.panel_draft == Some(id);
+        let values = if bound {
+            self.new_copy.read(cx).values().clone()
         } else {
-            div()
-                .text_sm()
-                .child(format!("{} · {}", values.get(Field::Peer), row.source))
-                .into_any_element()
+            card.draft.clone().unwrap_or_default()
         };
-        let dest_button = {
-            let view = view.clone();
-            Button::new(("draft-dest", id))
-                .xsmall()
-                .outline()
-                .label(if dest.is_empty() {
-                    "Choose destination…".to_owned()
-                } else {
-                    dest.clone()
-                })
-                .dropdown_caret(true)
-                .when(dest.is_empty(), |b| b.text_color(theme.primary))
-                .dropdown_menu(move |menu, _, _| {
-                    let mut menu = menu;
-                    for place in &recent {
-                        let (view, place) = (view.clone(), place.clone());
-                        menu = menu.item(PopupMenuItem::new(place.clone()).on_click(
-                            move |_, window, cx| {
-                                let place = place.clone();
-                                let _ = view.update(cx, |v, cx| {
-                                    v.edit_draft(id, window, cx, move |d| {
-                                        d.set(Field::Dest, place);
-                                    });
-                                });
-                            },
-                        ));
-                    }
-                    if !recent.is_empty() {
-                        menu = menu.separator();
-                    }
-                    let view = view.clone();
-                    menu.item(
-                        PopupMenuItem::new("Browse…").on_click(move |_, window, cx| {
-                            let _ = view.update(cx, |v, cx| v.browse_draft_dest(id, window, cx));
-                        }),
-                    )
-                })
-        };
-        let kind_button = {
-            let view = view.clone();
-            Button::new(("draft-kind", id))
-                .xsmall()
-                .ghost()
-                .label(if moving { "Move" } else { "Copy" })
-                .dropdown_caret(true)
-                .disabled(!values.local)
-                .dropdown_menu(move |menu, _, _| {
-                    let (copy, mv) = (view.clone(), view.clone());
-                    menu.item(PopupMenuItem::new("Copy").checked(!moving).on_click(
-                        move |_, window, cx| {
-                            let _ = copy.update(cx, |v, cx| {
-                                v.edit_draft(id, window, cx, |d| d.move_sources = false);
-                            });
-                        },
-                    ))
-                    .item(
-                        PopupMenuItem::new("Move: delete originals once verified")
-                            .checked(moving)
-                            .on_click(move |_, window, cx| {
-                                let _ = mv.update(cx, |v, cx| {
-                                    v.edit_draft(id, window, cx, |d| d.move_sources = true);
-                                });
-                            }),
-                    )
-                })
-        };
-        h_flex()
-            .px_4()
-            .py_3()
+        let missing = crate::drafts::missing(&values);
+        let moving = values.local && values.move_sources;
+        let header = h_flex()
             .gap_3()
             .child(status_mark(row.status, cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_1p5()
-                    .child(title_line(
-                        row,
-                        card.name(),
-                        "Draft".into(),
-                        Badge::Muted,
-                        cx,
-                    ))
-                    .when(!expanded, |this| {
-                        this.child(
-                            h_flex()
-                                .gap_2()
-                                .flex_wrap()
-                                .child(sources)
-                                .child(muted_line("to".into(), cx))
-                                .child(dest_button)
-                                .child(kind_button)
-                                .child(
-                                    Button::new(("draft-options", id))
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Options…")
-                                        .tooltip("Verification, existing files, filters")
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.open_draft(id, window, cx);
-                                        })),
-                                ),
-                        )
-                    }),
-            )
+            .child(div().flex_1().min_w_0().child(title_line(
+                row,
+                card.name(),
+                "Draft".into(),
+                Badge::Muted,
+                cx,
+            )))
             .when_some(missing, |this, why| {
                 this.child(
                     div()
-                        .id(if expanded {
+                        .id(if bound {
                             SharedString::from("draft-missing")
                         } else {
                             SharedString::from(format!("draft-missing-{id}"))
                         })
                         .test_support()
                         .aria_label(row.progress.clone())
-                        .test_support()
                         .flex_none()
                         .text_xs()
                         .text_color(theme.muted_foreground)
@@ -690,23 +554,437 @@ impl JobsView {
                     })),
             )
             .child(
-                // Open, the setup shows what to fix when pressed too early.
-                Button::new(if expanded {
+                // Bound to the form, Start shows what to fix when pressed
+                // too early.
+                Button::new(if bound {
                     SharedString::from("new-copy-start")
                 } else {
                     SharedString::from(format!("draft-start-{id}"))
                 })
                 .small()
                 .primary()
-                .label(if moving { "Start move" } else { "Start copy" })
-                .loading(expanded && self.new_copy.read(cx).is_submitting())
-                .disabled(missing.is_some() && !expanded)
+                .label(if moving { "Start move" } else { "Start" })
+                .loading(bound && self.new_copy.read(cx).is_submitting())
+                .disabled(missing.is_some() && !bound)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.start_draft(id, window, cx);
                 })),
             )
-            .child(self.expand_button(id, cx))
+            .child(self.expand_button(id, cx));
+        v_flex()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .child(header)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .items_stretch()
+                    .child(self.source_tile(id, &values, bound, cx))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .text_color(theme.muted_foreground)
+                            .child("→"),
+                    )
+                    .child(self.dest_tile(id, &values, bound, cx)),
+            )
+            .child(self.option_chips(id, &values, cx))
+            .into_any_element()
+    }
+
+    /// The From tile: files and folders on this PC (add, take out), or an
+    /// export of another device.
+    fn source_tile(
+        &self,
+        id: u64,
+        values: &FormValues,
+        bound: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let devices: Vec<(String, String)> = self
+            .remote
+            .read(cx)
+            .rows()
+            .into_iter()
+            .filter_map(|r| r.send_to.clone().map(|a| (r.name.clone(), a)))
+            .collect();
+        let view = self.view();
+        let pick_device = Button::new(("from-device", id))
+            .xsmall()
+            .ghost()
+            .label(if values.local {
+                "From a device…"
+            } else {
+                "Another device…"
+            })
+            .dropdown_caret(true)
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for (name, address) in &devices {
+                    let (view, address) = (view.clone(), address.clone());
+                    menu = menu.item(PopupMenuItem::new(format!("{name} ({address})")).on_click(
+                        move |_, window, cx| {
+                            let address = address.clone();
+                            let _ = view.update(cx, |v, cx| {
+                                v.draft_from_device(id, &address, window, cx);
+                            });
+                        },
+                    ));
+                }
+                if devices.is_empty() {
+                    menu = menu.item(PopupMenuItem::new("No devices found").disabled(true));
+                }
+                let view = view.clone();
+                menu.separator()
+                    .item(
+                        PopupMenuItem::new("This PC").on_click(move |_, window, cx| {
+                            let _ = view.update(cx, |v, cx| {
+                                v.edit_draft(id, window, cx, |d| d.local = true);
+                            });
+                        }),
+                    )
+            });
+        let tile = tile_frame(("from-tile", id), cx);
+        if values.local {
+            let label = "From · This PC";
+            let sources = values.local_sources.clone();
+            let total = sources.len();
+            return tile
+                .child(tile_label(label, cx))
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .flex_wrap()
+                        .children(sources.into_iter().enumerate().map(|(ix, path)| {
+                            let name = std::path::Path::new(&path)
+                                .file_name()
+                                .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+                            let gone = path.clone();
+                            Button::new(SharedString::from(format!("draft-{id}-source-{ix}")))
+                                .xsmall()
+                                .outline()
+                                .label(name)
+                                .icon(IconName::Close)
+                                .tooltip(format!("{path} · click to take it out"))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let gone = gone.clone();
+                                    this.edit_draft(id, window, cx, move |v| {
+                                        v.local_sources.retain(|p| *p != gone);
+                                    });
+                                }))
+                        }))
+                        .when(total == 0, |this| {
+                            this.child(
+                                div()
+                                    .text_sm()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Files or folders, or drop them onto the window"),
+                            )
+                        }),
+                )
+                .child(
+                    h_flex()
+                        .gap_1()
+                        .child(
+                            Button::new(("draft-add", id))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Plus)
+                                .label("Files")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.add_to_draft(id, false, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("draft-add-folder", id))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Plus)
+                                .label("Folder")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.add_to_draft(id, true, window, cx);
+                                })),
+                        )
+                        .child(div().flex_1())
+                        .child(pick_device),
+                )
+                .into_any_element();
+        }
+        // An export of another device: chosen and browsed in the open card.
+        let peer = values.get(Field::Peer).trim().to_owned();
+        let export = values.get(Field::Export).trim().to_owned();
+        let sub = values.get(Field::SubPath).trim().to_owned();
+        let what = match (export.is_empty(), sub.is_empty()) {
+            (true, _) => "Choose an export…".to_owned(),
+            (false, true) => export,
+            (false, false) => format!("{export}/{sub}"),
+        };
+        let open = self.expanded(cx) == Some(id);
+        tile.child(tile_label(
+            &format!(
+                "From · {}",
+                if peer.is_empty() {
+                    "a device"
+                } else {
+                    peer.as_str()
+                }
+            ),
+            cx,
+        ))
+        .child(
+            div()
+                .text_base()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .truncate()
+                .child(what),
+        )
+        .child(
+            h_flex()
+                .gap_1()
+                .when(!open || !bound, |this| {
+                    this.child(
+                        Button::new(("from-browse", id))
+                            .xsmall()
+                            .ghost()
+                            .label("Browse its exports…")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_draft(id, window, cx);
+                            })),
+                    )
+                })
+                .child(div().flex_1())
+                .child(pick_device),
+        )
+        .into_any_element()
+    }
+
+    /// The To tile: a folder on this PC, typed, browsed or recent.
+    fn dest_tile(
+        &self,
+        id: u64,
+        values: &FormValues,
+        bound: bool,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        let dest = values.get(Field::Dest).trim().to_owned();
+        let recent = self.new_copy.read(cx).recent_destinations();
+        let view = self.view();
+        let recent_menu = Button::new(("dest-recent", id))
+            .xsmall()
+            .ghost()
+            .label("Recent")
+            .dropdown_caret(true)
+            .disabled(recent.is_empty())
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for place in &recent {
+                    let (view, place) = (view.clone(), place.clone());
+                    menu = menu.item(PopupMenuItem::new(place.clone()).on_click(
+                        move |_, window, cx| {
+                            let place = place.clone();
+                            let _ = view.update(cx, |v, cx| {
+                                v.edit_draft(id, window, cx, move |d| d.set(Field::Dest, place));
+                            });
+                        },
+                    ));
+                }
+                menu
+            });
+        let field = if bound {
+            div()
+                .child(
+                    gpui_kit::component::input::Input::new(
+                        self.new_copy.read(cx).input(Field::Dest),
+                    )
+                    .id(crate::new_copy::field_id(Field::Dest))
+                    .small(),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .id(("dest-text", id))
+                .text_base()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                .truncate()
+                .when(dest.is_empty(), |this| this.text_color(theme.primary))
+                .child(if dest.is_empty() {
+                    "Choose a folder…".to_owned()
+                } else {
+                    dest.clone()
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.bind_draft(id, window, cx);
+                }))
+                .into_any_element()
+        };
+        tile_frame(("to-tile", id), cx)
+            .child(tile_label("To · This PC", cx))
+            .child(field)
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new(("dest-browse", id))
+                            .xsmall()
+                            .ghost()
+                            .label("Browse…")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.browse_draft_dest(id, window, cx);
+                            })),
+                    )
+                    .child(recent_menu),
+            )
+            .into_any_element()
+    }
+
+    /// The options as chips: existing files, Copy or Move, read back,
+    /// what to keep, and the rest in the open card.
+    fn option_chips(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
+        let view = self.view();
+        let policy = values.on_conflict;
+        let title = crate::copy_form::POLICIES
+            .iter()
+            .find(|(p, _)| *p == policy)
+            .map_or("Skip identical", |(_, t)| t);
+        let policy_chip = {
+            let view = view.clone();
+            Button::new(SharedString::from(format!("policy-{id}")))
+                .xsmall()
+                .outline()
+                .label(format!("Existing files: {title}"))
+                .dropdown_caret(true)
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu.min_w(px(340.));
+                    for (p, t) in crate::copy_form::POLICIES {
+                        let view = view.clone();
+                        let help = crate::copy_form::policy_help(p);
+                        menu = menu.item(
+                            PopupMenuItem::element(move |_, cx| {
+                                v_flex().py_0p5().child(div().text_sm().child(t)).child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(cx.theme().muted_foreground)
+                                        .child(help),
+                                )
+                            })
+                            .accessibility_label(t)
+                            .checked(p == policy)
+                            .on_click(move |_, window, cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    v.edit_draft(id, window, cx, move |d| d.on_conflict = p);
+                                });
+                            }),
+                        );
+                    }
+                    menu
+                })
+        };
+        let toggle =
+            |key: &'static str, label: String, on: bool, set: fn(&mut FormValues, bool)| {
+                Button::new(SharedString::from(format!("{key}-{id}")))
+                    .xsmall()
+                    .outline()
+                    .label(label)
+                    .selected(on)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.edit_draft(id, window, cx, move |d| set(d, !on));
+                    }))
+            };
+        let keep = match (values.keep_created, values.keep_attributes) {
+            (false, false) => "times",
+            (true, false) => "times, created",
+            (false, true) => "times, attributes",
+            (true, true) => "times, created, attributes",
+        };
+        let filters = values.filters_set();
+        h_flex()
+            .gap_1p5()
+            .flex_wrap()
+            .child(policy_chip)
+            .when(values.local, |this| {
+                this.child(toggle(
+                    "chip-move",
+                    if values.move_sources {
+                        "Move".into()
+                    } else {
+                        "Copy".into()
+                    },
+                    values.move_sources,
+                    |d, on| d.move_sources = on,
+                ))
+            })
+            .child(toggle(
+                "chip-verify",
+                format!("Read back: {}", if values.verify { "on" } else { "off" }),
+                values.verify,
+                |d, on| d.verify = on,
+            ))
+            .child({
+                let (view, created, attributes) =
+                    (view.clone(), values.keep_created, values.keep_attributes);
+                Button::new(SharedString::from(format!("chip-keep-{id}")))
+                    .xsmall()
+                    .outline()
+                    .label(format!("Keep: {keep}"))
+                    .dropdown_caret(true)
+                    .dropdown_menu(move |menu, _, _| {
+                        let (v1, v2) = (view.clone(), view.clone());
+                        menu.item(
+                            PopupMenuItem::new("Modification times (always)")
+                                .checked(true)
+                                .disabled(true),
+                        )
+                        .item(
+                            PopupMenuItem::new("Creation times")
+                                .checked(created)
+                                .on_click(move |_, window, cx| {
+                                    let _ = v1.update(cx, |v, cx| {
+                                        v.edit_draft(id, window, cx, move |d| {
+                                            d.keep_created = !created
+                                        });
+                                    });
+                                }),
+                        )
+                        .item(
+                            PopupMenuItem::new("Attributes")
+                                .checked(attributes)
+                                .on_click(move |_, window, cx| {
+                                    let _ = v2.update(cx, |v, cx| {
+                                        v.edit_draft(id, window, cx, move |d| {
+                                            d.keep_attributes = !attributes
+                                        });
+                                    });
+                                }),
+                        )
+                    })
+            })
+            .child(
+                Button::new(SharedString::from(format!("chip-more-{id}")))
+                    .xsmall()
+                    .ghost()
+                    .label(if filters == 0 {
+                        "Filters and more…".to_owned()
+                    } else {
+                        format!("Filters ({filters}) and more…")
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_draft(id, window, cx);
+                    })),
+            )
             .into_any_element()
     }
 
@@ -774,10 +1052,16 @@ impl JobsView {
     }
 
     /// Ask for files to add to draft `id`.
-    fn add_to_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+    fn add_to_draft(
+        &mut self,
+        id: u64,
+        folders: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
+            files: !folders,
+            directories: folders,
             multiple: true,
             prompt: Some("Copy".into()),
         });
@@ -796,6 +1080,47 @@ impl JobsView {
             }
         })
         .detach();
+    }
+
+    /// Hold draft `id` in the form (its fields can be typed in) without
+    /// opening the card.
+    pub fn bind_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.panel_draft == Some(id) {
+            return;
+        }
+        let Some(values) = self.drafts.get(id).map(|d| d.values.clone()) else {
+            return;
+        };
+        self.leave_draft(cx);
+        if self.detail_open {
+            self.close_detail(window, cx);
+        }
+        self.new_copy
+            .update(cx, |form, cx| form.load(values, window, cx));
+        self.panel_draft = Some(id);
+        self.selected_id = Some(id);
+        self.seen_revision = None;
+        self.refresh(cx);
+    }
+
+    /// Copy draft `id` from the device at `address`: the card opens on
+    /// its exports.
+    fn draft_from_device(
+        &mut self,
+        id: u64,
+        address: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let peer = address.to_owned();
+        self.edit_draft(id, window, cx, move |d| {
+            d.local = false;
+            d.set(Field::Peer, peer);
+        });
+        self.open_draft(id, window, cx);
+        let address = address.to_owned();
+        self.new_copy
+            .update(cx, |form, cx| form.browse_peer(&address, window, cx));
     }
 
     /// Ask for a folder to copy draft `id` into.
@@ -1143,4 +1468,27 @@ fn card_menu(
                     .on_click(move |_, _, _| link.cancel(id)),
             )
     })
+}
+
+/// The frame of a From or To tile.
+fn tile_frame(id: (&'static str, u64), cx: &App) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let theme = cx.theme();
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .gap_1p5()
+        .p_3()
+        .rounded_lg()
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.background)
+}
+
+/// A tile's small heading: FROM · THIS PC.
+fn tile_label(text: &str, cx: &App) -> impl IntoElement {
+    div()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(text.to_uppercase())
 }

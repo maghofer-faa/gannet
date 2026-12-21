@@ -42,6 +42,9 @@ pub struct NewCopyForm {
     policy: Entity<SelectState<Vec<&'static str>>>,
     values: FormValues,
     errors: Vec<(Field, String)>,
+    /// Shown inside a draft card, whose tiles and chips already hold the
+    /// sources, the destination, the existing-files policy and Move.
+    compact: bool,
     filters_open: bool,
     /// The verification and other options are unfolded.
     options_open: bool,
@@ -128,6 +131,7 @@ impl NewCopyForm {
                 ..FormValues::default()
             },
             errors: Vec::new(),
+            compact: false,
             filters_open: false,
             options_open: false,
             recent_dests: recent.sibling("recent-destinations.txt"),
@@ -141,6 +145,11 @@ impl NewCopyForm {
     }
 
     /// What the form holds now.
+    /// Show only what a draft card's tiles and chips do not.
+    pub fn set_compact(&mut self, compact: bool) {
+        self.compact = compact;
+    }
+
     pub fn values(&self) -> &FormValues {
         &self.values
     }
@@ -897,23 +906,26 @@ impl Render for NewCopyForm {
             ),
         ];
         let local = self.values.local;
+        let compact = self.compact;
         v_flex()
             .gap_4()
-            .child(
-                TabBar::new("copy-mode")
-                    .segmented()
-                    .small()
-                    .selected_index(usize::from(!local))
-                    .child(Tab::new().label("From this PC"))
-                    .child(Tab::new().label("From another PC"))
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.set_local(*ix == 0, cx);
-                    })),
-            )
+            .when(!compact, |this| {
+                this.child(
+                    TabBar::new("copy-mode")
+                        .segmented()
+                        .small()
+                        .selected_index(usize::from(!local))
+                        .child(Tab::new().label("From this PC"))
+                        .child(Tab::new().label("From another PC"))
+                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                            this.set_local(*ix == 0, cx);
+                        })),
+                )
+            })
             .child(
                 v_form()
                     .small()
-                    .when(local, |this| {
+                    .when(local && !compact, |this| {
                         this.child(
                             field()
                                 .label(Field::Sources.label())
@@ -973,45 +985,49 @@ impl Render for NewCopyForm {
                         })
                     })
                     .when(!local, |this| this.child(self.text_field(Field::SubPath)))
-                    .child(
-                        field()
-                            .label(Field::Dest.label())
-                            .when_some(self.error(Field::Dest), |this, e| this.error(e))
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            Input::new(self.input(Field::Dest))
-                                                .id(field_id(Field::Dest))
-                                                .small(),
+                    .when(!compact, |this| {
+                        this.child(
+                            field()
+                                .label(Field::Dest.label())
+                                .when_some(self.error(Field::Dest), |this, e| this.error(e))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(self.input(Field::Dest))
+                                                    .id(field_id(Field::Dest))
+                                                    .small(),
+                                            ),
+                                        )
+                                        .child(
+                                            Button::new("browse-dest")
+                                                .small()
+                                                .outline()
+                                                .label("Browse…")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.browse(window, cx);
+                                                })),
                                         ),
-                                    )
-                                    .child(
-                                        Button::new("browse-dest")
-                                            .small()
-                                            .outline()
-                                            .label("Browse…")
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.browse(window, cx);
-                                            })),
-                                    ),
-                            )
-                            .child(self.render_recent_dests(cx)),
-                    )
-                    .child(
-                        field()
-                            .label("Existing files")
-                            .description(policy_help(self.values.on_conflict))
-                            .child(
-                                Select::new(&self.policy)
-                                    .id("policy")
-                                    .small()
-                                    .accessibility_label("Existing files"),
-                            ),
-                    ),
+                                )
+                                .child(self.render_recent_dests(cx)),
+                        )
+                    })
+                    .when(!compact, |this| {
+                        this.child(
+                            field()
+                                .label("Existing files")
+                                .description(policy_help(self.values.on_conflict))
+                                .child(
+                                    Select::new(&self.policy)
+                                        .id("policy")
+                                        .small()
+                                        .accessibility_label("Existing files"),
+                                ),
+                        )
+                    }),
             )
-            .when(local, |this| {
+            .when(local && !compact, |this| {
                 let moving = self.values.move_sources;
                 this.child(
                     v_flex()

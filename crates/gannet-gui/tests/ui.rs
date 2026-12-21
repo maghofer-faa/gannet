@@ -764,6 +764,8 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
     let form = cx.read(|cx| view.read(cx).new_copy_form().clone());
     cx.read(|cx| assert!(form.read(cx).values().local, "this PC comes first"));
     cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
+    // The sender, its export and the options are in the open card.
+    press(cx, handle, PANEL_KEY);
     click(cx, handle, "toggle-options");
     click(cx, handle, "new-copy-start");
     let missing: Vec<Field> =
@@ -806,7 +808,8 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
             v.set_filter(gannet_gui::model::JobFilter::Active, cx)
         })
     });
-    click(cx, handle, "policy");
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    click(cx, handle, &format!("policy-{draft}"));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let at = window.find_by_label("Rename").bounds().center();
@@ -920,10 +923,14 @@ async fn files_dropped_on_the_window_become_one_local_job_each(cx: &mut TestAppC
     })
     .unwrap();
     settle(cx);
-    click(cx, handle, "source-remove-0");
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    click(cx, handle, &format!("draft-{draft}-source-0"));
     cx.read(|cx| assert!(form.read(cx).values().local_sources.is_empty()));
+    // A copy from another PC: its sender and export are set up in the open
+    // card.
     cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
     settle(cx);
+    press(cx, handle, PANEL_KEY);
     assert!(shown(cx, handle, &field_id(Field::Peer)));
 }
 
@@ -1035,6 +1042,7 @@ async fn the_source_is_picked_by_browsing_the_sender(cx: &mut TestAppContext) {
     click(cx, handle, "new-copy");
     cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
     settle(cx);
+    press(cx, handle, PANEL_KEY);
     type_into(cx, handle, field_id(Field::Peer), "scanner1:7700");
     click(cx, handle, "browse-source");
 
@@ -1265,9 +1273,10 @@ async fn shortcuts_open_new_copy_and_settings(cx: &mut TestAppContext) {
             "ctrl-n"
         },
     );
-    assert!(shown(cx, handle, "new-copy-start"), "Ctrl+N opens New copy");
-    press(cx, handle, "escape");
-    assert!(!shown(cx, handle, "new-copy-start"), "Escape closes it");
+    assert!(
+        shown(cx, handle, "new-copy-start"),
+        "Ctrl+N makes a new transfer"
+    );
     press(
         cx,
         handle,
@@ -1565,8 +1574,11 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
     let draft = cx.read(|cx| {
         let v = view.read(cx);
         assert_eq!(v.drafts().len(), 1);
-        assert!(v.is_detail_open());
-        v.shown_draft().expect("the panel shows the draft")
+        assert!(
+            !v.is_detail_open(),
+            "set up in its card, which stays closed"
+        );
+        v.shown_draft().expect("the form holds the draft")
     });
     assert!(shown(cx, handle, "draft-missing"), "says what is missing");
     cx.update_window(handle, |_, window, cx| {
@@ -1578,14 +1590,17 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
-    // Closing the panel keeps the draft.
+    // Opening and closing its card keeps the draft.
+    press(cx, handle, PANEL_KEY);
+    cx.read(|cx| assert!(view.read(cx).is_detail_open()));
     press(cx, handle, PANEL_KEY);
     cx.read(|cx| assert_eq!(view.read(cx).drafts().len(), 1));
     cx.update_window(handle, |_, window, cx| {
-        view.update(cx, |v, cx| v.open_draft(draft, window, cx));
+        view.update(cx, |v, cx| v.bind_draft(draft, window, cx));
     })
     .unwrap();
     settle(cx);
+    // The destination is typed in the To tile.
     type_into(cx, handle, field_id(Field::Dest), dest);
     assert!(!shown(cx, handle, "draft-missing"));
     click(cx, handle, "new-copy-start");
@@ -1595,11 +1610,7 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
     cx.read(|cx| {
         let v = view.read(cx);
         assert_eq!(v.shown_draft(), None);
-        assert_eq!(
-            v.job_detail().read(cx).id(),
-            Some(2),
-            "the panel shows the job"
-        );
+        assert_eq!(v.selected(), Some(2), "the job takes the draft's place");
     });
 }
 

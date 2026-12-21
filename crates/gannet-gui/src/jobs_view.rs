@@ -189,7 +189,11 @@ impl JobsView {
         // kept on disk (tests keep neither, or keep both in a folder of
         // their own).
         let drafts_path = recent.path().map(|p| p.with_file_name("drafts.json"));
-        let new_copy = cx.new(|cx| NewCopyForm::new(link.clone(), recent, window, cx));
+        let new_copy = cx.new(|cx| {
+            let mut form = NewCopyForm::new(link.clone(), recent, window, cx);
+            form.set_compact(true);
+            form
+        });
         let detail = cx.new(|_| JobDetail::new(link.clone()));
         let settings = cx.new(|cx| SettingsPanel::new(link.clone(), window, cx));
         let remote = cx.new(|cx| RemoteView::new(link.clone(), window, cx));
@@ -221,6 +225,9 @@ impl JobsView {
                 crate::remote_view::RemoteEvent::CopyFrom(peer) => {
                     this.tab = WindowTab::Local;
                     this.new_draft(FormValues::default(), window, cx);
+                    if let Some(id) = this.panel_draft {
+                        this.open_draft(id, window, cx);
+                    }
                     this.new_copy
                         .update(cx, |form, cx| form.browse_peer(peer, window, cx));
                 }
@@ -492,7 +499,16 @@ impl JobsView {
             .unwrap_or_default()
             .apply(&mut values);
         let id = self.drafts.add(values);
-        self.open_draft(id, window, cx);
+        self.bind_draft(id, window, cx);
+        self.list_scroll.scroll_to_item(0);
+        // Start typing where it goes.
+        let input = self
+            .new_copy
+            .read(cx)
+            .input(crate::copy_form::Field::Dest)
+            .clone();
+        input.update(cx, |i, cx| i.focus(window, cx));
+        cx.notify();
     }
 
     /// Show draft `id` in the side panel, its values in the form.
