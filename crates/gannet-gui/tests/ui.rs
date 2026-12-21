@@ -636,6 +636,15 @@ async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
         window.click(cancel.path().last().unwrap().clone(), cx);
     })
     .unwrap();
+    settle(cx);
+    // It asks first.
+    assert!(agent.cancelled.lock().unwrap().is_empty());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ok = window.find_by_label("Cancel transfer");
+        window.click(ok.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
     pump(cx, &view, |_| !agent.cancelled.lock().unwrap().is_empty());
     assert_eq!(*agent.cancelled.lock().unwrap(), [1]);
     // Cancel acts on the row without opening its detail.
@@ -805,10 +814,9 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
     // The sender, its export and the options are in the open card.
     press(cx, handle, PANEL_KEY);
     click(cx, handle, "toggle-options");
+    // Start waits, saying what is missing.
+    assert!(shown(cx, handle, "draft-missing"));
     click(cx, handle, "new-copy-start");
-    let missing: Vec<Field> =
-        cx.read(|cx| form.read(cx).errors().iter().map(|(f, _)| *f).collect());
-    assert_eq!(missing, [Field::Peer, Field::Export, Field::Dest]);
     assert!(agent.submitted.lock().unwrap().is_empty());
 
     // Fill it in like a user, filters and options included.
@@ -939,10 +947,8 @@ async fn files_dropped_on_the_window_become_one_local_job_each(cx: &mut TestAppC
     });
     // The sender fields are not shown for a copy on this PC.
     assert!(!shown(cx, handle, &field_id(Field::Peer)));
-    click(cx, handle, "new-copy-start");
-    let missing: Vec<Field> =
-        cx.read(|cx| form.read(cx).errors().iter().map(|(f, _)| *f).collect());
-    assert_eq!(missing, [Field::Dest]);
+    // Start waits for a destination, and says so.
+    assert!(shown(cx, handle, "draft-missing"));
 
     type_into(cx, handle, field_id(Field::Dest), dest);
     click(cx, handle, "new-copy-start");
@@ -1525,7 +1531,7 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
     // Offers and what this PC sent are in Transfers.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let at = window.find_by_label("Transfers").bounds().center();
+        let at = window.find_by_label("Transfers (2)").bounds().center();
         window.pointer_down(at, MouseButton::Left, cx);
         window.pointer_up(at, MouseButton::Left, cx);
     })

@@ -14,6 +14,7 @@ pub mod job_detail;
 pub mod jobs_view;
 pub mod model;
 pub mod new_copy;
+pub mod palette;
 pub mod pin;
 pub mod prefs;
 pub mod recent;

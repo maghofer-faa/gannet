@@ -1087,7 +1087,11 @@ impl JobsView {
                     .segmented()
                     .small()
                     .selected_index(self.tab as usize)
-                    .child(Tab::new().label("Transfers"))
+                    .child(Tab::new().label(match self.filter_counts[2] {
+                        // Something waits for you: say so from either tab.
+                        0 => "Transfers".to_owned(),
+                        n => format!("Transfers ({n})"),
+                    }))
                     .child(Tab::new().label({
                         // Offers and pairing requests wait there: say so.
                         match self.remote.read(cx).waiting_count() {
@@ -1379,6 +1383,11 @@ impl Render for JobsView {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            // Figures of the same width, so live speeds and counts hold still.
+            .font_features(gpui_kit::FontFeatures(std::sync::Arc::new(vec![(
+                "tnum".into(),
+                1,
+            )])))
             .child(self.render_header(cx))
             .child(
                 h_flex().flex_1().min_h_0().items_stretch().child(

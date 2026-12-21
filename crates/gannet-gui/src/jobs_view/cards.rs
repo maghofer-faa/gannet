@@ -270,8 +270,10 @@ impl JobsView {
         let id = row.id;
         let selected = self.selected_id == Some(id);
         let accent = match row.status {
-            RowStatus::NeedsDecision => Some(theme.warning),
-            RowStatus::Failed | RowStatus::DoneWithErrors => Some(theme.danger),
+            RowStatus::NeedsDecision => Some(crate::palette::semantic(cx).attention),
+            RowStatus::Failed | RowStatus::DoneWithErrors => {
+                Some(crate::palette::semantic(cx).failed)
+            }
             _ => None,
         };
         let draft = row.status == RowStatus::Draft;
@@ -404,7 +406,7 @@ impl JobsView {
         };
         let state = DropState::try_from(d.state).unwrap_or(DropState::Unspecified);
         let badge = match state {
-            DropState::DropDone => Badge::Success,
+            DropState::DropDone => Badge::Muted,
             DropState::DropFailed => Badge::Danger,
             DropState::DropCopying | DropState::DropOffered | DropState::DropPreparing => {
                 Badge::Primary
@@ -442,8 +444,8 @@ impl JobsView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(theme.success.opacity(0.12))
-                    .text_color(theme.success)
+                    .bg(crate::palette::semantic(cx).outbound.opacity(0.13))
+                    .text_color(crate::palette::semantic(cx).outbound)
                     .child("↑"),
             )
             .child(
@@ -455,19 +457,21 @@ impl JobsView {
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child(d.item.clone()),
             )
-            .child(badge_el(
-                id,
-                "↑ Outbound".into(),
-                "Outbound",
-                Badge::Success,
-                cx,
-            ))
+            .child(dir_badge(id, "↑ Outbound", "Outbound", Badge::Outbound, cx))
             .child(
                 div()
                     .id(SharedString::from(format!("sent-state-{id}")))
                     .test_support()
                     .child(badge_el(id, row.state.to_owned(), row.state, badge, cx)),
             )
+            .child(device_dot(
+                if d.fingerprint.is_empty() {
+                    &d.device_name
+                } else {
+                    &d.fingerprint
+                },
+                cx,
+            ))
             .child(
                 div()
                     .id(("sent-facts", id))
@@ -515,8 +519,7 @@ impl JobsView {
         let secs = now.saturating_sub(o.started_unix).max(1);
         let speed = format!("{}/s", human_bytes(o.bytes_sent / secs));
         let badge = match row.status {
-            RowStatus::Done => Badge::Success,
-            RowStatus::Running => Badge::Success,
+            RowStatus::Running => Badge::Outbound,
             _ => Badge::Muted,
         };
         let link = self.link.clone();
@@ -536,8 +539,8 @@ impl JobsView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .bg(theme.success.opacity(0.12))
-                            .text_color(theme.success)
+                            .bg(crate::palette::semantic(cx).outbound.opacity(0.13))
+                            .text_color(crate::palette::semantic(cx).outbound)
                             .child("↑"),
                     )
                     .child(
@@ -557,11 +560,11 @@ impl JobsView {
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                             .child(row.source.clone()),
                                     )
-                                    .child(badge_el(
+                                    .child(dir_badge(
                                         id,
-                                        "↑ Outbound".into(),
+                                        "↑ Outbound",
                                         "Outbound",
-                                        Badge::Success,
+                                        Badge::Outbound,
                                         cx,
                                     ))
                                     .child(
@@ -577,19 +580,34 @@ impl JobsView {
                                             )),
                                     ),
                             )
-                            .child(muted_line(
-                                format!(
-                                    "{} copies it from your export “{}” · {}",
-                                    row.dest,
-                                    if o.path.is_empty() {
-                                        o.export.clone()
-                                    } else {
-                                        format!("{}/{}", o.export, o.path)
-                                    },
-                                    row.progress
-                                ),
-                                cx,
-                            )),
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(device_dot(
+                                        if o.fingerprint.is_empty() {
+                                            &o.address
+                                        } else {
+                                            &o.fingerprint
+                                        },
+                                        cx,
+                                    ))
+                                    .child(muted_line(
+                                        format!(
+                                            "{} copies it from your export “{}” · {}",
+                                            row.dest,
+                                            if o.path.is_empty() {
+                                                o.export.clone()
+                                            } else {
+                                                format!("{}/{}", o.export, o.path)
+                                            },
+                                            row.progress
+                                        ),
+                                        cx,
+                                    )),
+                            ),
                     )
                     .when(running, |this| {
                         this.child(
@@ -618,7 +636,7 @@ impl JobsView {
                     Progress::new(("out-progress", id))
                         .xsmall()
                         .value(row.percent)
-                        .color(theme.success)
+                        .color(crate::palette::semantic(cx).outbound)
                         .w_full(),
                 )
             })
@@ -650,8 +668,8 @@ impl JobsView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(theme.warning.opacity(0.12))
-                    .text_color(theme.warning)
+                    .bg(crate::palette::semantic(cx).attention.opacity(0.13))
+                    .text_color(crate::palette::semantic(cx).attention)
                     .child("↓"),
             )
             .child(
@@ -671,13 +689,7 @@ impl JobsView {
                                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                     .child(o.item.clone()),
                             )
-                            .child(badge_el(
-                                id,
-                                "↓ Inbound".into(),
-                                "Inbound",
-                                Badge::Primary,
-                                cx,
-                            ))
+                            .child(dir_badge(id, "↓ Inbound", "Inbound", Badge::Inbound, cx))
                             .child(
                                 div()
                                     .id(SharedString::from(format!("offer-state-{id}")))
@@ -691,19 +703,25 @@ impl JobsView {
                                     )),
                             ),
                     )
-                    .child(muted_line(
-                        format!(
-                            "From {} · {}{}",
-                            o.from,
-                            o.what,
-                            if ask {
-                                String::new()
-                            } else {
-                                format!(" · to {}", o.dest)
-                            }
-                        ),
-                        cx,
-                    ))
+                    .child(
+                        h_flex()
+                            .gap_1p5()
+                            .min_w_0()
+                            .child(device_dot(&o.fingerprint, cx))
+                            .child(muted_line(
+                                format!(
+                                    "From {} · {}{}",
+                                    o.from,
+                                    o.what,
+                                    if ask {
+                                        String::new()
+                                    } else {
+                                        format!(" · to {}", o.dest)
+                                    }
+                                ),
+                                cx,
+                            )),
+                    )
                     .when(!o.error.is_empty(), |this| {
                         this.child(
                             div()
@@ -892,7 +910,13 @@ impl JobsView {
                             .flex_1()
                             .min_w_0()
                             .gap_0p5()
-                            .child(title_line(row, card.name(), state, Badge::Primary, cx))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(title_line(row, card.name(), state, Badge::Primary, cx))
+                                    .child(direction_badge(card, cx)),
+                            )
                             .child(self.path_line(card, cx))
                             .when(!current.is_empty(), |this| {
                                 this.child(current_line(&current, cx))
@@ -965,9 +989,18 @@ impl JobsView {
                                     .tooltip("Cancel")
                                     .loading(row.cancelling)
                                     .disabled(row.cancelling)
-                                    .on_click(move |_, _, cx| {
-                                        cancel.cancel(id);
-                                        cx.stop_propagation();
+                                    .on_click({
+                                        let name = card.name();
+                                        move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            confirm_cancel(
+                                                cancel.clone(),
+                                                id,
+                                                name.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }
                                     }),
                             )
                             .child(self.expand_button(id, cx)),
@@ -1017,13 +1050,19 @@ impl JobsView {
                     .flex_1()
                     .min_w_0()
                     .gap_0p5()
-                    .child(title_line(
-                        row,
-                        card.name(),
-                        "Needs a decision".into(),
-                        Badge::Warning,
-                        cx,
-                    ))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(title_line(
+                                row,
+                                card.name(),
+                                "Needs a decision".into(),
+                                Badge::Warning,
+                                cx,
+                            ))
+                            .child(direction_badge(card, cx)),
+                    )
                     .child(
                         div()
                             .id(("card-what", id))
@@ -1045,7 +1084,6 @@ impl JobsView {
         let row = &card.row;
         let id = row.id;
         let badge = match row.status {
-            RowStatus::Done => Badge::Success,
             RowStatus::Failed | RowStatus::DoneWithErrors => Badge::Danger,
             _ => Badge::Muted,
         };
@@ -1075,6 +1113,7 @@ impl JobsView {
                     .child(card.name()),
             )
             .child(badge_el(id, row.state.to_owned(), row.state, badge, cx))
+            .child(direction_badge(card, cx))
             .child(
                 div()
                     .id(("card-facts", id))
@@ -1128,9 +1167,12 @@ impl JobsView {
                         .icon(IconName::Close)
                         .tooltip("Cancel")
                         .disabled(row.cancelling)
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            link.cancel(id);
+                        .on_click({
+                            let name = card.name();
+                            move |_, window, cx| {
+                                cx.stop_propagation();
+                                confirm_cancel(link.clone(), id, name.clone(), window, cx);
+                            }
                         }),
                 )
             })
@@ -1202,7 +1244,7 @@ impl JobsView {
                 .primary()
                 .label(if moving { "Start move" } else { "Start" })
                 .loading(bound && self.new_copy.read(cx).is_submitting())
-                .disabled(missing.is_some() && !bound)
+                .disabled(missing.is_some())
                 .on_click(cx.listener(move |this, _, window, cx| {
                     cx.stop_propagation();
                     this.start_draft(id, window, cx);
@@ -1956,8 +1998,11 @@ enum Badge {
     Primary,
     Warning,
     Danger,
-    Success,
     Muted,
+    /// Which way it goes: to this PC, from it, or on it.
+    Inbound,
+    Outbound,
+    Local,
 }
 
 /// A state badge; `state` is its accessible name (the state's word, when
@@ -1969,16 +2014,35 @@ fn badge_el(
     badge: Badge,
     cx: &App,
 ) -> impl IntoElement {
+    badge_with_id(format!("card-state-{id}"), text, state, badge, cx)
+}
+
+/// Which way it goes, as a badge (its own id, beside the state's).
+fn dir_badge(id: u64, text: &str, name: &'static str, badge: Badge, cx: &App) -> impl IntoElement {
+    badge_with_id(format!("card-dir-{id}"), text.to_owned(), name, badge, cx)
+}
+
+fn badge_with_id(
+    element_id: String,
+    text: String,
+    state: &'static str,
+    badge: Badge,
+    cx: &App,
+) -> impl IntoElement {
     let theme = cx.theme();
+    let sem = crate::palette::semantic(cx);
+    let tinted = |c: Hsla| (c, c.opacity(0.13));
     let (fg, bg): (Hsla, Hsla) = match badge {
-        Badge::Primary => (theme.primary, theme.primary.opacity(0.12)),
-        Badge::Warning => (theme.warning, theme.warning.opacity(0.12)),
-        Badge::Danger => (theme.danger, theme.danger.opacity(0.12)),
-        Badge::Success => (theme.success, theme.success.opacity(0.12)),
+        Badge::Primary => tinted(theme.primary),
+        Badge::Warning => tinted(sem.attention),
+        Badge::Danger => tinted(sem.failed),
         Badge::Muted => (theme.muted_foreground, theme.muted),
+        Badge::Inbound => tinted(sem.inbound),
+        Badge::Outbound => tinted(sem.outbound),
+        Badge::Local => (theme.muted_foreground, theme.muted),
     };
     div()
-        .id(SharedString::from(format!("card-state-{id}")))
+        .id(SharedString::from(element_id))
         .test_support()
         .aria_label(state)
         .flex_none()
@@ -1988,6 +2052,26 @@ fn badge_el(
         .text_color(fg)
         .bg(bg)
         .child(text)
+}
+
+/// Which way a job goes: from another PC to this one, or on this PC.
+fn direction_badge(card: &Card, cx: &App) -> impl IntoElement {
+    let local = card.job.as_ref().is_none_or(|j| j.from == "local");
+    let (text, name, badge) = if local {
+        ("⇄ This PC", "This PC", Badge::Local)
+    } else {
+        ("↓ Inbound", "Inbound", Badge::Inbound)
+    };
+    dir_badge(card.row.id, text, name, badge, cx)
+}
+
+/// A small dot in the color of the device with `key`.
+fn device_dot(key: &str, cx: &App) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size_2()
+        .rounded_full()
+        .bg(crate::palette::device(key, cx))
 }
 
 /// The card's name and its state.
@@ -2082,6 +2166,7 @@ fn speed_graph(card: &Card, cx: &App) -> Option<AnyElement> {
 /// color alone (the badge says it too).
 fn status_mark(status: RowStatus, cx: &App) -> impl IntoElement {
     let theme = cx.theme();
+    let sem = crate::palette::semantic(cx);
     let icon =
         |name: Icon, color: Hsla| Icon::new(name).small().text_color(color).into_any_element();
     let (mark, tint) = match status {
@@ -2092,16 +2177,13 @@ fn status_mark(status: RowStatus, cx: &App) -> impl IntoElement {
                 .into_any_element(),
             theme.primary,
         ),
-        RowStatus::Done => (icon(IconName::Check.into(), theme.success), theme.success),
+        RowStatus::Done => (icon(IconName::Check.into(), sem.done), sem.done),
         RowStatus::NeedsDecision => (
-            icon(IconName::TriangleAlert.into(), theme.warning),
-            theme.warning,
+            icon(IconName::TriangleAlert.into(), sem.attention),
+            sem.attention,
         ),
-        RowStatus::DoneWithErrors => (
-            icon(IconName::CircleAlert.into(), theme.danger),
-            theme.danger,
-        ),
-        RowStatus::Failed => (icon(IconName::Close.into(), theme.danger), theme.danger),
+        RowStatus::DoneWithErrors => (icon(IconName::CircleAlert.into(), sem.failed), sem.failed),
+        RowStatus::Failed => (icon(IconName::Close.into(), sem.failed), sem.failed),
         RowStatus::Cancelled => (
             icon(IconName::Ban.into(), theme.muted_foreground),
             theme.muted_foreground,
@@ -2211,9 +2293,36 @@ fn card_menu(
                 PopupMenuItem::new("Cancel")
                     .danger()
                     .disabled(row.cancelling)
-                    .on_click(move |_, _, _| link.cancel(id)),
+                    .on_click({
+                        let name = row.source.clone();
+                        move |_, window, cx| {
+                            confirm_cancel(link.clone(), id, name.clone(), window, cx)
+                        }
+                    }),
             )
     })
+}
+
+/// Ask before cancelling job `id` (`name`): what was copied stays, and
+/// running it again continues where it stopped.
+fn confirm_cancel(link: AgentLink, id: u64, name: String, window: &mut Window, cx: &mut App) {
+    use gpui_kit::component::WindowExt as _;
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let link = link.clone();
+        alert
+            .title(format!("Cancel {name}?"))
+            .description(
+                "What was copied so far stays. Resume runs it again and copies only \
+                 what is missing.",
+            )
+            .ok_text("Cancel transfer")
+            .cancel_text("Keep copying")
+            .show_cancel(true)
+            .on_ok(move |_, _, _| {
+                link.cancel(id);
+                true
+            })
+    });
 }
 
 /// The frame of a From or To tile.

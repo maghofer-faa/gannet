@@ -188,7 +188,7 @@ pub fn row(d: &Draft) -> JobRow {
     let v = &d.values;
     let source = if v.local {
         match v.local_sources.as_slice() {
-            [] => "Nothing yet".to_owned(),
+            [] => "New transfer".to_owned(),
             [one] => file_name(one),
             [first, rest @ ..] => format!("{} +{} more", file_name(first), rest.len()),
         }
@@ -196,7 +196,7 @@ pub fn row(d: &Draft) -> JobRow {
         let export = v.get(Field::Export).trim();
         let sub = v.get(Field::SubPath).trim();
         match (export.is_empty(), sub.is_empty()) {
-            (true, _) => "Nothing yet".to_owned(),
+            (true, _) => "New transfer".to_owned(),
             (false, true) => export.to_owned(),
             (false, false) => format!("{export}/{sub}"),
         }
