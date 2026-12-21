@@ -988,16 +988,19 @@ impl JobsView {
                     .segmented()
                     .small()
                     .selected_index(self.tab as usize)
-                    .child(Tab::new().label("Local"))
+                    .child(Tab::new().label("Transfers"))
                     .child(Tab::new().label({
                         // Offers and pairing requests wait there: say so.
                         match self.remote.read(cx).waiting_count() {
-                            0 => "Remote".to_owned(),
-                            n => format!("Remote ({n})"),
+                            0 => "Devices & Exports".to_owned(),
+                            n => format!("Devices & Exports ({n})"),
                         }
                     }))
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
+                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
                         this.tab = if *ix == 1 {
+                            // Where received transfers go may have changed
+                            // in Settings meanwhile.
+                            this.remote.update(cx, |r, cx| r.load_settings(window, cx));
                             WindowTab::Remote
                         } else {
                             WindowTab::Local
@@ -1054,8 +1057,8 @@ impl JobsView {
                         .small()
                         .outline()
                         .icon(IconName::Plus)
-                        .label("Add job")
-                        .tooltip(shortcut_hint("Add job", "N"))
+                        .label("New transfer")
+                        .tooltip(shortcut_hint("New transfer", "N"))
                         .disabled(self.connection != Connection::Connected)
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.new_draft(FormValues::default(), window, cx);
@@ -1146,8 +1149,8 @@ impl JobsView {
                 Some(("This account may not use the agent", access_help, None))
             }
             (Connection::Connected, false) => Some((
-                "No copies yet",
-                "Drop files or folders onto this window, or start one with Add job (Ctrl+N). \
+                "No transfers yet",
+                "Drop files or folders onto this window, or start one with New transfer (Ctrl+N). \
                  Closing gannet never stops a copy."
                     .to_owned(),
                 None,
@@ -1213,8 +1216,8 @@ impl JobsView {
                                     Button::new("empty-new-copy")
                                         .outline()
                                         .icon(IconName::Plus)
-                                        .label("Add job")
-                                        .tooltip(shortcut_hint("Add job", "N"))
+                                        .label("New transfer")
+                                        .tooltip(shortcut_hint("New transfer", "N"))
                                         .on_click(|_, window, cx| {
                                             window.dispatch_action(Box::new(NewCopy), cx);
                                         }),

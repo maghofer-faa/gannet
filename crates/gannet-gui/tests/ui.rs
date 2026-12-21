@@ -1395,14 +1395,15 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
     let (handle, view, agent) = open(cx, "remote", RecentPeers::load(None)).await;
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let at = window.find_by_label("Remote (2)").bounds().center();
+        let at = window
+            .find_by_label("Devices & Exports (2)")
+            .bounds()
+            .center();
         window.pointer_down(at, MouseButton::Left, cx);
         window.pointer_up(at, MouseButton::Left, cx);
     })
     .unwrap();
     settle(cx);
-    // A click selects the row; Ctrl+\ opens the side panel on it.
-    press(cx, handle, PANEL_KEY);
     cx.read(|cx| {
         assert_eq!(
             view.read(cx).tab(),
@@ -1410,6 +1411,11 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
         )
     });
     let remote = cx.read(|cx| view.read(cx).remote_view().clone());
+    // Where received transfers go is read from the agent's settings.
+    wait_until(cx, "the receive folder", |cx| {
+        cx.read(|cx| remote.read(cx).receive().is_some())
+    });
+    assert!(shown(cx, handle, "receive-settings"));
     // The device list arrives with the agent's info.
     wait_until(cx, "the nearby list", |cx| {
         cx.read(|cx| !remote.read(cx).rows().is_empty())

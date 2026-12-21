@@ -29,7 +29,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
     IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
     prelude::FluentBuilder as _,
 };
 
@@ -412,6 +412,11 @@ pub struct RemoteView {
     address: Entity<InputState>,
     adding: bool,
     add_error: Option<String>,
+    /// The agent's settings, for where received transfers go (loaded when
+    /// the tab shows), and a change to them being saved.
+    settings: Option<gannet_api::v1::AgentSettings>,
+    saving_receive: bool,
+    receive_error: Option<String>,
     _address: Subscription,
 }
 
@@ -455,8 +460,83 @@ impl RemoteView {
             address,
             adding: false,
             add_error: None,
+            settings: None,
+            saving_receive: false,
+            receive_error: None,
             _address: sub,
         }
+    }
+
+    /// Read the agent's settings again (where received transfers go).
+    pub fn load_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let answer = self.link.settings();
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(settings)) = answer.await {
+                let _ = this.update(cx, |this, cx| {
+                    this.settings = Some(settings);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Where received transfers go, and whether this PC asks every time.
+    pub fn receive(&self) -> Option<(String, bool)> {
+        self.settings
+            .as_ref()
+            .map(|s| (s.receive_folder.clone(), s.ask_receive_folder))
+    }
+
+    /// Save a change to where received transfers go.
+    fn save_receive(
+        &mut self,
+        change: impl FnOnce(&mut gannet_api::v1::AgentSettings),
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(mut settings) = self.settings.clone() else {
+            return;
+        };
+        change(&mut settings);
+        self.saving_receive = true;
+        self.receive_error = None;
+        cx.notify();
+        let answer = self.link.update_settings(settings.clone());
+        cx.spawn_in(window, async move |this, cx| {
+            let result = answer.await;
+            let _ = this.update(cx, |this, cx| {
+                this.saving_receive = false;
+                match result {
+                    Ok(Ok(_)) => this.settings = Some(settings),
+                    Ok(Err(e)) => this.receive_error = Some(e.message),
+                    Err(_) => this.receive_error = Some("the agent did not answer".into()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Ask for the folder received transfers go to.
+    fn browse_receive(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Receive here".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = answer.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let dir = dir.to_string_lossy().into_owned();
+                    this.save_receive(move |s| s.receive_folder = dir, window, cx);
+                });
+            }
+        })
+        .detach();
     }
 
     /// Take what the agent reported last.
@@ -833,7 +913,7 @@ impl RemoteView {
                         div()
                             .text_xs()
                             .text_color(theme.muted_foreground)
-                            .child("This PC"),
+                            .child("This PC on the network"),
                     )
                     .child(div().text_lg().font_semibold().child(name))
                     .when(!under.is_empty(), |this| {
@@ -866,6 +946,80 @@ impl RemoteView {
                     format!("Couldn't change this: {e}."),
                     cx,
                 ))
+            })
+            .when_some(self.receive(), |this, (folder, ask)| {
+                let folder = if folder.trim().is_empty() {
+                    "Downloads\\gannet".to_owned()
+                } else {
+                    folder
+                };
+                this.child(
+                    v_flex()
+                        .id("receive-settings")
+                        .test_support()
+                        .gap_2()
+                        .pt_2()
+                        .border_t_1()
+                        .border_color(theme.border)
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(
+                                    v_flex()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(div().text_sm().child("Received transfers go to"))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(theme.muted_foreground)
+                                                .truncate()
+                                                .child(format!("{folder}, in a folder per device")),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("receive-browse")
+                                        .small()
+                                        .outline()
+                                        .label("Change…")
+                                        .disabled(self.saving_receive)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.browse_receive(window, cx);
+                                        })),
+                                ),
+                        )
+                        .child(
+                            Switch::new("receive-ask")
+                                .label("Ask where, every time")
+                                .checked(ask)
+                                .disabled(self.saving_receive)
+                                .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                    let on = *checked;
+                                    this.save_receive(
+                                        move |s| s.ask_receive_folder = on,
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(if ask {
+                                    "You pick the folder when you accept a transfer."
+                                } else {
+                                    "Transfers from devices you always accept from land here."
+                                }),
+                        )
+                        .when_some(self.receive_error.clone(), |this, e| {
+                            this.child(field_error(
+                                "receive-error",
+                                format!("Couldn't change this: {e}."),
+                                cx,
+                            ))
+                        }),
+                )
             })
             .into_any_element()
     }
@@ -902,7 +1056,8 @@ impl RemoteView {
             .when(!trusted.is_empty(), |this| {
                 this.child(section_title(
                     "Trusted devices",
-                    "PCs paired with this one: they see the exports for trusted PCs.",
+                    "Paired with this one: they see the exports for trusted devices, and you \
+                     choose for each whether to accept what it sends without asking.",
                     cx,
                 ))
                 .children(
@@ -1093,6 +1248,7 @@ impl RemoteView {
                         })),
                 )
             })
+            .when(r.trusted, |this| this.child(self.accept_control(&r, cx)))
             .child(self.row_menu(&r, cx))
             .when_some(remove, |this, address| {
                 this.child(
@@ -1194,6 +1350,60 @@ fn section_title(
 impl RemoteView {
     /// A PC's other commands: Copy from…, and for a trusted PC whether to
     /// ask before receiving and Stop trusting.
+    /// For a trusted device: take what it sends without asking, or ask.
+    fn accept_control(&self, r: &DeviceRow, cx: &Context<'_, Self>) -> AnyElement {
+        let view = cx.entity().downgrade();
+        let (fp, name, asks) = (r.fingerprint.clone(), r.name.clone(), r.asks);
+        let busy = self.busy.contains(&format!("ask-{fp}"));
+        Button::new(SharedString::from(format!("accept-{}", r.key)))
+            .small()
+            .ghost()
+            .label(if asks {
+                "Accept from it: ask"
+            } else {
+                "Accept from it: always"
+            })
+            .dropdown_caret(true)
+            .disabled(busy)
+            .dropdown_menu(move |menu, _, _| {
+                let (always, ask) = (view.clone(), view.clone());
+                let (fp1, fp2, n1, n2) = (fp.clone(), fp.clone(), name.clone(), name.clone());
+                menu.item(
+                    PopupMenuItem::new("Always: take what it sends")
+                        .checked(!asks)
+                        .on_click(move |_, window, cx| {
+                            let (fp, name) = (fp1.clone(), n1.clone());
+                            let _ = always.update(cx, |v, cx| {
+                                v.trust_command(
+                                    format!("ask-{fp}"),
+                                    TrustCommand::Ask(fp, false),
+                                    format!("change how {name}'s transfers are taken"),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+                .item(
+                    PopupMenuItem::new("Ask: accept each transfer")
+                        .checked(asks)
+                        .on_click(move |_, window, cx| {
+                            let (fp, name) = (fp2.clone(), n2.clone());
+                            let _ = ask.update(cx, |v, cx| {
+                                v.trust_command(
+                                    format!("ask-{fp}"),
+                                    TrustCommand::Ask(fp, true),
+                                    format!("change how {name}'s transfers are taken"),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
     fn row_menu(&self, r: &DeviceRow, cx: &Context<'_, Self>) -> AnyElement {
         let view = cx.entity().downgrade();
         let row = r.clone();
@@ -1203,8 +1413,7 @@ impl RemoteView {
             .icon(IconName::Ellipsis)
             .tooltip("More")
             .dropdown_menu(move |menu, _, _| {
-                let (copy_view, ask_view, untrust_view) =
-                    (view.clone(), view.clone(), view.clone());
+                let (copy_view, untrust_view) = (view.clone(), view.clone());
                 let address = row.send_to.clone();
                 let menu = menu.item(
                     PopupMenuItem::new("Copy from…")
@@ -1220,25 +1429,8 @@ impl RemoteView {
                 if !row.trusted {
                     return menu;
                 }
-                let (fp, asks, name) = (row.fingerprint.clone(), row.asks, row.name.clone());
-                let (fp2, name2) = (fp.clone(), name.clone());
+                let (fp2, name2) = (row.fingerprint.clone(), row.name.clone());
                 menu.separator()
-                    .item(
-                        PopupMenuItem::new("Ask before receiving")
-                            .checked(asks)
-                            .on_click(move |_, window, cx| {
-                                let (fp, name) = (fp.clone(), name.clone());
-                                let _ = ask_view.update(cx, |v, cx| {
-                                    v.trust_command(
-                                        format!("ask-{fp}"),
-                                        TrustCommand::Ask(fp, !asks),
-                                        format!("change how {name}'s files are taken"),
-                                        window,
-                                        cx,
-                                    );
-                                });
-                            }),
-                    )
                     .item(PopupMenuItem::new("Stop trusting").danger().on_click(
                         move |_, window, cx| {
                             let (fp, name) = (fp2.clone(), name2.clone());
