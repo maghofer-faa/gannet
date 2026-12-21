@@ -277,6 +277,8 @@ pub enum RowStatus {
     /// Not started: files picked or dropped, waiting for a destination or
     /// for Start copy (it lives in the window, not the agent).
     Draft,
+    /// The other PC went away; the agent tries again by itself.
+    Waiting,
 }
 
 impl RowStatus {
@@ -293,6 +295,7 @@ impl RowStatus {
                 Self::DoneWithErrors
             }
             JobState::Done => Self::Done,
+            JobState::Failed if job.retry_in_ms > 0 => Self::Waiting,
             JobState::Failed | JobState::Unspecified => Self::Failed,
             JobState::Cancelled => Self::Cancelled,
             JobState::Interrupted => Self::Interrupted,
@@ -313,6 +316,7 @@ impl RowStatus {
             Self::Queued => "Queued",
             Self::Paused => "Paused",
             Self::Draft => "Draft",
+            Self::Waiting => "Waiting",
         }
     }
 }
@@ -390,9 +394,10 @@ impl JobRow {
         let known = job.files_total > 0 || job.bytes_total > 0;
         let show_bar = match status {
             RowStatus::Running | RowStatus::Cancelling => true,
-            RowStatus::Paused | RowStatus::Interrupted | RowStatus::Cancelled => {
-                known && percent < 100.0
-            }
+            RowStatus::Paused
+            | RowStatus::Interrupted
+            | RowStatus::Cancelled
+            | RowStatus::Waiting => known && percent < 100.0,
             _ => false,
         };
         let files = format!(
@@ -422,6 +427,16 @@ impl JobRow {
                 None => "Waiting for the copy to the same disk".to_owned(),
             },
             RowStatus::Running | RowStatus::Cancelling if !known => "Listing files…".to_owned(),
+            RowStatus::Waiting => {
+                let mut text = format!(
+                    "The other PC can't be reached \u{b7} trying again in {}",
+                    time_left_text_short(job.retry_in_ms.div_ceil(1000))
+                );
+                if job.bytes_done > 0 && known {
+                    text.push_str(&format!(" \u{b7} {pct} copied"));
+                }
+                text
+            }
             RowStatus::Running | RowStatus::Cancelling => {
                 let left = match (pace, time_left_with(job, speed_now)) {
                     (Some(p), _) if p.stalled() => "Stalled".to_owned(),
@@ -488,9 +503,11 @@ impl JobRow {
                     format!("{}/s", human_bytes(speed_now.unwrap_or_else(|| rate(job))))
                 }
             }
-            RowStatus::Queued | RowStatus::Paused | RowStatus::Interrupted | RowStatus::Draft => {
-                String::new()
-            }
+            RowStatus::Queued
+            | RowStatus::Paused
+            | RowStatus::Interrupted
+            | RowStatus::Draft
+            | RowStatus::Waiting => String::new(),
             // Ended: the run's average, when it moved data.
             _ if job.bytes_done > job.bytes_skipped => format!("{}/s", human_bytes(rate(job))),
             _ => String::new(),
@@ -521,6 +538,56 @@ impl JobRow {
             },
             error: job.error.clone(),
         }
+    }
+}
+
+/// "20 s", "2 min": a short wait.
+pub fn time_left_text_short(secs: u64) -> String {
+    if secs < 60 {
+        format!("{} s", secs.max(1))
+    } else {
+        format!("{} min", secs.div_ceil(60))
+    }
+}
+
+/// What to do about a copy that failed, by its error, when that is clear.
+pub fn failure_hint(error: &str) -> Option<&'static str> {
+    let e = error.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    if has(&[
+        "no space",
+        "disk full",
+        "not enough space",
+        "os error 112",
+        "os error 28",
+    ]) {
+        Some("The target disk is full: free some space, then Resume")
+    } else if has(&[
+        "access is denied",
+        "permission denied",
+        "os error 5)",
+        "os error 13",
+    ]) {
+        Some("No permission to write there: pick another folder or check its rights")
+    } else if has(&["stopped by the sending pc"]) {
+        Some("The other PC stopped sending it")
+    } else if has(&["not exported", "no such root"]) {
+        Some("The other PC no longer shares that folder")
+    } else if has(&[
+        "connection refused",
+        "timed out",
+        "unreachable",
+        "forcibly closed",
+        "connection reset",
+        "os error 10060",
+        "os error 10061",
+        "os error 10054",
+    ]) {
+        Some("The other PC could not be reached: check it is on and visible, then Resume")
+    } else if has(&["fingerprint", "key does not match", "not the device"]) {
+        Some("A different PC answered at that address")
+    } else {
+        None
     }
 }
 
@@ -559,7 +626,7 @@ impl JobFilter {
             Self::All => true,
             Self::Active => matches!(
                 status,
-                Running | Cancelling | Queued | Paused | Interrupted | Draft
+                Running | Cancelling | Queued | Paused | Interrupted | Draft | Waiting
             ),
             Self::NeedsYou => matches!(status, NeedsDecision | DoneWithErrors | Failed),
             Self::Finished => matches!(status, Done | DoneWithErrors | Failed | Cancelled),
@@ -1023,7 +1090,30 @@ pub fn detail_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
     if is_move(job) && job.state == JobState::Done as i32 {
         facts.push(("Originals deleted", job.moved.to_string()));
     }
+    facts.push(("Checked", verification(job)));
     facts
+}
+
+/// How a job checks what it copies, for people.
+pub fn verification(job: &JobStatus) -> String {
+    let r = job.request.clone().unwrap_or_default();
+    let mut how = "each file hashed (XXH3-128) as it is copied and compared with the \
+                   sender's hash"
+        .to_owned();
+    if r.verify_read_back {
+        how.push_str(", then read back from the target disk and hashed again");
+    }
+    if r.compare_hash {
+        how.push_str("; files already there compared by contents");
+    }
+    capitalize_first(&how)
+}
+
+fn capitalize_first(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+        .unwrap_or_default()
 }
 
 /// `12.3 s`, `4 min 05 s`, `1 h 02 min`.
@@ -1190,12 +1280,46 @@ mod tests {
     }
 
     #[test]
+    fn a_failure_says_what_to_do_first() {
+        assert_eq!(
+            failure_hint(
+                "destination I/O error: There is not enough space on the disk. (os error 112)"
+            ),
+            Some("The target disk is full: free some space, then Resume")
+        );
+        assert!(
+            failure_hint("transfer error: io: No connection could be made (os error 10061)")
+                .is_some_and(|h| h.contains("could not be reached"))
+        );
+        assert_eq!(failure_hint("something else"), None);
+    }
+
+    #[test]
+    fn a_copy_that_waits_to_try_again_says_so() {
+        let mut j = job(3, JobState::Failed, 10_000_000_000, 8_000);
+        j.error = "transfer error: connection refused".into();
+        j.retry_in_ms = 19_200;
+        let row = JobRow::new(&j, false);
+        assert_eq!(row.status, RowStatus::Waiting);
+        assert!(
+            row.progress.contains("trying again in 20 s"),
+            "{}",
+            row.progress
+        );
+        assert!(JobFilter::Active.keeps(row.status));
+    }
+
+    #[test]
     fn detail_facts_skip_empty_counts() {
         let mut j = job(3, JobState::Done, 10_000_000_000, 8_000);
         j.verified = 4;
         let facts = detail_facts(&j);
         let labels: Vec<&str> = facts.iter().map(|(l, _)| *l).collect();
-        assert_eq!(labels, ["Files", "Data", "Time", "Speed", "Verified"]);
+        assert_eq!(
+            labels,
+            ["Files", "Data", "Time", "Speed", "Verified", "Checked"]
+        );
+        assert!(facts[5].1.starts_with("Each file hashed (XXH3-128)"));
         assert_eq!(source_location(&j), "192.0.2.54:7700 · scans");
         assert_eq!(facts[2].1, "8.0 s");
         assert_eq!(duration(245_000), "4 min 05 s");

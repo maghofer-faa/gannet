@@ -208,3 +208,57 @@ async fn a_devices_folder_is_previewed_with_a_filter() {
     assert_eq!(p.entries[0].path, "f_0003.dpx");
     assert_eq!(p.entries[0].why, "frame 3 is outside the range");
 }
+
+#[tokio::test]
+async fn a_copy_whose_sender_went_away_waits_and_tries_again() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let state = tmp.path().join("state");
+    // A port nobody listens on.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = gone.local_addr().unwrap().to_string();
+    drop(gone);
+    let discovery = Discovery::without_mdns(&"c".repeat(64), &state);
+    let svc = AgentService::builder(&state).discovery(discovery).build();
+    let mut client = serve(svc, &endpoint(tmp.path())).await;
+    client
+        .submit_job(gannet_api::v1::SubmitJobRequest {
+            from: addr,
+            root: "scans".into(),
+            dest: tmp.path().join("dst").to_string_lossy().into_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let mut waiting = None;
+    for _ in 0..200 {
+        let jobs = client
+            .list_jobs(gannet_api::v1::ListJobsRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+            .jobs;
+        if let Some(j) = jobs.into_iter().find(|j| j.retry_in_ms > 0) {
+            waiting = Some(j);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let j = waiting.expect("the copy never waited to try again");
+    assert_eq!(j.state, gannet_api::v1::JobState::Failed as i32);
+    assert!(j.retry_in_ms <= 5_000, "{}", j.retry_in_ms);
+    assert_eq!(j.retries, 0);
+    // Cancel on a waiting copy stops the tries.
+    client
+        .cancel_job(gannet_api::v1::JobRef { id: j.id })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    let jobs = client
+        .list_jobs(gannet_api::v1::ListJobsRequest {})
+        .await
+        .unwrap()
+        .into_inner()
+        .jobs;
+    let after = jobs.iter().find(|x| x.id == j.id).expect("still listed");
+    assert_eq!(after.retry_in_ms, 0);
+}

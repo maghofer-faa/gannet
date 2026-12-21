@@ -1410,6 +1410,7 @@ mod tests {
                 words: "Able Cherry".into(),
                 since_unix: 1,
                 ask_before_receiving: true,
+                last_seen_unix: 0,
             }],
         };
         let pairings = PairingList {

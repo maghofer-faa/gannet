@@ -125,6 +125,8 @@ pub struct JobDetail {
     resuming: bool,
     resume_error: Option<String>,
     report: Report,
+    /// The report was put on the clipboard (until another job shows).
+    report_copied: bool,
     files: FileList,
 }
 
@@ -152,6 +154,7 @@ impl JobDetail {
             tab: PanelTab::Status,
             resume_error: None,
             report: Report::Hidden,
+            report_copied: false,
             files: FileList::default(),
         }
     }
@@ -257,6 +260,7 @@ impl JobDetail {
         self.resolve_error = None;
         self.resume_error = None;
         self.report = Report::Hidden;
+        self.report_copied = false;
         self.files = FileList::default();
         cx.notify();
     }
@@ -268,6 +272,7 @@ impl JobDetail {
             self.resolve_error = None;
             self.resume_error = None;
             self.report = Report::Hidden;
+            self.report_copied = false;
             self.files = FileList::default();
             self.tab = PanelTab::Status;
         }
@@ -356,8 +361,26 @@ impl JobDetail {
     }
 
     fn load_report(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.fetch_report(false, window, cx);
+    }
+
+    /// Put the job's report (JSON) on the clipboard.
+    fn copy_report(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Report::Shown(r) = &self.report {
+            cx.write_to_clipboard(ClipboardItem::new_string(r.json.clone()));
+            self.report_copied = true;
+            cx.notify();
+            return;
+        }
+        self.fetch_report(true, window, cx);
+    }
+
+    fn fetch_report(&mut self, copy: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(id) = self.id else { return };
-        self.report = Report::Loading;
+        let before = std::mem::replace(&mut self.report, Report::Loading);
+        if copy && matches!(before, Report::Hidden) {
+            self.report = Report::Hidden;
+        }
         cx.notify();
         let answer = self.link.report(id);
         cx.spawn_in(window, async move |this, cx| {
@@ -365,7 +388,18 @@ impl JobDetail {
                 .await
                 .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
             let _ = this.update(cx, |this, cx| {
-                if this.id == Some(id) {
+                if this.id == Some(id) && copy {
+                    match result {
+                        Ok(r) => {
+                            cx.write_to_clipboard(ClipboardItem::new_string(r.json));
+                            this.report_copied = true;
+                        }
+                        Err(e) => {
+                            this.report = Report::Failed(format!("Couldn't copy the report: {e}"));
+                        }
+                    }
+                    cx.notify();
+                } else if this.id == Some(id) {
                     this.report = match result {
                         Ok(r) => Report::Shown(r),
                         Err(e) => Report::Failed(format!("Couldn't load the report: {e}")),
@@ -573,6 +607,18 @@ impl JobDetail {
                         .on_click(cx.listener(|this, _, window, cx| this.load_report(window, cx))),
                 )
             })
+            .child(
+                Button::new("copy-report")
+                    .small()
+                    .ghost()
+                    .label(if self.report_copied {
+                        "Copied"
+                    } else {
+                        "Copy report"
+                    })
+                    .tooltip("The report as JSON, for a ticket or an email")
+                    .on_click(cx.listener(|this, _, window, cx| this.copy_report(window, cx))),
+            )
             .child(
                 Button::new("reveal-report")
                     .small()

@@ -1179,6 +1179,78 @@ async fn files_and_filters_lists_a_devices_folder(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_deleted_draft_comes_back_with_undo_and_ctrl_enter_starts_one(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "undo", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let (a, dest) = if cfg!(windows) {
+        (r"C:\scans\reel1", r"D:\incoming")
+    } else {
+        ("/scans/reel1", "/incoming")
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.copy_here(vec![a.into()], window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    let delete = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .find_all_by_label("Delete")
+                .iter()
+                .find(|e| e.visible())
+                .map(|e| e.bounds().center())
+        })
+        .unwrap()
+        .expect("a Delete button");
+    cx.update_window(handle, |_, window, cx| {
+        window.pointer_down(delete, MouseButton::Left, cx);
+        window.pointer_up(delete, MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(cx);
+    cx.read(|cx| assert!(view.read(cx).drafts().is_empty()));
+    click(cx, handle, "undo-delete");
+    settle(cx);
+    let back = cx.read(|cx| {
+        let drafts = view.read(cx).drafts();
+        assert_eq!(drafts.len(), 1, "Undo brings it back");
+        assert_eq!(drafts[0].values.local_sources, [a]);
+        drafts[0].id
+    });
+    assert_ne!(back, draft);
+
+    // Ctrl+Enter starts the draft in hand.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_draft(back, window, cx, |d| d.set(Field::Dest, dest));
+        });
+    })
+    .unwrap();
+    settle(cx);
+    // Select its card (a click on its title), then the shortcut.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = card_at(window, back);
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(cx);
+    press(
+        cx,
+        handle,
+        if cfg!(target_os = "macos") {
+            "cmd-enter"
+        } else {
+            "ctrl-enter"
+        },
+    );
+    pump(cx, &view, |_| agent.submitted.lock().unwrap().len() == 1);
+}
+
+#[gpui_kit::test]
 async fn a_rows_detail_lists_problems_and_resolves_conflicts(cx: &mut TestAppContext) {
     let (handle, view, agent) = open(cx, "detail", RecentPeers::load(None)).await;
     pump(cx, &view, |v| v.has_jobs());

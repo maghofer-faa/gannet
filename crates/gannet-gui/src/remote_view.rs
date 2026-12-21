@@ -240,7 +240,18 @@ pub fn offline_trusted_row(d: &gannet_api::v1::TrustedDevice) -> DeviceRow {
     if !code.is_empty() {
         detail.push(code);
     }
-    detail.push("not on the network now".to_owned());
+    detail.push(if d.last_seen_unix > 0 {
+        format!(
+            "offline \u{b7} last seen {}",
+            crate::model::local_time(
+                i64::try_from(d.last_seen_unix)
+                    .unwrap_or(0)
+                    .saturating_mul(1_000_000_000)
+            )
+        )
+    } else {
+        "not on the network now".to_owned()
+    });
     DeviceRow {
         key: d.fingerprint.clone(),
         name: if d.name.is_empty() {

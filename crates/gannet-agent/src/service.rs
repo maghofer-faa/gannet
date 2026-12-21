@@ -144,6 +144,14 @@ const EXPORTS_FRESH: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct Inner {
+    /// When each device was last seen, by fingerprint (this run).
+    last_seen: Mutex<HashMap<String, u64>>,
+    /// Copies from another PC that failed because it went away, and when
+    /// to try them again, by job.
+    retries: Mutex<HashMap<u64, Retry>>,
+    /// Failed copies the user told not to try again (Cancel on a waiting
+    /// copy).
+    given_up: Mutex<std::collections::HashSet<u64>>,
     /// Files & Filters listings of files on this PC.
     previews: crate::preview::Previews,
     /// What each device exports, by its fingerprint (or address).
@@ -352,6 +360,9 @@ impl AgentBuilder {
                 jobs: Mutex::new(BTreeMap::new()),
                 exports_index: Mutex::new(HashMap::new()),
                 previews: Default::default(),
+                retries: Mutex::new(HashMap::new()),
+                given_up: Mutex::new(Default::default()),
+                last_seen: Mutex::new(HashMap::new()),
                 history: Mutex::new(history),
                 next_id: AtomicU64::new(next_id),
                 allowed_at_start: self.settings.allowed_users.clone(),
@@ -379,6 +390,21 @@ impl AgentBuilder {
             }),
         };
         service.name_changed();
+        {
+            // Copies whose sending PC went away are tried again.
+            let weak = Arc::downgrade(&service.inner);
+            let _ = std::thread::Builder::new()
+                .name("gannet-retry".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(RETRY_TICK);
+                        let Some(inner) = weak.upgrade() else {
+                            break;
+                        };
+                        AgentService { inner }.retry_lost_copies();
+                    }
+                });
+        }
         if let Some(drops) = &service.inner.drops {
             // Weak: the drops live inside the service.
             let weak = Arc::downgrade(&service.inner);
@@ -390,6 +416,49 @@ impl AgentBuilder {
         }
         service
     }
+}
+
+/// How often failed copies are looked at for another try.
+const RETRY_TICK: Duration = Duration::from_secs(1);
+/// Waits between tries: 5 s, 10 s, 20 s, 40 s, then each minute.
+const RETRY_FIRST: Duration = Duration::from_secs(5);
+const RETRY_MOST: Duration = Duration::from_secs(60);
+/// Tries before giving up (about an hour).
+const RETRY_LIMIT: u32 = 64;
+
+/// The next try of a copy whose sending PC went away.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    at: Instant,
+    /// Tries made so far.
+    tries: u32,
+}
+
+/// Whether a copy failed because the other PC could not be reached or the
+/// connection broke (worth trying again), by its error.
+pub fn is_connection_lost(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    [
+        "connection refused",
+        "connection reset",
+        "connection aborted",
+        "forcibly closed",
+        "timed out",
+        "unreachable",
+        "broken pipe",
+        "unexpected end of file",
+        "unexpectedeof",
+        "os error 10054",
+        "os error 10060",
+        "os error 10061",
+        "os error 10065",
+        "no route to host",
+        "network is down",
+        "could not reach",
+        "cannot reach",
+    ]
+    .iter()
+    .any(|p| e.contains(p))
 }
 
 #[derive(Debug)]
@@ -795,6 +864,11 @@ impl AgentService {
                 })
                 .map(|mut d| {
                     self.fill_exports(&mut d);
+                    if !d.fingerprint.is_empty() && d.last_seen_unix > 0 {
+                        let mut seen = lock(&self.inner.last_seen);
+                        let at = seen.entry(d.fingerprint.clone()).or_default();
+                        *at = (*at).max(d.last_seen_unix);
+                    }
                     d
                 })
                 .collect(),
@@ -1186,8 +1260,13 @@ impl AgentService {
                     words: gannet_api::identity::parse_fingerprint(&d.fingerprint)
                         .map(|fp| gannet_api::identity::words(&fp))
                         .unwrap_or_default(),
-                    fingerprint: d.fingerprint,
                     name: d.name,
+                    // Read before `fingerprint` moves out of `d`.
+                    last_seen_unix: lock(&self.inner.last_seen)
+                        .get(&d.fingerprint)
+                        .copied()
+                        .unwrap_or(0),
+                    fingerprint: d.fingerprint,
                     since_unix: d.since_unix,
                     ask_before_receiving: d.ask,
                 })
@@ -1637,6 +1716,79 @@ impl AgentService {
     /// done with failures): its journal keeps what was verified, so only
     /// the rest is fetched. The old entry leaves the list; returns the new
     /// job.
+    /// Try again the copies from another PC that failed because it went
+    /// away, each at its time; give up after [`RETRY_LIMIT`] tries.
+    fn retry_lost_copies(&self) {
+        let now = Instant::now();
+        let given_up = lock(&self.inner.given_up).clone();
+        let failed: Vec<u64> = lock(&self.inner.jobs)
+            .values()
+            .filter(|j| {
+                !given_up.contains(&j.id)
+                    && !j.from.is_empty()
+                    && j.request.auto_resume != Some(false)
+                    && matches!(&*lock(&j.outcome), Some(Outcome::Failed(e)) if is_connection_lost(e))
+            })
+            .map(|j| j.id)
+            .collect();
+        let running: Vec<u64> = lock(&self.inner.jobs)
+            .values()
+            .filter(|j| j.is_running())
+            .map(|j| j.id)
+            .collect();
+        let due: Vec<(u64, u32)> = {
+            let mut retries = lock(&self.inner.retries);
+            // A try that is running keeps its count, in case it fails too.
+            retries.retain(|id, _| failed.contains(id) || running.contains(id));
+            for id in &failed {
+                let r = retries.entry(*id).or_insert(Retry {
+                    at: now + RETRY_FIRST,
+                    tries: 0,
+                });
+                if r.at < now && r.tries > 0 && r.at + RETRY_MOST < now {
+                    // It ran a good while before failing again: the other
+                    // PC had come back, so start counting anew.
+                    r.at = now + RETRY_FIRST;
+                    r.tries = 0;
+                }
+            }
+            retries
+                .iter()
+                .filter(|(id, r)| failed.contains(id) && r.at <= now)
+                .map(|(id, r)| (*id, r.tries))
+                .collect()
+        };
+        for (id, tries) in due {
+            lock(&self.inner.retries).remove(&id);
+            if tries >= RETRY_LIMIT {
+                if let Ok(job) = self.job(id) {
+                    job.note(
+                        "error",
+                        "Gave up trying again: the other PC did not come back",
+                    );
+                }
+                continue;
+            }
+            match self.resume_job(id) {
+                Ok(new) => {
+                    if let Ok(job) = self.job(new) {
+                        job.note("info", format!("Tried again (try {})", tries + 1));
+                    }
+                    let wait = (RETRY_FIRST * 2u32.saturating_pow(tries.min(4))).min(RETRY_MOST);
+                    // Kept for the new job in case it fails the same way.
+                    lock(&self.inner.retries).insert(
+                        new,
+                        Retry {
+                            at: Instant::now() + wait,
+                            tries: tries + 1,
+                        },
+                    );
+                }
+                Err(e) => eprintln!("cannot try job {id} again: {}", e.message()),
+            }
+        }
+    }
+
     fn resume_job(&self, id: u64) -> Result<u64, Status> {
         let request = if let Ok(job) = self.job(id) {
             if job.is_running() {
@@ -2014,6 +2166,18 @@ impl Agent for AgentService {
             .map(|p| p.status.clone())
             .collect();
         jobs.extend(lock(&self.inner.jobs).values().map(|j| j.status()));
+        let now = Instant::now();
+        for (id, r) in lock(&self.inner.retries).iter() {
+            if let Some(s) = jobs
+                .iter_mut()
+                .find(|s| s.id == *id && s.state == JobState::Failed as i32)
+            {
+                s.retry_in_ms = u64::try_from(r.at.saturating_duration_since(now).as_millis())
+                    .unwrap_or(0)
+                    .max(1);
+                s.retries = r.tries;
+            }
+        }
         let skip = jobs.len().saturating_sub(KEEP_JOBS);
         jobs.drain(..skip);
         Ok(Response::new(ListJobsResponse { jobs }))
@@ -2024,6 +2188,13 @@ impl Agent for AgentService {
         req: Request<JobRef>,
     ) -> Result<Response<CancelJobResponse>, Status> {
         let job = self.job(req.into_inner().id)?;
+        if !job.is_running() {
+            // A copy waiting to try again: stop trying.
+            lock(&self.inner.retries).remove(&job.id);
+            lock(&self.inner.given_up).insert(job.id);
+            job.note("info", "Stopped trying again");
+            return Ok(Response::new(CancelJobResponse {}));
+        }
         job.note("info", "Cancel asked");
         if !self.unqueue(&job, Outcome::Cancelled) {
             job.progress.cancel();

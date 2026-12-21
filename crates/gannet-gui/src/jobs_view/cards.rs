@@ -53,6 +53,9 @@ struct DeviceChoice {
     exports: Vec<String>,
 }
 
+/// More devices than this in a tile: a search field shows.
+const MANY_DEVICES: usize = 6;
+
 /// What a draft copies, as the agent counted it, for its filters.
 #[derive(Debug)]
 pub struct DraftCount {
@@ -1114,11 +1117,20 @@ impl JobsView {
         let id = row.id;
         let badge = match row.status {
             RowStatus::Failed | RowStatus::DoneWithErrors => Badge::Danger,
+            RowStatus::Waiting => Badge::Warning,
             _ => Badge::Muted,
         };
         let mut facts = vec![format!("→ {}", row.dest_short)];
         match row.status {
             RowStatus::Queued => facts.push("waits for the copy to the same disk".into()),
+            RowStatus::Waiting => facts.push(row.progress.clone()),
+            RowStatus::Failed if !row.error.is_empty() => {
+                // What to do first, then what the agent said.
+                if let Some(hint) = crate::model::failure_hint(&row.error) {
+                    facts.push(hint.to_owned());
+                }
+                facts.push(row.error.clone());
+            }
             _ if !row.error.is_empty() => facts.push(row.error.clone()),
             _ => facts.push(row.progress.clone()),
         }
@@ -1172,15 +1184,28 @@ impl JobsView {
                         }),
                 )
             })
+            .when(row.status == RowStatus::Waiting, |this| {
+                let link = self.link.clone();
+                this.child(
+                    Button::new(SharedString::from(format!("stop-trying-{id}")))
+                        .small()
+                        .ghost()
+                        .label("Stop trying")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            link.cancel(id);
+                        }),
+                )
+            })
             .when(row.resumable, |this| {
                 this.child(
                     Button::new(SharedString::from(format!("resume-{id}")))
                         .small()
                         .outline()
-                        .label(if row.status == RowStatus::DoneWithErrors {
-                            "Retry failed"
-                        } else {
-                            "Resume"
+                        .label(match row.status {
+                            RowStatus::DoneWithErrors => "Retry failed",
+                            RowStatus::Waiting => "Try now",
+                            _ => "Resume",
                         })
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -1549,9 +1574,28 @@ impl JobsView {
                 .child("No devices found. Devices on this network show up here while they are visible.")
                 .into_any_element();
         }
+        // Many devices: a field narrows them by name.
+        let many = choices.len() > MANY_DEVICES;
+        let query = self.device_search.read(cx).value().trim().to_lowercase();
+        let choices: Vec<_> = choices
+            .into_iter()
+            .enumerate()
+            .filter(|(_, (d, _))| {
+                !many || query.is_empty() || d.name.to_lowercase().contains(&query)
+            })
+            .collect();
         v_flex()
             .gap_0p5()
-            .children(choices.into_iter().enumerate().map(|(ix, (d, why))| {
+            .when(many, |this| {
+                this.child(
+                    div().pb_1().child(
+                        gpui_kit::component::input::Input::new(&self.device_search)
+                            .id(SharedString::from(format!("{key}-search-{id}")))
+                            .small(),
+                    ),
+                )
+            })
+            .children(choices.into_iter().map(|(ix, (d, why))| {
                 let key_color = if d.fingerprint.is_empty() {
                     d.address.clone()
                 } else {
@@ -3058,6 +3102,10 @@ fn status_mark(status: RowStatus, cx: &App) -> impl IntoElement {
         RowStatus::Paused => (
             icon(IconName::Pause.into(), theme.muted_foreground),
             theme.muted_foreground,
+        ),
+        RowStatus::Waiting => (
+            icon(gpui_kit::assets::IconName::Clock.into(), sem.attention),
+            sem.attention,
         ),
     };
     div()

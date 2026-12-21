@@ -67,6 +67,8 @@ actions!(
         OpenSelected,
         /// Paste a path as the target of the draft in hand.
         PastePath,
+        /// Start the draft in hand.
+        StartDraft,
     ]
 );
 
@@ -115,6 +117,15 @@ pub fn bind_keys(cx: &mut App) {
                 "ctrl-v"
             },
             PastePath,
+            Some(KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-enter"
+            } else {
+                "ctrl-enter"
+            },
+            StartDraft,
             Some(KEY_CONTEXT),
         ),
     ]);
@@ -177,6 +188,9 @@ pub struct JobsView {
     /// What each local draft copies, counted by the agent.
     counts: std::collections::HashMap<u64, cards::DraftCount>,
     files_dialog: Option<Entity<crate::files_dialog::FilesDialog>>,
+    /// Narrows a tile's device list (shown when there are many devices).
+    device_search: Entity<gpui_kit::component::input::InputState>,
+    _device_search: gpui_kit::Subscription,
     /// What a Source tile shows of a device's export, per draft.
     tile_browse: std::collections::HashMap<u64, cards::TileBrowse>,
     /// Drafts whose options are folded to one line.
@@ -275,15 +289,31 @@ impl JobsView {
             .read(cx)
             .input(crate::copy_form::Field::Dest)
             .clone();
+        let device_search = cx.new(|cx| {
+            gpui_kit::component::input::InputState::new(window, cx).placeholder("Find a device")
+        });
+        let device_search_events = cx.subscribe(
+            &device_search,
+            |_: &mut Self, _, _: &gpui_kit::component::input::InputEvent, cx| cx.notify(),
+        );
         let form_events = vec![
-            cx.subscribe(
+            cx.subscribe_in(
                 &dest_input,
-                |this: &mut Self, _, event: &gpui_kit::component::input::InputEvent, cx| {
+                window,
+                |this: &mut Self, _, event: &gpui_kit::component::input::InputEvent, window, cx| {
                     use gpui_kit::component::input::InputEvent;
                     if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. })
                         && this.editing_dest.take().is_some()
                     {
                         cx.notify();
+                    }
+                    // Ctrl+Enter in the target field starts the draft.
+                    if let InputEvent::PressEnter {
+                        secondary: true, ..
+                    } = event
+                        && let Some(id) = this.panel_draft
+                    {
+                        this.start_draft(id, window, cx);
                     }
                 },
             ),
@@ -367,6 +397,8 @@ impl JobsView {
             tile_browse: Default::default(),
             counts: Default::default(),
             files_dialog: None,
+            device_search,
+            _device_search: device_search_events,
             options_folded: Default::default(),
             disk_space: Default::default(),
             space_asked: Default::default(),
@@ -603,12 +635,58 @@ impl JobsView {
     }
 
     /// Remove draft `id` (never started); the panel closes if it showed it.
+    /// A notice offers to undo it.
     pub fn delete_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.panel_draft == Some(id) {
+            let values = self.new_copy.read(cx).values().clone();
+            self.drafts.set(id, &values);
             self.panel_draft = None;
             self.close_detail(window, cx);
         }
+        let gone = self.drafts.get(id).cloned();
         self.drafts.remove(id);
+        self.seen_revision = None;
+        self.refresh(cx);
+        if let Some(draft) = gone {
+            self.offer_undo(draft, window, cx);
+        }
+    }
+
+    /// "Deleted reel_301 · Undo".
+    fn offer_undo(
+        &mut self,
+        draft: crate::drafts::Draft,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        use gpui_kit::component::notification::Notification;
+        let name = crate::drafts::row(&draft).source;
+        let weak = cx.entity().downgrade();
+        let values = draft.values;
+        window.push_notification(
+            Notification::info(format!("Deleted {name}"))
+                .id::<DraftDeleted>()
+                .action(move |_, _, _| {
+                    let (weak, values) = (weak.clone(), values.clone());
+                    Button::new("undo-delete")
+                        .small()
+                        .outline()
+                        .label("Undo")
+                        .on_click(move |_, window, cx| {
+                            let values = values.clone();
+                            let _ = weak.update(cx, |this, cx| this.restore_draft(values, cx));
+                            window.remove_notification::<DraftDeleted>(cx);
+                        })
+                }),
+            cx,
+        );
+    }
+
+    /// Bring a deleted draft back.
+    pub fn restore_draft(&mut self, values: FormValues, cx: &mut Context<'_, Self>) {
+        let id = self.drafts.add(values);
+        self.selected_id = Some(id);
         self.seen_revision = None;
         self.refresh(cx);
     }
@@ -1331,9 +1409,11 @@ impl JobsView {
                 Some(("This account may not use the agent", access_help, None))
             }
             (Connection::Connected, false) => Some((
-                "No transfers yet",
-                "Drop files or folders onto this window, or start one with New transfer (Ctrl+N). \
-                 Closing gannet never stops a copy."
+                "Copy files between folders and PCs",
+                "Drop files or folders onto this window, or start with New transfer (Ctrl+N): \
+                 pick the source and the target, then Start (Ctrl+Enter). To send to other PCs \
+                 or copy from them, make this PC visible in Devices & Exports. Closing gannet \
+                 never stops a copy."
                     .to_owned(),
                 None,
             )),
@@ -1395,14 +1475,30 @@ impl JobsView {
                             self.connection == Connection::Connected && !self.has_jobs,
                             |this| {
                                 this.child(
-                                    Button::new("empty-new-copy")
-                                        .outline()
-                                        .icon(IconName::Plus)
-                                        .label("New transfer")
-                                        .tooltip(shortcut_hint("New transfer", "N"))
-                                        .on_click(|_, window, cx| {
-                                            window.dispatch_action(Box::new(NewCopy), cx);
-                                        }),
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            Button::new("empty-new-copy")
+                                                .primary()
+                                                .icon(IconName::Plus)
+                                                .label("New transfer")
+                                                .tooltip(shortcut_hint("New transfer", "N"))
+                                                .on_click(|_, window, cx| {
+                                                    window.dispatch_action(Box::new(NewCopy), cx);
+                                                }),
+                                        )
+                                        .child(
+                                            Button::new("empty-devices")
+                                                .outline()
+                                                .label("Devices & Exports")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.remote.update(cx, |r, cx| {
+                                                        r.load_settings(window, cx)
+                                                    });
+                                                    this.tab = WindowTab::Remote;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 )
                             },
                         ),
@@ -1468,6 +1564,14 @@ impl Render for JobsView {
                     && std::path::Path::new(&path).is_absolute()
                 {
                     this.set_target_folder(id, path, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &StartDraft, window, cx| {
+                let draft = this
+                    .panel_draft
+                    .or(this.selected_id.filter(|id| crate::drafts::is_draft(*id)));
+                if let Some(id) = draft {
+                    this.start_draft(id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
@@ -1540,6 +1644,9 @@ const SAVE_PLACE_AFTER: Duration = Duration::from_millis(500);
 
 /// Identifies the "copies finished" notice, so a new one replaces it.
 struct CopiesFinished;
+
+/// The notice that offers to undo deleting a draft.
+struct DraftDeleted;
 
 /// What the end-of-copies notice says about `ended`, and whether all went
 /// well.
