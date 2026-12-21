@@ -2324,6 +2324,25 @@ impl Agent for AgentService {
         Ok(Response::new(self.drop_list()))
     }
 
+    async fn disk_space(
+        &self,
+        req: Request<gannet_api::v1::DiskSpaceRequest>,
+    ) -> Result<Response<gannet_api::v1::DiskSpaceReply>, Status> {
+        let path = PathBuf::from(req.into_inner().path.trim());
+        if !path.is_absolute() {
+            return Err(Status::invalid_argument("give a full path"));
+        }
+        let (free, total) =
+            tokio::task::spawn_blocking(move || gannet_sys::direct::disk_space(&path))
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?
+                .map_err(|e| Status::not_found(e.to_string()))?;
+        Ok(Response::new(gannet_api::v1::DiskSpaceReply {
+            free,
+            total,
+        }))
+    }
+
     async fn list_outbound(
         &self,
         _: Request<gannet_api::v1::ListOutboundRequest>,

@@ -85,6 +85,9 @@ service Agent {
   rpc ListOutbound(ListOutboundRequest) returns (OutboundList);
   // Stop one: the other PC's copy ends with the rest not copied.
   rpc StopOutbound(OutboundRef) returns (OutboundList);
+  // Free and total space of the disk a folder on this PC is on (or would
+  // be on, if it does not exist yet).
+  rpc DiskSpace(DiskSpaceRequest) returns (DiskSpaceReply);
   // Accept an offer: copy it into `dest`, or into the receive folder.
   rpc AcceptOffer(AcceptOfferRequest) returns (JobRef);
   // Decline an offer; the sending PC hears of it.
@@ -119,6 +122,16 @@ enum DropState {
   DROP_CANCELLED = 7;
   // Not copied within 24 hours.
   DROP_EXPIRED = 8;
+}
+
+message DiskSpaceRequest {
+  string path = 1;
+}
+
+message DiskSpaceReply {
+  // Bytes this account may still write, and the disk's size.
+  uint64 free = 1;
+  uint64 total = 2;
 }
 
 message ListOutboundRequest {}

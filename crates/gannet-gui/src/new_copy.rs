@@ -1055,37 +1055,40 @@ impl Render for NewCopyForm {
                         ),
                 )
             })
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("toggle-options")
-                            .small()
-                            .ghost()
-                            .icon(if self.options_open {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            })
-                            .label("Verification and options")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.options_open = !this.options_open;
-                                cx.notify();
-                            })),
-                    )
-                    .when(!self.options_open, |this| {
-                        this.child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(self.options_summary()),
+            // Inside a draft card the options are on the card itself.
+            .when(!compact, |this| {
+                this.child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("toggle-options")
+                                .small()
+                                .ghost()
+                                .icon(if self.options_open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .label("Verification and options")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.options_open = !this.options_open;
+                                    cx.notify();
+                                })),
                         )
-                    }),
-            )
-            .when(self.options_open, |this| {
+                        .when(!self.options_open, |this| {
+                            this.child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(self.options_summary()),
+                            )
+                        }),
+                )
+            })
+            .when(self.options_open && !compact, |this| {
                 this.child(
                     v_form().small().child(
                         self.text_field(Field::Streams)
@@ -1093,7 +1096,7 @@ impl Render for NewCopyForm {
                     ),
                 )
             })
-            .when(self.options_open, |this| {
+            .when(self.options_open && !compact, |this| {
                 this.child(v_flex().gap_2().children(options.into_iter().map(
                     |(id, label, checked)| {
                         Checkbox::new(id)
@@ -1117,7 +1120,7 @@ impl Render for NewCopyForm {
             })
             // These options (and the existing-files policy and exclude
             // patterns) as what every new draft starts with.
-            .when(self.options_open, |this| {
+            .when(self.options_open && !compact, |this| {
                 this.child(
                     h_flex()
                         .gap_2()

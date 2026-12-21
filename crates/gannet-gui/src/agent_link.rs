@@ -61,6 +61,8 @@ pub enum Command {
     Resolve(ResolveConflictsRequest, oneshot::Sender<SubmitResult>),
     /// Fetch an ended job's report.
     Report(u64, oneshot::Sender<Result<JobReport, String>>),
+    /// Free and total space where a folder on this PC is.
+    DiskSpace(String, oneshot::Sender<Result<(u64, u64), String>>),
     /// Fetch a page of a job's files.
     Files(JobFilesRequest, oneshot::Sender<Result<JobFiles, String>>),
     /// Ask a sender for its exports.
@@ -336,6 +338,17 @@ impl AgentLink {
     }
 
     /// Fetch the report of ended job `id`.
+    /// Free and total space where `path` (a folder on this PC) is.
+    pub fn disk_space(&self, path: String) -> oneshot::Receiver<Result<(u64, u64), String>> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::DiskSpace(_, tx))) =
+            self.commands.send(Command::DiskSpace(path, tx))
+        {
+            let _ = tx.send(Err(LINK_ENDED.into()));
+        }
+        rx
+    }
+
     pub fn report(&self, id: u64) -> oneshot::Receiver<Result<JobReport, String>> {
         let (tx, rx) = oneshot::channel();
         if let Err(mpsc::error::SendError(Command::Report(_, tx))) =
@@ -701,6 +714,22 @@ async fn serve(
                     }
                     let _ = reply.send(result);
                 }
+                Command::DiskSpace(path, reply) => {
+                    let mut c = client.clone();
+                    let answer = tokio::time::timeout(
+                        CALL_TIMEOUT,
+                        c.disk_space(gannet_api::v1::DiskSpaceRequest { path }),
+                    )
+                    .await;
+                    let _ = reply.send(match answer {
+                        Ok(Ok(r)) => {
+                            let r = r.into_inner();
+                            Ok((r.free, r.total))
+                        }
+                        Ok(Err(status)) => Err(status.message().to_owned()),
+                        Err(_) => Err("the agent did not answer in time".into()),
+                    });
+                }
                 Command::Files(request, reply) => {
                     let mut c = client.clone();
                     let answer =
@@ -810,6 +839,9 @@ fn drain(
                 let _ = reply.send(Err(why.to_owned()));
             }
             Command::Files(_, reply) => {
+                let _ = reply.send(Err(why.to_owned()));
+            }
+            Command::DiskSpace(_, reply) => {
                 let _ = reply.send(Err(why.to_owned()));
             }
             Command::PeerExports(_, reply) => {

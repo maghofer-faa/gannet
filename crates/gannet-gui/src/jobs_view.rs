@@ -65,6 +65,8 @@ actions!(
         SelectNext,
         /// Open the selected card.
         OpenSelected,
+        /// Paste a path as the target of the draft in hand.
+        PastePath,
     ]
 );
 
@@ -106,6 +108,15 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", SelectPrevious, Some(KEY_CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", OpenSelected, Some(KEY_CONTEXT)),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-v"
+            } else {
+                "ctrl-v"
+            },
+            PastePath,
+            Some(KEY_CONTEXT),
+        ),
     ]);
 }
 
@@ -158,6 +169,17 @@ pub struct JobsView {
     /// Copies other PCs made from this one while the window was open: the
     /// last state seen, whether it ended, and when (seconds).
     outbound_seen: std::collections::BTreeMap<u64, (gannet_api::v1::Outbound, bool, u64)>,
+    /// Per draft: whether its Source and Target tiles show a device
+    /// before one is picked.
+    tile_modes: std::collections::HashMap<u64, (bool, bool)>,
+    /// The draft whose target path is being typed.
+    editing_dest: Option<u64>,
+    /// Drafts whose options are folded to one line.
+    options_folded: std::collections::HashSet<u64>,
+    /// Free and total space where a target folder is, by its path, and the
+    /// paths asked about.
+    disk_space: std::collections::HashMap<String, (u64, u64)>,
+    space_asked: std::collections::HashSet<String>,
     /// Copies set up but not started, and the one the panel shows.
     drafts: crate::drafts::Drafts,
     panel_draft: Option<u64>,
@@ -242,7 +264,23 @@ impl JobsView {
         // The draft shown follows the form; a started one leaves the list
         // and the panel shows its job.
         let drafts = crate::drafts::Drafts::load(drafts_path);
+        // The target path is typed only while its field has focus.
+        let dest_input = new_copy
+            .read(cx)
+            .input(crate::copy_form::Field::Dest)
+            .clone();
         let form_events = vec![
+            cx.subscribe(
+                &dest_input,
+                |this: &mut Self, _, event: &gpui_kit::component::input::InputEvent, cx| {
+                    use gpui_kit::component::input::InputEvent;
+                    if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. })
+                        && this.editing_dest.take().is_some()
+                    {
+                        cx.notify();
+                    }
+                },
+            ),
             cx.observe(&new_copy, |this: &mut Self, form, cx| {
                 if let Some(id) = this.panel_draft {
                     let values = form.read(cx).values().clone();
@@ -318,6 +356,11 @@ impl JobsView {
             _detail_events: detail_events,
             _remote_events: remote_events,
             outbound_seen: Default::default(),
+            tile_modes: Default::default(),
+            editing_dest: None,
+            options_folded: Default::default(),
+            disk_space: Default::default(),
+            space_asked: Default::default(),
             drafts,
             panel_draft: None,
             _form_events: form_events,
@@ -509,13 +552,8 @@ impl JobsView {
         let id = self.drafts.add(values);
         self.bind_draft(id, window, cx);
         self.list_scroll.scroll_to_item(0);
-        // Start typing where it goes.
-        let input = self
-            .new_copy
-            .read(cx)
-            .input(crate::copy_form::Field::Dest)
-            .clone();
-        input.update(cx, |i, cx| i.focus(window, cx));
+        // Keys stay with the window (Ctrl+V pastes a target path).
+        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -919,8 +957,40 @@ impl JobsView {
                 },
             })
             .collect();
+        self.ask_disk_space(cx);
         self.select_shown_row(cx);
         cx.notify();
+    }
+
+    /// Ask the agent for the free space where each draft's target folder
+    /// is (once per path).
+    fn ask_disk_space(&mut self, cx: &mut Context<'_, Self>) {
+        let paths: Vec<String> = self
+            .drafts
+            .list()
+            .iter()
+            .filter(|d| d.values.send_to.is_none())
+            .map(|d| {
+                d.values
+                    .get(crate::copy_form::Field::Dest)
+                    .trim()
+                    .to_owned()
+            })
+            .filter(|p| std::path::Path::new(p).is_absolute() && !self.space_asked.contains(p))
+            .collect();
+        for path in paths {
+            self.space_asked.insert(path.clone());
+            let answer = self.link.disk_space(path.clone());
+            cx.spawn(async move |this, cx| {
+                if let Ok(Ok(space)) = answer.await {
+                    let _ = this.update(cx, |this, cx| {
+                        this.disk_space.insert(path, space);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
     }
 
     /// Follow the copies on this PC; when the last running or waiting one
@@ -1374,6 +1444,22 @@ impl Render for JobsView {
             }))
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
                 this.select_step(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PastePath, window, cx| {
+                // A path copied from Explorer or Finder: the target of the
+                // draft in hand.
+                let text = cx
+                    .read_from_clipboard()
+                    .and_then(|c| c.text())
+                    .map(|t| t.trim().trim_matches('"').to_owned());
+                let draft = this
+                    .panel_draft
+                    .or(this.selected_id.filter(|id| crate::drafts::is_draft(*id)));
+                if let (Some(id), Some(path)) = (draft, text)
+                    && std::path::Path::new(&path).is_absolute()
+                {
+                    this.set_target_folder(id, path, window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &OpenSelected, window, cx| {
                 if let Some(id) = this.selected_id {

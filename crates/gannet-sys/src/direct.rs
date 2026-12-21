@@ -86,6 +86,57 @@ pub fn volume_of(path: &Path) -> Option<String> {
     }
 }
 
+/// Free and total bytes of the disk holding `path` (or, if it does not
+/// exist yet, its nearest existing parent): free is what this account may
+/// still write.
+pub fn disk_space(path: &Path) -> io::Result<(u64, u64)> {
+    let mut at = path;
+    while !at.exists() {
+        at = at
+            .parent()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no such disk"))?;
+    }
+    space_of(at)
+}
+
+#[cfg(unix)]
+fn space_of(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path has a NUL"))?;
+    // SAFETY: `c` is NUL-terminated; `st` is written by statvfs before use.
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    #[allow(clippy::unnecessary_cast)]
+    let frag = st.f_frsize as u64;
+    #[allow(clippy::unnecessary_cast)]
+    Ok((st.f_bavail as u64 * frag, st.f_blocks as u64 * frag))
+}
+
+#[cfg(windows)]
+fn space_of(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            dir: *const u16,
+            free_to_caller: *mut u64,
+            total: *mut u64,
+            total_free: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut free, mut total, mut all_free) = (0u64, 0u64, 0u64);
+    // SAFETY: `wide` is NUL-terminated; the three outputs are valid u64s.
+    let ok = unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, &mut all_free) };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((free, total))
+}
+
 /// What a Windows path string points at, as far as its spelling tells.
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -701,5 +752,15 @@ mod tests {
         f.write_at(&mut buf, 0).unwrap();
         f.finish(5).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"hello");
+    }
+}
+
+#[cfg(test)]
+mod space_tests {
+    #[test]
+    fn a_folder_that_does_not_exist_yet_reports_its_disk() {
+        let tmp = std::env::temp_dir();
+        let (free, total) = super::disk_space(&tmp.join("gannet-no-such").join("dir")).unwrap();
+        assert!(total > 0 && free <= total);
     }
 }

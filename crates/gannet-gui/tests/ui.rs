@@ -362,6 +362,16 @@ impl Agent for FakeAgent {
         Ok(Response::new(self.drops()))
     }
 
+    async fn disk_space(
+        &self,
+        _: Request<gannet_api::v1::DiskSpaceRequest>,
+    ) -> Result<Response<gannet_api::v1::DiskSpaceReply>, Status> {
+        Ok(Response::new(gannet_api::v1::DiskSpaceReply {
+            free: 1_900_000_000_000,
+            total: 4_000_000_000_000,
+        }))
+    }
+
     async fn list_outbound(
         &self,
         _: Request<gannet_api::v1::ListOutboundRequest>,
@@ -811,9 +821,9 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
     let form = cx.read(|cx| view.read(cx).new_copy_form().clone());
     cx.read(|cx| assert!(form.read(cx).values().local, "this PC comes first"));
     cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
-    // The sender, its export and the options are in the open card.
+    // The sender and its export are in the open card.
     press(cx, handle, PANEL_KEY);
-    click(cx, handle, "toggle-options");
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
     // Start waits, saying what is missing.
     assert!(shown(cx, handle, "draft-missing"));
     click(cx, handle, "new-copy-start");
@@ -824,11 +834,12 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
         (Field::Peer, "scanner1:7700"),
         (Field::Export, "scans"),
         (Field::SubPath, "reel1"),
-        (Field::Dest, dest),
-        (Field::Streams, "4"),
     ] {
         type_into(cx, handle, field_id(f), text);
     }
+    // The target path: typed after a click on the Target tile.
+    click(cx, handle, &format!("dest-edit-{draft}"));
+    type_into(cx, handle, field_id(Field::Dest), dest);
     click(cx, handle, "toggle-filters");
     for (f, text) in [
         (Field::Include, "*.dpx; *.wav"),
@@ -839,31 +850,16 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
     ] {
         type_into(cx, handle, field_id(f), text);
     }
-    click(cx, handle, "keep-created");
-    click(cx, handle, "verify");
-    // Each option changes its own setting only.
-    click(cx, handle, "auto-resume");
+    // The options are on the card; each changes its own setting only.
+    click(cx, handle, &format!("opt-created-{draft}"));
+    click(cx, handle, &format!("opt-verify-{draft}"));
+    click(cx, handle, &format!("opt-resume-{draft}"));
     cx.read(|cx| {
         let v = form.read(cx).values();
         assert!(v.no_auto_resume && v.verify && v.keep_created && !v.keep_attributes);
     });
-    // Existing files: open the menu and pick Rename (the job waiting for a
-    // decision, with its own Rename, filtered out of the way).
-    cx.update(|cx| {
-        view.update(cx, |v, cx| {
-            v.set_filter(gannet_gui::model::JobFilter::Active, cx)
-        })
-    });
-    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
-    click(cx, handle, &format!("policy-{draft}"));
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let at = window.find_by_label("Rename").bounds().center();
-        window.pointer_down(at, MouseButton::Left, cx);
-        window.pointer_up(at, MouseButton::Left, cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
+    // If files exist: Rename, one click on the card.
+    click(cx, handle, &format!("opt-policy-rename-{draft}"));
     cx.read(|cx| {
         assert_eq!(
             form.read(cx).values().on_conflict,
@@ -882,8 +878,6 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
         "scans/reel1",
         "--dest",
         dest,
-        "--streams",
-        "4",
         "--include",
         "*.dpx",
         "--include",
@@ -950,6 +944,8 @@ async fn files_dropped_on_the_window_become_one_local_job_each(cx: &mut TestAppC
     // Start waits for a destination, and says so.
     assert!(shown(cx, handle, "draft-missing"));
 
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    click(cx, handle, &format!("dest-edit-{draft}"));
     type_into(cx, handle, field_id(Field::Dest), dest);
     click(cx, handle, "new-copy-start");
     pump(cx, &view, |_| agent.submitted.lock().unwrap().len() == 2);
@@ -1658,7 +1654,8 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
     })
     .unwrap();
     settle(cx);
-    // The destination is typed in the To tile.
+    // The destination is typed in the Target tile, after a click.
+    click(cx, handle, &format!("dest-edit-{draft}"));
     type_into(cx, handle, field_id(Field::Dest), dest);
     assert!(!shown(cx, handle, "draft-missing"));
     click(cx, handle, "new-copy-start");
@@ -1876,4 +1873,81 @@ async fn an_outbound_copy_shows_and_stops(cx: &mut TestAppContext) {
     .unwrap();
     wait_until(cx, "the stop", |_| !agent.stops.lock().unwrap().is_empty());
     assert_eq!(*agent.stops.lock().unwrap(), [9]);
+}
+
+/// The New transfer card: This PC | Device on each tile (a device on one
+/// side sends the other back to this PC), a path pasted with Ctrl+V as the
+/// target, Move turning on read back, and the target never inside the
+/// source.
+#[gpui_kit::test]
+async fn the_composer_tiles_and_options_follow_their_rules(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "composer", RecentPeers::default()).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let src = if cfg!(windows) {
+        r"C:\scans\reel1"
+    } else {
+        "/scans/reel1"
+    };
+    let dest = if cfg!(windows) {
+        r"D:\ingest"
+    } else {
+        "/ingest"
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.copy_here(vec![src.into()], window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    let values = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            view.read(cx)
+                .drafts()
+                .iter()
+                .find(|d| d.id == draft)
+                .unwrap()
+                .values
+                .clone()
+        })
+    };
+    // Target on a device, then Source on a device: Target goes back to
+    // this PC (nothing was picked there).
+    click(cx, handle, &format!("target-device-{draft}"));
+    click(cx, handle, &format!("source-device-{draft}"));
+    assert!(!values(cx).local, "the source is a device");
+    assert!(shown(cx, handle, &format!("target-here-{draft}")));
+    click(cx, handle, &format!("source-here-{draft}"));
+    assert!(values(cx).local);
+
+    // A path on the clipboard: Ctrl+V makes it the target.
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(dest.into())));
+    press(
+        cx,
+        handle,
+        if cfg!(target_os = "macos") {
+            "cmd-v"
+        } else {
+            "ctrl-v"
+        },
+    );
+    assert_eq!(values(cx).get(Field::Dest), dest);
+
+    // Move turns on read back.
+    click(cx, handle, &format!("opt-move-{draft}"));
+    let v = values(cx);
+    assert!(v.move_sources && v.verify);
+
+    // A target inside the source is refused.
+    let inside = if cfg!(windows) {
+        r"C:\scans\reel1\sub"
+    } else {
+        "/scans/reel1/sub"
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_target_folder(draft, inside.into(), window, cx)
+        });
+    })
+    .unwrap();
+    assert_eq!(values(cx).get(Field::Dest), dest, "unchanged");
 }
