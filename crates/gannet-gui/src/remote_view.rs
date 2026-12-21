@@ -47,7 +47,7 @@ const PAIR_VERSION: u32 = 7;
 pub enum RemoteEvent {
     /// Open New copy on this sender (`host:port`), browsing its exports.
     CopyFrom(String),
-    /// Open Settings (Manage exports…).
+    /// Open Settings at Network.
     OpenSettings,
 }
 
@@ -434,7 +434,32 @@ pub struct RemoteView {
     settings: Option<gannet_api::v1::AgentSettings>,
     saving_receive: bool,
     receive_error: Option<String>,
+    /// This PC's name or an export's name being typed, in `edit_input`.
+    editing: Option<Editing>,
+    edit_input: Entity<InputState>,
+    name_error: Option<String>,
+    /// Why the last change to the exports did not take, or what it needs.
+    exports_note: Option<String>,
     _address: Subscription,
+    _edit: Subscription,
+}
+
+/// A change to one export.
+pub type ExportChange = Box<dyn FnOnce(&mut gannet_api::v1::Export)>;
+
+/// What `edit_input` renames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Editing {
+    Name,
+    Export(usize),
+}
+
+/// Where a settings change's answer is shown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SaveSlot {
+    Receive,
+    Name,
+    Exports,
 }
 
 impl std::fmt::Debug for RemoteView {
@@ -462,8 +487,30 @@ impl RemoteView {
                 _ => {}
             },
         );
+        let edit_input = cx.new(|cx| InputState::new(window, cx));
+        let edit_sub = cx.subscribe_in(
+            &edit_input,
+            window,
+            |this: &mut Self, _, event: &InputEvent, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.commit_edit(window, cx),
+                InputEvent::Blur => {
+                    this.editing = None;
+                    cx.notify();
+                }
+                InputEvent::Change => {
+                    this.name_error = None;
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
         Self {
             link,
+            editing: None,
+            edit_input,
+            name_error: None,
+            exports_note: None,
+            _edit: edit_sub,
             info: None,
             devices: None,
             drops: None,
@@ -508,29 +555,220 @@ impl RemoteView {
     /// Save a change to where received transfers go.
     fn save_receive(
         &mut self,
-        change: impl FnOnce(&mut gannet_api::v1::AgentSettings),
+        change: impl FnOnce(&mut gannet_api::v1::AgentSettings) + 'static,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(mut settings) = self.settings.clone() else {
-            return;
-        };
-        change(&mut settings);
+        self.save_settings(SaveSlot::Receive, change, window, cx);
+    }
+
+    /// Change the agent's settings file: read it fresh (Settings may have
+    /// saved since), apply `change`, save; the answer shows at `slot`.
+    fn save_settings(
+        &mut self,
+        slot: SaveSlot,
+        change: impl FnOnce(&mut gannet_api::v1::AgentSettings) + 'static,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.saving_receive = true;
-        self.receive_error = None;
+        self.set_note(slot, None);
         cx.notify();
-        let answer = self.link.update_settings(settings.clone());
+        let (fresh, link) = (self.link.settings(), self.link.clone());
         cx.spawn_in(window, async move |this, cx| {
-            let result = answer.await;
+            let result = async {
+                let mut settings = fresh
+                    .await
+                    .map_err(|_| "the agent did not answer".to_owned())??;
+                change(&mut settings);
+                let saved = link
+                    .update_settings(settings.clone())
+                    .await
+                    .map_err(|_| "the agent did not answer".to_owned())?
+                    .map_err(|e| e.message)?;
+                Ok::<_, String>((
+                    saved.settings.unwrap_or(settings),
+                    saved.restart_needed,
+                    saved.message,
+                ))
+            }
+            .await;
             let _ = this.update(cx, |this, cx| {
                 this.saving_receive = false;
                 match result {
-                    Ok(Ok(_)) => this.settings = Some(settings),
-                    Ok(Err(e)) => this.receive_error = Some(e.message),
-                    Err(_) => this.receive_error = Some("the agent did not answer".into()),
+                    Ok((settings, restart, message)) => {
+                        this.settings = Some(settings);
+                        this.editing = None;
+                        if restart {
+                            this.set_note(slot, Some(format!("Saved. {message}")));
+                        }
+                    }
+                    Err(e) => this.set_note(slot, Some(format!("Couldn't change this: {e}."))),
                 }
                 cx.notify();
             });
+        })
+        .detach();
+    }
+
+    fn set_note(&mut self, slot: SaveSlot, note: Option<String>) {
+        match slot {
+            SaveSlot::Receive => self.receive_error = note,
+            SaveSlot::Name => self.name_error = note,
+            SaveSlot::Exports => self.exports_note = note,
+        }
+    }
+
+    /// Start typing a new name for this PC or an export.
+    pub fn start_edit(&mut self, what: Editing, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let current = match what {
+            Editing::Name => self.settings.as_ref().map(|s| s.device_name.clone()),
+            Editing::Export(ix) => self
+                .settings
+                .as_ref()
+                .and_then(|s| s.exports.get(ix))
+                .map(|e| e.name.clone()),
+        };
+        let Some(current) = current else {
+            return;
+        };
+        let placeholder = match (what, self.info.as_ref()) {
+            (Editing::Name, Some(i)) => i.device_words.clone(),
+            _ => "Name".to_owned(),
+        };
+        self.edit_input.update(cx, |i, cx| {
+            i.set_placeholder(placeholder, window, cx);
+            i.set_value(current, window, cx);
+            i.focus(window, cx);
+        });
+        self.name_error = None;
+        self.editing = Some(what);
+        cx.notify();
+    }
+
+    /// Save what was typed.
+    fn commit_edit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(what) = self.editing else {
+            return;
+        };
+        let text = self.edit_input.read(cx).value().trim().to_owned();
+        match what {
+            Editing::Name => {
+                self.save_settings(SaveSlot::Name, move |s| s.device_name = text, window, cx);
+            }
+            Editing::Export(ix) => self.save_settings(
+                SaveSlot::Exports,
+                move |s| {
+                    if let Some(e) = s.exports.get_mut(ix) {
+                        e.name = text;
+                    }
+                },
+                window,
+                cx,
+            ),
+        }
+    }
+
+    /// The exports in the settings file, once read.
+    pub fn exports(&self) -> Option<&[gannet_api::v1::Export]> {
+        self.settings.as_ref().map(|s| s.exports.as_slice())
+    }
+
+    /// Share another folder: ask for it; it is named after the folder and
+    /// shown to trusted PCs only.
+    fn add_export(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Export".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = answer.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let path = dir.to_string_lossy().into_owned();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.add_export_at(path, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Export the folder at `path`, named after it (made unique).
+    pub fn add_export_at(&mut self, path: String, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.save_settings(
+            SaveSlot::Exports,
+            move |s| {
+                let base = crate::settings_model::folder_name(&path);
+                let base = if base.is_empty() {
+                    "export".to_owned()
+                } else {
+                    base
+                };
+                let mut name = base.clone();
+                let mut n = 2;
+                while s.exports.iter().any(|e| e.name.eq_ignore_ascii_case(&name)) {
+                    name = format!("{base} {n}");
+                    n += 1;
+                }
+                s.exports.push(gannet_api::v1::Export {
+                    name,
+                    path,
+                    audience: gannet_api::v1::ExportAudience::ExportTrusted as i32,
+                    devices: Vec::new(),
+                });
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Change export `ix` with `change` (its folder, who sees it), or
+    /// remove it (`None`).
+    pub fn change_export(
+        &mut self,
+        ix: usize,
+        change: Option<ExportChange>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.save_settings(
+            SaveSlot::Exports,
+            move |s| match change {
+                Some(f) => {
+                    if let Some(e) = s.exports.get_mut(ix) {
+                        f(e);
+                    }
+                }
+                None if ix < s.exports.len() => {
+                    s.exports.remove(ix);
+                }
+                None => {}
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Point export `ix` at another folder.
+    fn browse_export(&mut self, ix: usize, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let answer = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Export".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = answer.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let path = dir.to_string_lossy().into_owned();
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.change_export(ix, Some(Box::new(move |e| e.path = path)), window, cx);
+                });
+            }
         })
         .detach();
     }
@@ -932,8 +1170,8 @@ impl RemoteView {
             .unwrap_or_else(|| ("This PC".to_owned(), String::new()));
         let help = if visible && (listen.starts_with("127.") || listen.starts_with("[::1]")) {
             format!(
-                "Only programs on this PC can reach it (listening on {listen}); set a network \
-                 address in Settings for other PCs."
+                "Only programs on this PC can reach it (listening on {listen}). Let other PCs \
+                 reach it in Settings, under Network."
             )
         } else if visible {
             format!("Other PCs find this one and can copy from its exports. Listening on {listen}.")
@@ -958,7 +1196,51 @@ impl RemoteView {
                             .text_color(theme.muted_foreground)
                             .child("This PC on the network"),
                     )
-                    .child(div().text_lg().font_semibold().child(name))
+                    .child(if self.editing == Some(Editing::Name) {
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                Input::new(&self.edit_input)
+                                    .id("this-pc-name-input")
+                                    .small(),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Enter saves. Leave it empty to use its two words."),
+                            )
+                            .into_any_element()
+                    } else {
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_lg()
+                                    .font_semibold()
+                                    .child(name),
+                            )
+                            .when(self.settings.is_some(), |this| {
+                                this.child(
+                                    Button::new("this-pc-rename")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Rename")
+                                        .tooltip("The name other PCs see for this one")
+                                        .disabled(self.saving_receive)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.start_edit(Editing::Name, window, cx);
+                                        })),
+                                )
+                            })
+                            .into_any_element()
+                    })
+                    .when_some(self.name_error.clone(), |this, e| {
+                        this.child(field_error("this-pc-name-error", e, cx))
+                    })
                     .when(!under.is_empty(), |this| {
                         this.child(
                             div()
@@ -1297,20 +1579,35 @@ impl RemoteView {
 }
 
 impl RemoteView {
-    /// What this PC shares, and the way to change it.
+    /// What this PC shares: add a folder, rename one, point it elsewhere,
+    /// choose who sees it, stop sharing it. Each change saves at once.
     fn render_exports(&self, cx: &Context<'_, Self>) -> impl IntoElement {
         use gannet_api::v1::ExportAudience;
         let theme = cx.theme();
-        let exports = self
+        let in_effect = self
             .info
             .as_ref()
             .map(|i| i.exports.clone())
             .unwrap_or_default();
+        // The file's exports once read; until then, those in effect.
+        let editable = self.settings.is_some();
+        let exports = self
+            .exports()
+            .map(<[_]>::to_vec)
+            .unwrap_or_else(|| in_effect.clone());
+        // Exports given on the agent's command line apply this run instead.
+        let from_cli = editable
+            && !in_effect.is_empty()
+            && in_effect
+                .iter()
+                .map(|e| &e.name)
+                .ne(exports.iter().map(|e| &e.name));
         let audience = |a: i32| match ExportAudience::try_from(a) {
-            Ok(ExportAudience::ExportTrusted) => "Trusted PCs",
+            Ok(ExportAudience::ExportAnyone) => "Everyone",
             Ok(ExportAudience::ExportDevices) => "Chosen PCs",
-            _ => "Everyone",
+            _ => "Trusted PCs",
         };
+        let view = cx.entity().downgrade();
         v_flex()
             .id("this-pc-exports")
             .gap_2()
@@ -1319,44 +1616,162 @@ impl RemoteView {
             .border_1()
             .border_color(theme.border)
             .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("Exports ({})", exports.len())),
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(format!("Exports ({})", exports.len())),
+                    )
+                    .child(
+                        Button::new("add-export")
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Plus)
+                            .label("Add folder…")
+                            .disabled(!editable || self.saving_receive)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_export(window, cx)),
+                            ),
+                    ),
             )
             .when(exports.is_empty(), |this| {
                 this.child(
                     div()
                         .text_sm()
                         .text_color(theme.muted_foreground)
-                        .child("No folders shared."),
+                        .child("No folders shared. Other PCs can still send to this one."),
                 )
             })
-            .children(exports.into_iter().map(|e| {
-                h_flex()
-                    .gap_2()
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().font_semibold().truncate().child(e.name))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(e.path),
+            .children(exports.into_iter().enumerate().map(|(ix, e)| {
+                let current = e.audience;
+                let (who_view, menu_view) = (view.clone(), view.clone());
+                let row = h_flex()
+                    .id(SharedString::from(format!("export-row-{ix}")))
+                    .gap_2();
+                if self.editing == Some(Editing::Export(ix)) {
+                    return row
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&self.edit_input)
+                                    .id(SharedString::from(format!("export-name-input-{ix}")))
+                                    .small(),
                             ),
-                    )
-                    .child(Tag::secondary().small().child(audience(e.audience)))
+                        )
+                        .into_any_element();
+                }
+                row.child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .truncate()
+                                .child(e.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .truncate()
+                                .child(e.path.clone()),
+                        ),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("export-who-{ix}")))
+                        .xsmall()
+                        .outline()
+                        .label(audience(current))
+                        .tooltip("Who may see and copy this folder")
+                        .disabled(!editable || self.saving_receive)
+                        .dropdown_menu(move |menu, _, _| {
+                            let pick = |a: ExportAudience| {
+                                let view = who_view.clone();
+                                move |_: &gpui_kit::ClickEvent,
+                                      window: &mut Window,
+                                      cx: &mut gpui_kit::App| {
+                                    let _ = view.update(cx, |this, cx| {
+                                        this.change_export(
+                                            ix,
+                                            Some(Box::new(move |e| e.audience = a as i32)),
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            };
+                            let anyone = current == ExportAudience::ExportAnyone as i32;
+                            menu.item(
+                                PopupMenuItem::new("Everyone on the network")
+                                    .checked(anyone)
+                                    .on_click(pick(ExportAudience::ExportAnyone)),
+                            )
+                            .item(
+                                PopupMenuItem::new("Trusted PCs only")
+                                    .checked(!anyone)
+                                    .on_click(pick(ExportAudience::ExportTrusted)),
+                            )
+                        }),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("export-more-{ix}")))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Ellipsis)
+                        .tooltip("More")
+                        .disabled(!editable || self.saving_receive)
+                        .dropdown_menu(move |menu, _, _| {
+                            let (a, b, c) =
+                                (menu_view.clone(), menu_view.clone(), menu_view.clone());
+                            menu.item(PopupMenuItem::new("Rename").on_click(
+                                move |_, window, cx| {
+                                    let _ = a.update(cx, |this, cx| {
+                                        this.start_edit(Editing::Export(ix), window, cx);
+                                    });
+                                },
+                            ))
+                            .item(PopupMenuItem::new("Change folder…").on_click(
+                                move |_, window, cx| {
+                                    let _ =
+                                        b.update(cx, |this, cx| this.browse_export(ix, window, cx));
+                                },
+                            ))
+                            .separator()
+                            .item(
+                                PopupMenuItem::new("Stop sharing").danger().on_click(
+                                    move |_, window, cx| {
+                                        let _ = c.update(cx, |this, cx| {
+                                            this.change_export(ix, None, window, cx);
+                                        });
+                                    },
+                                ),
+                            )
+                        }),
+                )
+                .into_any_element()
             }))
-            .child(
-                Button::new("manage-exports")
-                    .small()
-                    .outline()
-                    .label("Manage exports…")
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(RemoteEvent::OpenSettings))),
-            )
+            .when(from_cli, |this| {
+                this.child(
+                    div()
+                        .text_xs()
+                        .text_color(crate::palette::semantic(cx).attention)
+                        .child(format!(
+                            "This run shares {} instead, as given on the agent's command line.",
+                            in_effect
+                                .iter()
+                                .map(|e| e.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )),
+                )
+            })
+            .when_some(self.exports_note.clone(), |this, note| {
+                this.child(field_error("exports-note", note, cx))
+            })
     }
 }
 

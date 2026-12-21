@@ -259,7 +259,7 @@ impl JobsView {
                         .update(cx, |form, cx| form.browse_peer(peer, window, cx));
                 }
                 crate::remote_view::RemoteEvent::OpenSettings => {
-                    settings_view::open(&this.settings, window, cx);
+                    settings_view::open_network(&this.settings, window, cx);
                 }
             },
         );

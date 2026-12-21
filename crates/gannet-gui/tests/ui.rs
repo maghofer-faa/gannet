@@ -19,7 +19,7 @@ use gannet_gui::jobs_view::JobsView;
 use gannet_gui::model::Connection;
 use gannet_gui::new_copy::field_id;
 use gannet_gui::recent::RecentPeers;
-use gannet_gui::settings_model::{ExportRow, SaveError};
+use gannet_gui::settings_model::SaveError;
 use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, SharedString, TestAppContext,
@@ -53,6 +53,7 @@ struct FakeAgent {
 
 /// What the fake agent says about a second export.
 const NOT_A_FOLDER: &str = "export scans: /scans is not a folder";
+const NO_SUCH_ACCOUNT: &str = "allowed_users[1]: no such account";
 /// Why the fake agent's accepted save needs a restart.
 const LISTEN_LATER: &str = "Listening on 0.0.0.0:7701 starts after a restart (now none).";
 
@@ -285,6 +286,9 @@ impl Agent for FakeAgent {
         self.saved.lock().unwrap().push(r.clone());
         if r.exports.len() > 1 {
             return Err(SettingField::Export(1).refuse(NOT_A_FOLDER));
+        }
+        if r.allowed_users.len() > 1 {
+            return Err(SettingField::AllowedUser(1).refuse(NO_SUCH_ACCOUNT));
         }
         Ok(Response::new(UpdateSettingsResponse {
             exports_in_effect: r.exports.clone(),
@@ -1141,32 +1145,27 @@ async fn settings_edits_are_saved_and_refusals_and_restarts_shown(cx: &mut TestA
     cx.read(|cx| {
         let v = panel.read(cx).values(cx);
         assert_eq!(v.listen, "");
-        assert_eq!(
-            v.exports,
-            [ExportRow {
-                name: "reel".into(),
-                path: "/reel".into(),
-                ..Default::default()
-            }]
-        );
         assert!(v.allowed_users.is_empty());
-        assert_eq!(v.device_name, "");
+        assert!(!panel.read(cx).has_unsaved_changes(cx));
     });
-    // This PC's name is offered first; nothing is changed yet.
-    assert!(shown(cx, handle, "settings-device-name"));
-    cx.read(|cx| assert!(!panel.read(cx).has_unsaved_changes(cx)));
+    // The name, received files and exports are in Devices & Exports; the
+    // listen address is folded behind its summary.
+    assert!(!shown(cx, handle, "settings-device-name"));
+    assert!(!shown(cx, handle, "settings-add-export"));
+    assert!(!shown(cx, handle, "settings-listen"));
+    assert!(shown(cx, handle, "settings-listen-summary"));
+    click(cx, handle, "settings-network-change");
 
-    // Rename the export, add one, add an account, start listening.
-    type_into(cx, handle, "settings-export-name-0".into(), "2");
-    click(cx, handle, "settings-add-export");
-    type_into(cx, handle, "settings-export-name-1".into(), "scans");
-    type_into(cx, handle, "settings-export-path-1".into(), "/scans");
+    // Add two accounts and start listening.
     click(cx, handle, "settings-add-user");
     type_into(cx, handle, "settings-user-0".into(), r"OFFICE\anna");
+    click(cx, handle, "settings-add-user");
+    type_into(cx, handle, "settings-user-1".into(), "nobody");
     type_into(cx, handle, "settings-listen".into(), "0.0.0.0:7701");
     cx.read(|cx| assert!(panel.read(cx).has_unsaved_changes(cx), "the footer says so"));
 
-    // Save sends exactly that; the refusal shows under the second export.
+    // Save sends that, and the exports as read; the refusal shows under
+    // the second account.
     click(cx, handle, "settings-save");
     wait_until(cx, "the first save", |cx| {
         !agent.saved.lock().unwrap().is_empty() && cx.read(|cx| !panel.read(cx).is_saving())
@@ -1180,8 +1179,8 @@ async fn settings_edits_are_saved_and_refusals_and_restarts_shown(cx: &mut TestA
         agent.saved.lock().unwrap()[0],
         AgentSettings {
             listen: "0.0.0.0:7701".into(),
-            exports: vec![export("reel2", "/reel"), export("scans", "/scans")],
-            allowed_users: vec![r"OFFICE\anna".into()],
+            exports: vec![export("reel", "/reel")],
+            allowed_users: vec![r"OFFICE\anna".into(), "nobody".into()],
             ..Default::default()
         }
     );
@@ -1189,29 +1188,23 @@ async fn settings_edits_are_saved_and_refusals_and_restarts_shown(cx: &mut TestA
         assert_eq!(
             panel.read(cx).error(),
             Some(&SaveError {
-                field: Some(SettingField::Export(1)),
-                message: NOT_A_FOLDER.into(),
+                field: Some(SettingField::AllowedUser(1)),
+                message: NO_SUCH_ACCOUNT.into(),
             })
         );
-        assert!(panel.read(cx).saved().is_none());
     });
-    assert!(shown(cx, handle, "settings-export-error-1"));
-    assert!(!shown(cx, handle, "settings-export-error-0"));
+    assert!(shown(cx, handle, "settings-user-error-1"));
+    assert!(!shown(cx, handle, "settings-user-error-0"));
     assert!(!shown(cx, handle, "settings-restart"));
 
-    // Remove that export and save again: the agent takes it, and the sheet
-    // says how to restart the service for the listen change.
-    click(cx, handle, "settings-export-remove-1");
-    assert!(!shown(cx, handle, "settings-export-error-1"));
-    cx.read(|cx| assert!(panel.read(cx).error().is_none()));
+    // Remove that account and save again: the agent takes it, and the
+    // sheet says how to restart the service for the listen change.
+    click(cx, handle, "settings-user-remove-1");
+    assert!(!shown(cx, handle, "settings-user-error-1"));
     click(cx, handle, "settings-save");
     wait_until(cx, "the second save", |cx| {
         agent.saved.lock().unwrap().len() == 2 && cx.read(|cx| panel.read(cx).saved().is_some())
     });
-    assert_eq!(
-        agent.saved.lock().unwrap()[1].exports,
-        [export("reel2", "/reel")]
-    );
     let note = cx
         .read(|cx| panel.read(cx).restart_note())
         .expect("a restart note");
@@ -1222,6 +1215,75 @@ async fn settings_edits_are_saved_and_refusals_and_restarts_shown(cx: &mut TestA
     );
     assert!(shown(cx, handle, "settings-restart"));
     assert!(shown(cx, handle, "settings-save"), "the sheet stays open");
+}
+
+#[gpui_kit::test]
+async fn this_pc_is_renamed_and_its_exports_changed_in_place(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "exports", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let remote = cx.read(|cx| view.read(cx).remote_view().clone());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = window
+            .find_by_label("Devices & Exports (1)")
+            .bounds()
+            .center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    wait_until(cx, "the settings", |cx| {
+        cx.read(|cx| remote.read(cx).exports().is_some())
+    });
+    // Rename this PC on its card: Enter saves.
+    click(cx, handle, "this-pc-rename");
+    type_into(cx, handle, "this-pc-name-input".into(), "Scan desk");
+    press(cx, handle, "enter");
+    wait_until(cx, "the name saved", |_| {
+        !agent.saved.lock().unwrap().is_empty()
+    });
+    assert_eq!(agent.saved.lock().unwrap()[0].device_name, "Scan desk");
+    assert_eq!(
+        agent.saved.lock().unwrap()[0].exports.len(),
+        1,
+        "the rest kept"
+    );
+
+    // Sharing another folder adds it, named after the folder, for trusted
+    // PCs; the agent's refusal shows on the card.
+    cx.update_window(handle, |_, window, cx| {
+        remote.update(cx, |r, cx| {
+            r.add_export_at("/data/scans".into(), window, cx)
+        });
+    })
+    .unwrap();
+    wait_until(cx, "the export sent", |_| {
+        agent.saved.lock().unwrap().len() == 2
+    });
+    let sent = agent.saved.lock().unwrap()[1].exports.clone();
+    assert_eq!(
+        (
+            sent[1].name.as_str(),
+            sent[1].path.as_str(),
+            sent[1].audience
+        ),
+        (
+            "scans",
+            "/data/scans",
+            gannet_api::v1::ExportAudience::ExportTrusted as i32
+        )
+    );
+    wait_until(cx, "the refusal", |cx| shown(cx, handle, "exports-note"));
+
+    // Stop sharing the first one.
+    cx.update_window(handle, |_, window, cx| {
+        remote.update(cx, |r, cx| r.change_export(0, None, window, cx));
+    })
+    .unwrap();
+    wait_until(cx, "the removal", |_| {
+        agent.saved.lock().unwrap().len() == 3
+    });
+    assert!(agent.saved.lock().unwrap()[2].exports.is_empty());
 }
 
 #[gpui_kit::test]

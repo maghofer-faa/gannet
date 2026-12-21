@@ -2131,7 +2131,7 @@ impl JobsView {
                     .label("Network settings…")
                     .on_click(cx.listener(|this, _, window, cx| {
                         cx.stop_propagation();
-                        crate::settings_view::open(&this.settings, window, cx);
+                        crate::settings_view::open_network(&this.settings, window, cx);
                     }))
                     .into_any_element(),
             )
