@@ -673,32 +673,6 @@ impl RemoteView {
         }
     }
 
-    /// Ask for files or a folder, then send them to the PC of `row`.
-    fn pick_and_send(
-        &mut self,
-        row: DeviceRow,
-        folder: bool,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: !folder,
-            directories: folder,
-            multiple: true,
-            prompt: Some(format!("Send to {}", row.name).into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = answer.await
-                && !paths.is_empty()
-            {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.send_paths(&row, paths, window, cx);
-                });
-            }
-        })
-        .detach();
-    }
-
     /// Run a drop command; `key` marks the button busy meanwhile.
     fn drop_command(
         &mut self,
@@ -1029,7 +1003,6 @@ impl RemoteView {
         let (trusted, nearby): (Vec<DeviceRow>, Vec<DeviceRow>) =
             self.rows().into_iter().partition(|r| r.trusted);
         let visible = self.is_visible();
-        let view = cx.entity().downgrade();
         let discovery_error = self
             .devices
             .as_ref()
@@ -1060,15 +1033,11 @@ impl RemoteView {
                      choose for each whether to accept what it sends without asking.",
                     cx,
                 ))
-                .children(
-                    trusted
-                        .into_iter()
-                        .map(|r| self.render_row(r, visible, &view, cx)),
-                )
+                .children(trusted.into_iter().map(|r| self.render_row(r, visible, cx)))
             })
             .child(div().pt_2().child(section_title(
                 "Nearby devices",
-                "Send a file or folder with Send…, or drop it onto a PC.",
+                "Send to one with New transfer, or drop files onto it here.",
                 cx,
             )))
             .when(nearby.is_empty(), |this| {
@@ -1080,11 +1049,7 @@ impl RemoteView {
                         .child(empty),
                 )
             })
-            .children(
-                nearby
-                    .into_iter()
-                    .map(|r| self.render_row(r, visible, &view, cx)),
-            )
+            .children(nearby.into_iter().map(|r| self.render_row(r, visible, cx)))
             .child(
                 v_flex()
                     .gap_1()
@@ -1130,7 +1095,6 @@ impl RemoteView {
         &self,
         r: DeviceRow,
         visible: bool,
-        view: &gpui_kit::WeakEntity<Self>,
         cx: &Context<'_, Self>,
     ) -> gpui_kit::AnyElement {
         let theme = cx.theme();
@@ -1141,34 +1105,6 @@ impl RemoteView {
             r.cannot_send
         };
         let dropped = r.clone();
-        let send = {
-            let view = view.clone();
-            let row = r.clone();
-            Button::new(SharedString::from(format!("send-{}", r.key)))
-                .small()
-                .outline()
-                .label("Send…")
-                .disabled(why_not.is_some())
-                .when_some(why_not, |b, why| b.tooltip(why))
-                .dropdown_menu(move |menu, _, _| {
-                    let (file_view, folder_view) = (view.clone(), view.clone());
-                    let (file_row, folder_row) = (row.clone(), row.clone());
-                    menu.item(PopupMenuItem::new("Files…").on_click(move |_, window, cx| {
-                        let row = file_row.clone();
-                        let _ = file_view.update(cx, |v, cx| {
-                            v.pick_and_send(row, false, window, cx);
-                        });
-                    }))
-                    .item(
-                        PopupMenuItem::new("Folder…").on_click(move |_, window, cx| {
-                            let row = folder_row.clone();
-                            let _ = folder_view.update(cx, |v, cx| {
-                                v.pick_and_send(row, true, window, cx);
-                            });
-                        }),
-                    )
-                })
-        };
         h_flex()
             .id(SharedString::from(format!("device-{}", r.key)))
             .when(why_not.is_none(), |row| {
@@ -1228,7 +1164,6 @@ impl RemoteView {
                     .text_color(theme.muted_foreground)
                     .child(r.addresses.clone()),
             )
-            .child(send)
             .when(r.can_pair, |this| {
                 let row = r.clone();
                 let busy = self.busy.contains(&format!("pair-{}", r.key))
@@ -1698,82 +1633,12 @@ impl RemoteView {
                 .into_any_element(),
         )
     }
-
-    /// What this PC sent and how it went.
-    fn render_sent(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
-        let rows = self.sent();
-        if rows.is_empty() {
-            return None;
-        }
-        let theme = cx.theme();
-        Some(
-            v_flex()
-                .gap_2()
-                .child(div().text_sm().font_semibold().child("Sent from this PC"))
-                .children(rows.into_iter().map(|r| {
-                    let busy = self.busy.contains(&format!("unsend-{}", r.token));
-                    let token = r.token.clone();
-                    let what = r.what.clone();
-                    h_flex()
-                        .id(SharedString::from(format!("sent-{}", r.token)))
-                        .gap_3()
-                        .px_3()
-                        .py_2()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.border)
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_0p5()
-                                .child(
-                                    div()
-                                        .text_sm()
-                                        .truncate()
-                                        .child(format!("{} to {}", r.what, r.to)),
-                                )
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(if r.bad {
-                                            theme.danger
-                                        } else {
-                                            theme.muted_foreground
-                                        })
-                                        .truncate()
-                                        .child(r.state.clone()),
-                                ),
-                        )
-                        .when(r.live, |this| {
-                            this.child(
-                                Button::new(SharedString::from(format!("unsend-{}", r.token)))
-                                    .small()
-                                    .ghost()
-                                    .label("Take back")
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.drop_command(
-                                            format!("unsend-{token}"),
-                                            DropCommand::Cancel(token.clone()),
-                                            format!("take back {what}"),
-                                            window,
-                                            cx,
-                                        );
-                                    })),
-                            )
-                        })
-                }))
-                .into_any_element(),
-        )
-    }
 }
 
 impl Render for RemoteView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let pairings = self.render_pairings(cx);
         let offers = self.render_offers(cx);
-        let sent = self.render_sent(cx);
         h_flex()
             .id("remote")
             .size_full()
@@ -1799,8 +1664,7 @@ impl Render for RemoteView {
                     })
                     .children(pairings)
                     .children(offers)
-                    .child(self.render_devices(cx))
-                    .children(sent),
+                    .child(self.render_devices(cx)),
             )
     }
 }

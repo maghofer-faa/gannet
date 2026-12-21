@@ -3,7 +3,7 @@
 //! files in flight; a draft is set up in its card; a job that needs a
 //! decision offers the decisions; ended jobs keep to one line.
 
-use gannet_api::v1::{ConflictPolicy, JobStatus};
+use gannet_api::v1::{ConflictPolicy, DropState, JobStatus, SentDrop};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -33,6 +33,79 @@ pub struct Card {
     pub job: Option<JobStatus>,
     pub pace: Option<Pace>,
     pub draft: Option<FormValues>,
+    /// Something this PC sent to another device.
+    pub sent: Option<SentDrop>,
+}
+
+/// Card ids of what this PC sent: above job ids, below drafts.
+const SENT_BASE: u64 = 1 << 61;
+
+/// Whether card `id` is something this PC sent.
+pub fn is_sent(id: u64) -> bool {
+    (SENT_BASE..crate::drafts::DRAFT_BASE).contains(&id)
+}
+
+/// A card for `d`, sent to another device: its row (the state it is in,
+/// for the filters) and the drop itself.
+pub fn sent_card(d: &SentDrop) -> Card {
+    // A stable id from the drop's token (FNV-1a).
+    let hash = d.token.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    let id = SENT_BASE | (hash & (SENT_BASE - 1));
+    let state = DropState::try_from(d.state).unwrap_or(DropState::Unspecified);
+    let (status, word) = match state {
+        DropState::DropPreparing => (RowStatus::Queued, "Preparing"),
+        DropState::DropOffered => (RowStatus::Queued, "Waiting for them to accept"),
+        DropState::DropCopying => (RowStatus::Running, "They are copying it"),
+        DropState::DropDone => (RowStatus::Done, "Delivered"),
+        DropState::DropDeclined => (RowStatus::Cancelled, "Declined"),
+        DropState::DropCancelled => (RowStatus::Cancelled, "Taken back"),
+        DropState::DropExpired => (RowStatus::Cancelled, "Not taken within a day"),
+        DropState::DropFailed | DropState::Unspecified => (RowStatus::Failed, "Not sent"),
+    };
+    let what = if d.files == 0 {
+        String::new()
+    } else {
+        format!(
+            "{} file{} · {}",
+            crate::model::thousands(d.files),
+            if d.files == 1 { "" } else { "s" },
+            human_bytes(d.bytes)
+        )
+    };
+    let row = JobRow {
+        id,
+        status,
+        state: word,
+        running: matches!(
+            state,
+            DropState::DropPreparing | DropState::DropOffered | DropState::DropCopying
+        ),
+        resumable: false,
+        can_copy_again: false,
+        cancelling: false,
+        from: "This PC".into(),
+        source: d.item.clone(),
+        dest: d.device_name.clone(),
+        dest_short: d.device_name.clone(),
+        files: what.clone(),
+        bytes: String::new(),
+        percent: 0.0,
+        show_bar: false,
+        progress: what,
+        progress_detail: d.path.clone(),
+        speed: String::new(),
+        streams: String::new(),
+        error: d.detail.clone(),
+    };
+    Card {
+        row,
+        job: None,
+        pace: None,
+        draft: None,
+        sent: Some(d.clone()),
+    }
 }
 
 impl Card {
@@ -77,6 +150,7 @@ impl JobsView {
         };
         let draft = row.status == RowStatus::Draft;
         let body = match row.status {
+            _ if card.sent.is_some() => self.sent_body(card, cx),
             RowStatus::Draft => self.draft_body(card, cx),
             RowStatus::Running | RowStatus::Cancelling => self.running_body(card, cx),
             RowStatus::NeedsDecision => self.decision_body(card, cx),
@@ -190,6 +264,156 @@ impl JobsView {
             // Clicks inside the open card are for what is in it.
             .on_click(|_, _, cx| cx.stop_propagation())
             .into_any_element()
+    }
+
+    /// Something this PC sent: to whom, where it stands, and Take back
+    /// while the other PC has not taken it.
+    fn sent_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
+        let theme = cx.theme();
+        let row = &card.row;
+        let Some(d) = card.sent.clone() else {
+            return div().into_any_element();
+        };
+        let state = DropState::try_from(d.state).unwrap_or(DropState::Unspecified);
+        let badge = match state {
+            DropState::DropDone => Badge::Success,
+            DropState::DropFailed => Badge::Danger,
+            DropState::DropCopying | DropState::DropOffered | DropState::DropPreparing => {
+                Badge::Primary
+            }
+            _ => Badge::Muted,
+        };
+        let mut facts = vec![format!("to {}", d.device_name)];
+        if !row.progress.is_empty() {
+            facts.push(row.progress.clone());
+        }
+        if !d.detail.is_empty() {
+            facts.push(d.detail.clone());
+        }
+        let can_take_back = matches!(state, DropState::DropPreparing | DropState::DropOffered);
+        let (link, token, id) = (self.link.clone(), d.token.clone(), row.id);
+        h_flex()
+            .px_4()
+            .py_2()
+            .gap_3()
+            .child(
+                div()
+                    .flex_none()
+                    .size_8()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.success.opacity(0.12))
+                    .text_color(theme.success)
+                    .child("↑"),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(280.))
+                    .truncate()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(d.item.clone()),
+            )
+            .child(badge_el(
+                id,
+                "↑ Outbound".into(),
+                "Outbound",
+                Badge::Success,
+                cx,
+            ))
+            .child(
+                div()
+                    .id(SharedString::from(format!("sent-state-{id}")))
+                    .test_support()
+                    .aria_label(row.state)
+                    .child(badge_el(id, row.state.to_owned(), row.state, badge, cx)),
+            )
+            .child(
+                div()
+                    .id(("sent-facts", id))
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child(facts.join(" · "))
+                    .tooltip({
+                        let full = SharedString::from(d.path.clone());
+                        move |window, cx| Tooltip::new(full.clone()).build(window, cx)
+                    }),
+            )
+            .when(can_take_back, |this| {
+                this.child(
+                    Button::new(SharedString::from(format!("take-back-{id}")))
+                        .small()
+                        .ghost()
+                        .label("Take back")
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            drop(link.drop_command(crate::agent_link::DropCommand::Cancel(
+                                token.clone(),
+                            )));
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Send draft `id`'s files and folders to `target`, one offer each;
+    /// the draft goes once all are on their way, and stays (with why)
+    /// when one is not.
+    fn send_draft(
+        &mut self,
+        id: u64,
+        sources: Vec<String>,
+        target: crate::copy_form::SendTarget,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        if self.panel_draft == Some(id) {
+            let values = self.new_copy.read(cx).values().clone();
+            self.drafts.set(id, &values);
+        }
+        let answers: Vec<_> = sources
+            .iter()
+            .map(|path| {
+                self.link.drop_command(crate::agent_link::DropCommand::Send(
+                    gannet_api::v1::SendDropRequest {
+                        path: path.clone(),
+                        address: target.address.clone(),
+                        fingerprint: target.fingerprint.clone(),
+                    },
+                ))
+            })
+            .collect();
+        self.error = None;
+        let to = target.name.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut failed = Vec::new();
+            for answer in answers {
+                if let Err(e) = answer
+                    .await
+                    .unwrap_or_else(|_| Err("the connection to the agent has ended".into()))
+                {
+                    failed.push(e);
+                }
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if failed.is_empty() {
+                    this.delete_draft(id, window, cx);
+                } else {
+                    this.error = Some(format!("Couldn't send to {to}: {}", failed.join("; ")));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// The window as a weak handle, for menus and buttons that outlive a
@@ -779,6 +1003,92 @@ impl JobsView {
         let dest = values.get(Field::Dest).trim().to_owned();
         let recent = self.new_copy.read(cx).recent_destinations();
         let view = self.view();
+        // Another device as the destination: only from this PC, and only
+        // while this PC is visible (the other PC copies from it).
+        let remote = self.remote.read(cx);
+        let visible = remote.is_visible();
+        let devices: Vec<crate::copy_form::SendTarget> = remote
+            .rows()
+            .into_iter()
+            .filter(|r| r.cannot_send.is_none())
+            .filter_map(|r| {
+                r.send_to
+                    .clone()
+                    .map(|address| crate::copy_form::SendTarget {
+                        name: r.name.clone(),
+                        address,
+                        fingerprint: r.fingerprint.clone(),
+                    })
+            })
+            .collect();
+        let why_not = if !values.local {
+            Some("Sending works from this PC; a device's export goes to a folder here")
+        } else if !visible {
+            Some("Make this PC visible in Devices & Exports to send: the other PC copies from it")
+        } else {
+            None
+        };
+        let device_menu = {
+            let view = view.clone();
+            Button::new(("dest-device", id))
+                .xsmall()
+                .ghost()
+                .label(if values.send_to.is_some() {
+                    "Another device…"
+                } else {
+                    "To a device…"
+                })
+                .dropdown_caret(true)
+                .disabled(why_not.is_some())
+                .when_some(why_not, |b, why| b.tooltip(why))
+                .dropdown_menu(move |menu, _, _| {
+                    let mut menu = menu;
+                    for target in &devices {
+                        let (view, target) = (view.clone(), target.clone());
+                        menu = menu.item(
+                            PopupMenuItem::new(format!("{} ({})", target.name, target.address))
+                                .on_click(move |_, window, cx| {
+                                    let target = target.clone();
+                                    let _ = view.update(cx, |v, cx| {
+                                        v.edit_draft(id, window, cx, move |d| {
+                                            d.send_to = Some(target);
+                                        });
+                                    });
+                                }),
+                        );
+                    }
+                    if devices.is_empty() {
+                        menu = menu.item(PopupMenuItem::new("No devices found").disabled(true));
+                    }
+                    let view = view.clone();
+                    menu.separator()
+                        .item(PopupMenuItem::new("A folder on this PC").on_click(
+                            move |_, window, cx| {
+                                let _ = view.update(cx, |v, cx| {
+                                    v.edit_draft(id, window, cx, |d| d.send_to = None);
+                                });
+                            },
+                        ))
+                })
+        };
+        if let Some(target) = &values.send_to {
+            return tile_frame(("to-tile", id), cx)
+                .child(tile_label(&format!("To · {}", target.name), cx))
+                .child(
+                    div()
+                        .text_base()
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                        .truncate()
+                        .child(target.name.clone()),
+                )
+                .child(
+                    div().text_xs().text_color(theme.muted_foreground).child(
+                        "Lands in its receive folder, or its user picks one when accepting.",
+                    ),
+                )
+                .child(h_flex().child(div().flex_1()).child(device_menu))
+                .into_any_element();
+        }
         let recent_menu = Button::new(("dest-recent", id))
             .xsmall()
             .ghost()
@@ -844,7 +1154,9 @@ impl JobsView {
                                 this.browse_draft_dest(id, window, cx);
                             })),
                     )
-                    .child(recent_menu),
+                    .child(recent_menu)
+                    .child(div().flex_1())
+                    .child(device_menu),
             )
             .into_any_element()
     }
@@ -852,6 +1164,16 @@ impl JobsView {
     /// The options as chips: existing files, Copy or Move, read back,
     /// what to keep, and the rest in the open card.
     fn option_chips(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
+        if values.send_to.is_some() {
+            return div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(
+                    "The other PC copies it with its own settings: it reads every file from \
+                     this one and checks each against this PC's hash.",
+                )
+                .into_any_element();
+        }
         let view = self.view();
         let policy = values.on_conflict;
         let title = crate::copy_form::POLICIES
@@ -1148,6 +1470,17 @@ impl JobsView {
     /// Start draft `id` from its card. The card gives way to the job;
     /// if the form finds something to fix, the panel opens on the draft.
     pub fn start_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let values = if self.panel_draft == Some(id) {
+            Some(self.new_copy.read(cx).values().clone())
+        } else {
+            self.drafts.get(id).map(|d| d.values.clone())
+        };
+        if let Some(v) = values
+            && let Some(target) = v.send_to.clone()
+        {
+            self.send_draft(id, v.local_sources, target, window, cx);
+            return;
+        }
         if self.panel_draft != Some(id) {
             let Some(values) = self.drafts.get(id).map(|d| d.values.clone()) else {
                 return;

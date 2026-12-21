@@ -38,6 +38,7 @@ struct Saved {
     local: bool,
     local_sources: Vec<String>,
     move_sources: bool,
+    send_to: Option<crate::copy_form::SendTarget>,
 }
 
 impl Saved {
@@ -53,6 +54,7 @@ impl Saved {
             local: v.local,
             local_sources: v.local_sources.clone(),
             move_sources: v.move_sources,
+            send_to: v.send_to.clone(),
         }
     }
 
@@ -68,6 +70,7 @@ impl Saved {
             local: self.local,
             local_sources: self.local_sources.clone(),
             move_sources: self.move_sources,
+            send_to: self.send_to.clone(),
             ..FormValues::default()
         };
         for (i, t) in self.text.iter().enumerate().take(v.text.len()) {
@@ -168,6 +171,9 @@ pub fn missing(v: &FormValues) -> Option<&'static str> {
     };
     if no_source {
         Some("needs files or folders")
+    } else if v.send_to.is_some() {
+        // Sent: the other PC decides where it lands.
+        None
     } else if v.get(Field::Dest).trim().is_empty() {
         Some("needs a destination")
     } else if v.spec().is_err() {
@@ -216,10 +222,10 @@ pub fn row(d: &Draft) -> JobRow {
         cancelling: false,
         from,
         source,
-        dest_short: if dest.is_empty() {
-            "No destination".to_owned()
-        } else {
-            short_path(&dest)
+        dest_short: match (&v.send_to, dest.is_empty()) {
+            (Some(t), _) => t.name.clone(),
+            (None, true) => "No destination".to_owned(),
+            (None, false) => short_path(&dest),
         },
         dest,
         files: String::new(),

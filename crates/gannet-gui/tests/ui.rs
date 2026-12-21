@@ -46,6 +46,8 @@ struct FakeAgent {
     /// Jobs paused, and resumed.
     paused: Arc<Mutex<Vec<u64>>>,
     resumed: Arc<Mutex<Vec<u64>>>,
+    /// Files and folders sent to other PCs.
+    sends: Arc<Mutex<Vec<gannet_api::v1::SendDropRequest>>>,
 }
 
 /// What the fake agent says about a second export.
@@ -341,9 +343,14 @@ impl Agent for FakeAgent {
 
     async fn send_drop(
         &self,
-        _: Request<gannet_api::v1::SendDropRequest>,
+        r: Request<gannet_api::v1::SendDropRequest>,
     ) -> Result<Response<gannet_api::v1::SentDrop>, Status> {
-        Err(Status::unimplemented("fake"))
+        let r = r.into_inner();
+        self.sends.lock().unwrap().push(r.clone());
+        Ok(Response::new(gannet_api::v1::SentDrop {
+            path: r.path,
+            ..Default::default()
+        }))
     }
 
     async fn list_drops(
@@ -1494,7 +1501,22 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
         "accepted into the receive folder"
     );
 
-    click(cx, handle, "unsend-t0k3n");
+    // What this PC sent is in Transfers, taken back from its card.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = window.find_by_label("Transfers").bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = window.find_by_label("Take back").bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
     wait_until(cx, "the take-back", |cx| {
         cx.read(|cx| remote.read(cx).sent().first().is_some_and(|s| !s.live))
     });
@@ -1510,7 +1532,7 @@ async fn the_filter_strip_counts_and_filters_the_jobs(cx: &mut TestAppContext) {
     pump(cx, &view, |v| v.has_jobs());
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        for label in ["All 2", "Active 1", "Needs you 1", "Finished 0"] {
+        for label in ["All 3", "Active 2", "Needs you 1", "Finished 0"] {
             assert!(window.find_by_label(label).visible(), "{label}");
         }
         assert!(window.find_by_label("Cancel").visible());
@@ -1666,7 +1688,11 @@ async fn cards_are_selected_decided_and_started_in_place(cx: &mut TestAppContext
     use gannet_api::v1::ConflictPolicy;
     let (handle, view, agent) = open(cx, "cards", RecentPeers::default()).await;
     pump(cx, &view, |v| v.has_jobs());
-    cx.read(|cx| assert_eq!(view.read(cx).card_ids(), [5, 1]));
+    // What this PC sent comes first, then the jobs.
+    let ids = cx.read(|cx| view.read(cx).card_ids());
+    assert_eq!(ids[1..], [5, 1]);
+    press(cx, handle, "down");
+    cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(ids[0])));
     press(cx, handle, "down");
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(5)));
     press(cx, handle, "down");
@@ -1737,4 +1763,57 @@ async fn cards_are_selected_decided_and_started_in_place(cx: &mut TestAppContext
         assert!(!view.read(cx).is_detail_open(), "the panel stays closed");
         assert_eq!(view.read(cx).selected(), Some(2));
     });
+}
+
+/// A new transfer to another device sends each file or folder to it, and
+/// the draft goes.
+#[gpui_kit::test]
+async fn a_transfer_to_a_device_is_sent(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "send", RecentPeers::default()).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let (a, b) = if cfg!(windows) {
+        (r"C:\scans\reel1", r"C:\scans\take2.mov")
+    } else {
+        ("/scans/reel1", "/scans/take2.mov")
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.copy_here(vec![a.into(), b.into()], window, cx)
+        });
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_draft(draft, window, cx, |d| {
+                d.send_to = Some(gannet_gui::copy_form::SendTarget {
+                    name: "Scanner room".into(),
+                    address: "10.0.0.5:7700".into(),
+                    fingerprint: "abc".into(),
+                });
+            });
+        });
+    })
+    .unwrap();
+    settle(cx);
+    // Nothing else is needed: the other PC decides where it lands.
+    assert!(!shown(cx, handle, "draft-missing"));
+    click(cx, handle, "new-copy-start");
+    pump(cx, &view, |v| v.drafts().is_empty());
+    let sent: Vec<(String, String, String)> = agent
+        .sends
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| (r.path.clone(), r.address.clone(), r.fingerprint.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            (a.to_owned(), "10.0.0.5:7700".to_owned(), "abc".to_owned()),
+            (b.to_owned(), "10.0.0.5:7700".to_owned(), "abc".to_owned()),
+        ]
+    );
+    assert!(agent.submitted.lock().unwrap().is_empty(), "no copy here");
 }

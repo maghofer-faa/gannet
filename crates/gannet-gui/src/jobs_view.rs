@@ -376,6 +376,10 @@ impl JobsView {
 
     /// Show job `id` in the detail pane beside the list.
     pub fn open_detail(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        // Something sent has no detail of its own yet.
+        if cards::is_sent(id) {
+            return;
+        }
         if crate::drafts::is_draft(id) {
             self.open_draft(id, window, cx);
             return;
@@ -811,14 +815,35 @@ impl JobsView {
         // each filter, and the chosen one decides what shows.
         let cleared = prefs::current(cx).cleared_before.unwrap_or(0);
         let mut rows: Vec<JobRow> = self.drafts.list().iter().map(crate::drafts::row).collect();
+        // What this PC sent, newest first, then the jobs.
+        let mut sent: Vec<&gannet_api::v1::SentDrop> = snapshot
+            .drops
+            .as_ref()
+            .map(|d| d.sent.iter().collect())
+            .unwrap_or_default();
+        sent.sort_by_key(|d| std::cmp::Reverse(d.created_unix));
+        let sent_cards: std::collections::HashMap<u64, cards::Card> = sent
+            .into_iter()
+            .map(cards::sent_card)
+            .map(|c| (c.row.id, c))
+            .collect();
+        let mut sent_rows: Vec<JobRow> = sent_cards.values().map(|c| c.row.clone()).collect();
+        sent_rows.sort_by_key(|r| {
+            std::cmp::Reverse(
+                sent_cards[&r.id]
+                    .sent
+                    .as_ref()
+                    .map_or(0, |d| d.created_unix),
+            )
+        });
+        rows.extend(sent_rows);
         rows.extend(snapshot.rows());
         rows.retain(|r| {
-            !(clears(r.status)
-                && snapshot
-                    .jobs
-                    .get(&r.id)
-                    .and_then(ended_unix)
-                    .is_some_and(|at| at <= cleared))
+            let ended = match sent_cards.get(&r.id) {
+                Some(c) => c.sent.as_ref().map(|d| d.created_unix),
+                None => snapshot.jobs.get(&r.id).and_then(ended_unix),
+            };
+            !(clears(r.status) && ended.is_some_and(|at| at <= cleared))
         });
         self.has_jobs = !rows.is_empty();
         self.clearable = rows.iter().any(|r| clears(r.status));
@@ -829,11 +854,15 @@ impl JobsView {
         rows.retain(|r| filter.keeps(r.status));
         self.cards = rows
             .into_iter()
-            .map(|row| cards::Card {
-                job: snapshot.jobs.get(&row.id).cloned(),
-                pace: snapshot.pace.get(&row.id).cloned(),
-                draft: self.drafts.get(row.id).map(|d| d.values.clone()),
-                row,
+            .map(|row| match sent_cards.get(&row.id) {
+                Some(c) => c.clone(),
+                None => cards::Card {
+                    job: snapshot.jobs.get(&row.id).cloned(),
+                    pace: snapshot.pace.get(&row.id).cloned(),
+                    draft: self.drafts.get(row.id).map(|d| d.values.clone()),
+                    sent: None,
+                    row,
+                },
             })
             .collect();
         self.select_shown_row(cx);

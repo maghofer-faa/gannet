@@ -132,6 +132,18 @@ pub fn policy_help(p: ConflictPolicy) -> &'static str {
     }
 }
 
+/// A device a transfer is sent to (it lands in that PC's receive folder,
+/// or its user picks one).
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SendTarget {
+    /// Its name, as this PC shows it.
+    pub name: String,
+    /// `host:port`.
+    pub address: String,
+    /// Its fingerprint, so only that PC gets it (empty: whoever answers).
+    pub fingerprint: String,
+}
+
 /// Everything typed and chosen in the form.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FormValues {
@@ -155,6 +167,8 @@ pub struct FormValues {
     pub move_sources: bool,
     /// Files and folders on this PC to copy, in the order added.
     pub local_sources: Vec<String>,
+    /// Sent to another device instead of copied to a folder here.
+    pub send_to: Option<SendTarget>,
 }
 
 /// The options a new draft starts with: only what does not depend on the
