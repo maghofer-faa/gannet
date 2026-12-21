@@ -1,0 +1,671 @@
+//! Files & Filters: the files a transfer from this PC would copy, and the
+//! filters that pick them.
+//!
+//! Primary task: narrow a transfer down (a frame range, file types left
+//! out) and see at once what that does: counts before and after, and the
+//! files, with why each one is left out. The agent lists the sources in
+//! the background; counts update while it does, and nothing waits for it.
+//! Apply puts the filters on the draft; Cancel (or Escape) keeps it as it
+//! was.
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use gannet_api::v1::{PreviewPage, PreviewRequest};
+use gpui_kit::component::{
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
+    checkbox::Checkbox,
+    h_flex,
+    input::{Input, InputEvent, InputState},
+    v_flex,
+};
+use gpui_kit::{
+    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+};
+
+use crate::agent_link::AgentLink;
+use crate::copy_form::{Field, FormValues};
+use crate::model::{human_bytes, thousands};
+
+/// Typing waits this long before the counts are asked for again.
+const TYPING_PAUSE: Duration = Duration::from_millis(250);
+/// While the sources are being listed, ask again this often.
+const POLL_EVERY: Duration = Duration::from_millis(400);
+/// Files shown at first, and added by Show more.
+const PAGE: u64 = 200;
+/// File types shown as chips.
+const MAX_TYPES: usize = 16;
+
+/// The filter fields the dialog edits, in the order shown.
+const FIELDS: [Field; 7] = [
+    Field::Frames,
+    Field::Exclude,
+    Field::Include,
+    Field::MinSize,
+    Field::MaxSize,
+    Field::NewerThan,
+    Field::OlderThan,
+];
+
+/// Called with the filters when the user applies them.
+pub type OnApply = Rc<dyn Fn(FormValues, &mut Window, &mut App)>;
+
+/// The dialog's state.
+pub struct FilesDialog {
+    link: AgentLink,
+    sources: Vec<String>,
+    /// The draft's values with the filters as edited here.
+    values: FormValues,
+    inputs: Vec<(Field, Entity<InputState>)>,
+    errors: Vec<(Field, String)>,
+    /// Files listed: 0 all, 1 copied, 2 left out.
+    show: u32,
+    page: Option<PreviewPage>,
+    /// Rows wanted in the list.
+    want: u64,
+    /// Bumped on every change, so a late answer is ignored.
+    generation: u64,
+    fetch_error: Option<String>,
+    /// Counting was stopped by the user.
+    stopped: bool,
+    on_apply: OnApply,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl std::fmt::Debug for FilesDialog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilesDialog")
+            .field("sources", &self.sources)
+            .field("show", &self.show)
+            .finish_non_exhaustive()
+    }
+}
+
+impl FilesDialog {
+    /// A dialog for `values` (a draft copying files on this PC).
+    pub fn new(
+        link: AgentLink,
+        values: FormValues,
+        on_apply: OnApply,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let mut inputs = Vec::new();
+        let mut subscriptions = Vec::new();
+        for field in FIELDS {
+            let placeholder = match field {
+                Field::Frames => "e.g. 1001-2000",
+                Field::Exclude => "e.g. *.tmp; thumbs/**",
+                Field::Include => "e.g. *.dpx",
+                Field::MinSize => "e.g. 10M",
+                Field::MaxSize => "e.g. 2G",
+                Field::NewerThan => "e.g. 2026-12-01 or 7d",
+                Field::OlderThan => "e.g. 2026-12-20",
+                _ => "",
+            };
+            let text = values.get(field).to_owned();
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+            input.update(cx, |i, cx| i.set_value(text, window, cx));
+            subscriptions.push(cx.subscribe_in(
+                &input,
+                window,
+                move |this: &mut Self, input, event: &InputEvent, window, cx| {
+                    if let InputEvent::Change = event {
+                        let text = input.read(cx).value().to_string();
+                        if this.values.get(field) != text {
+                            this.values.set(field, text);
+                            this.changed(TYPING_PAUSE, window, cx);
+                        }
+                    }
+                },
+            ));
+            inputs.push((field, input));
+        }
+        let mut this = Self {
+            link,
+            sources: values.local_sources.clone(),
+            values,
+            inputs,
+            errors: Vec::new(),
+            show: 0,
+            page: None,
+            want: PAGE,
+            generation: 0,
+            fetch_error: None,
+            stopped: false,
+            on_apply,
+            _subscriptions: subscriptions,
+        };
+        this.changed(Duration::ZERO, window, cx);
+        this
+    }
+
+    /// The filters as edited.
+    pub fn values(&self) -> &FormValues {
+        &self.values
+    }
+
+    /// The agent's last answer.
+    pub fn page(&self) -> Option<&PreviewPage> {
+        self.page.as_ref()
+    }
+
+    /// Show all files (0), the copied ones (1) or those left out (2).
+    pub fn set_show(&mut self, show: u32, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.show = show;
+        self.want = PAGE;
+        self.changed(Duration::ZERO, window, cx);
+    }
+
+    /// Leave out the file type `ext`, or copy it again.
+    pub fn toggle_type(&mut self, ext: &str, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let out = !self.values.type_left_out(ext);
+        self.values.set_type_left_out(ext, out);
+        self.show_field(Field::Exclude, window, cx);
+        self.changed(Duration::ZERO, window, cx);
+    }
+
+    /// Clear every filter.
+    pub fn reset(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.values.clear_filters();
+        for field in FIELDS {
+            self.show_field(field, window, cx);
+        }
+        self.changed(Duration::ZERO, window, cx);
+    }
+
+    /// Put the filters on the draft and close.
+    pub fn apply(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if !self.errors.is_empty() {
+            return;
+        }
+        (self.on_apply)(self.values.clone(), window, cx);
+        window.close_dialog(cx);
+    }
+
+    /// Put `field`'s value into its input (after a change made here).
+    fn show_field(&mut self, field: Field, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some((_, input)) = self.inputs.iter().find(|(f, _)| *f == field) {
+            let text = self.values.get(field).to_owned();
+            input.update(cx, |i, cx| i.set_value(text, window, cx));
+        }
+    }
+
+    /// The filters changed: ask for the counts after `delay`.
+    fn changed(&mut self, delay: Duration, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        match self.values.filter_of() {
+            Ok(_) => self.errors.clear(),
+            Err(e) => {
+                self.errors = e;
+                cx.notify();
+                return;
+            }
+        }
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation == generation {
+                    this.fetch(generation, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn request(&self, offset: u64, limit: u64) -> Option<PreviewRequest> {
+        let filter = self.values.filter_of().ok()?;
+        Some(PreviewRequest {
+            sources: self.sources.clone(),
+            filter: filter.to_api(),
+            show: self.show,
+            offset,
+            limit: u32::try_from(limit).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Ask for the counts and the rows wanted; while the sources are being
+    /// listed, ask again.
+    fn fetch(&mut self, generation: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let want = self.want;
+        // The agent pages at most 500 rows.
+        let requests: Vec<_> = (0..want)
+            .step_by(500)
+            .filter_map(|offset| self.request(offset, (want - offset).min(500)))
+            .map(|r| self.link.preview(r))
+            .collect();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut page: Option<PreviewPage> = None;
+            let mut error = None;
+            for answer in requests {
+                match answer.await {
+                    Ok(Ok(p)) => match page.as_mut() {
+                        Some(first) => first.entries.extend(p.entries),
+                        None => page = Some(p),
+                    },
+                    Ok(Err(e)) => error = Some(e),
+                    Err(_) => error = Some("the connection to the agent has ended".into()),
+                }
+            }
+            let again = this
+                .update(cx, |this, cx| {
+                    if this.generation != generation {
+                        return false;
+                    }
+                    this.fetch_error = error;
+                    let again = page.as_ref().is_some_and(|p| !p.complete) && !this.stopped;
+                    if page.is_some() {
+                        this.page = page;
+                    }
+                    cx.notify();
+                    again
+                })
+                .unwrap_or(false);
+            if again {
+                cx.background_executor().timer(POLL_EVERY).await;
+                let _ = this.update_in(cx, |this, window, cx| {
+                    if this.generation == generation {
+                        this.fetch(generation, window, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Stop listing the sources; the counts so far stay.
+    fn stop(&mut self, cx: &mut Context<'_, Self>) {
+        self.stopped = true;
+        self.generation += 1;
+        self.link.cancel_preview(self.sources.clone());
+        cx.notify();
+    }
+
+    fn error_of(&self, field: Field) -> Option<String> {
+        self.errors
+            .iter()
+            .find(|(f, _)| *f == field)
+            .map(|(_, e)| e.clone())
+    }
+
+    /// A labelled input for `field`.
+    fn field(&self, field: Field, label: &'static str, cx: &Context<'_, Self>) -> AnyElement {
+        let input = self
+            .inputs
+            .iter()
+            .find(|(f, _)| *f == field)
+            .map(|(_, i)| i.clone())
+            .expect("every field has an input");
+        v_flex()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(
+                Input::new(&input)
+                    .id(SharedString::from(format!("files-{}", field.index())))
+                    .small(),
+            )
+            .when_some(self.error_of(field), |this, e| {
+                this.child(crate::ui::field_error(
+                    format!("files-error-{}", field.index()),
+                    e,
+                    cx,
+                ))
+            })
+            .into_any_element()
+    }
+
+    fn render_filters(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let heading = |text: &'static str| div().text_sm().font_semibold().child(text);
+        let types = self
+            .page
+            .as_ref()
+            .map(|p| p.extensions.clone())
+            .unwrap_or_default();
+        let more_types = types.len().saturating_sub(MAX_TYPES);
+        let chips = types.into_iter().take(MAX_TYPES).map(|t| {
+            let ext = t.extension.clone();
+            let out = !ext.is_empty() && self.values.type_left_out(&ext);
+            let name = if ext.is_empty() {
+                "no type".to_owned()
+            } else {
+                format!(".{ext}")
+            };
+            Button::new(SharedString::from(format!("files-type-{ext}")))
+                .xsmall()
+                .outline()
+                .selected(!out)
+                .label(format!("{name}  {}", thousands(t.files)))
+                .tooltip(if ext.is_empty() {
+                    "Files without a type; leave them out with a pattern".to_owned()
+                } else if out {
+                    format!("Left out; click to copy .{ext} files again")
+                } else {
+                    format!("Click to leave out .{ext} files")
+                })
+                .disabled(ext.is_empty())
+                .when(out, |b| b.text_color(theme.muted_foreground))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.toggle_type(&ext, window, cx);
+                }))
+        });
+        v_flex()
+            .id("files-filters")
+            .h_full()
+            .w(px(320.))
+            .flex_none()
+            .gap_4()
+            .pr_2()
+            .overflow_y_scroll()
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(heading("File types"))
+                    .child(h_flex().flex_wrap().gap_1().children(chips).when(
+                        self.page.is_none(),
+                        |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Counting…"),
+                            )
+                        },
+                    ))
+                    .when(more_types > 0, |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("and {more_types} more types")),
+                        )
+                    }),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(heading("Frame range"))
+                    .child(self.field(Field::Frames, "First-last frame, from the file names", cx))
+                    .child(
+                        Checkbox::new("files-keep-other")
+                            .label("Keep non-sequence files (.wav, .ale, .cdl)")
+                            .checked(self.values.frames_keep_other)
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                                this.values.frames_keep_other = *checked;
+                                this.changed(Duration::ZERO, window, cx);
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(heading("Names"))
+                    .child(self.field(Field::Exclude, "Leave out (patterns, separated by ;)", cx))
+                    .child(self.field(Field::Include, "Only these (patterns)", cx)),
+            )
+            .child(
+                v_flex().gap_2().child(heading("Size")).child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .child(self.field(Field::MinSize, "At least", cx))
+                        .child(self.field(Field::MaxSize, "At most", cx)),
+                ),
+            )
+            .child(
+                v_flex().gap_2().child(heading("Modified (UTC)")).child(
+                    h_flex()
+                        .gap_2()
+                        .items_start()
+                        .child(self.field(Field::NewerThan, "From", cx))
+                        .child(self.field(Field::OlderThan, "Before", cx)),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn render_files(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let attention = crate::palette::semantic(cx).attention;
+        let (all, copied) = self.page.as_ref().map_or((0, 0), |p| (p.files, p.included));
+        let tab = |show: u32, label: String| {
+            Button::new(SharedString::from(format!("files-show-{show}")))
+                .xsmall()
+                .ghost()
+                .selected(self.show == show)
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| this.set_show(show, window, cx)))
+        };
+        let entries = self
+            .page
+            .as_ref()
+            .map(|p| p.entries.clone())
+            .unwrap_or_default();
+        let more = self
+            .page
+            .as_ref()
+            .is_some_and(|p| p.shown > p.entries.len() as u64);
+        let empty = self.page.as_ref().is_some_and(|p| p.entries.is_empty());
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_0p5()
+                    .p_0p5()
+                    .rounded_md()
+                    .bg(theme.muted)
+                    .child(tab(0, format!("All {}", thousands(all))))
+                    .child(tab(1, format!("Copied {}", thousands(copied))))
+                    .child(tab(2, format!("Left out {}", thousands(all - copied)))),
+            )
+            .child(
+                v_flex()
+                    .id("files-list")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(theme.border)
+                    .children(entries.into_iter().enumerate().map(|(ix, e)| {
+                        h_flex()
+                            .id(SharedString::from(format!("files-row-{ix}")))
+                            .test_support()
+                            .gap_2()
+                            .px_2()
+                            .py_0p5()
+                            .text_sm()
+                            .when(!e.included, |this| this.text_color(theme.muted_foreground))
+                            .child(div().flex_1().min_w_0().truncate().child(e.path))
+                            .when(!e.why.is_empty(), |this| {
+                                this.child(
+                                    div()
+                                        .flex_none()
+                                        .text_xs()
+                                        .text_color(attention)
+                                        .child(e.why),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(72.))
+                                    .text_right()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(human_bytes(e.size)),
+                            )
+                    }))
+                    .when(empty, |this| {
+                        this.child(
+                            div()
+                                .p_3()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(match self.show {
+                                    1 => "Nothing is copied with these filters.",
+                                    2 => "Nothing is left out.",
+                                    _ => "No files.",
+                                }),
+                        )
+                    })
+                    .when(more, |this| {
+                        this.child(
+                            h_flex().p_1().child(
+                                Button::new("files-more")
+                                    .xsmall()
+                                    .ghost()
+                                    .label("Show more")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.want += PAGE;
+                                        this.changed(Duration::ZERO, window, cx);
+                                    })),
+                            ),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Before → after, and how the listing goes.
+    fn summary(&self) -> String {
+        let Some(p) = &self.page else {
+            return "Counting the files…".to_owned();
+        };
+        let mut text = format!(
+            "{} files \u{b7} {}  \u{2192}  {} files \u{b7} {} copied",
+            thousands(p.files),
+            human_bytes(p.bytes),
+            thousands(p.included),
+            human_bytes(p.included_bytes)
+        );
+        if !p.complete {
+            text.push_str(if self.stopped {
+                " (counting stopped)"
+            } else {
+                " (still counting…)"
+            });
+        }
+        text
+    }
+}
+
+impl Render for FilesDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let border = cx.theme().border;
+        let counting = self.page.as_ref().is_none_or(|p| !p.complete) && !self.stopped;
+        let error = self
+            .fetch_error
+            .clone()
+            .or_else(|| self.page.as_ref().map(|p| p.error.clone()))
+            .filter(|e| !e.is_empty());
+        v_flex()
+            .id("files-dialog")
+            .w_full()
+            .h(px(540.))
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .items_start()
+                    .gap_4()
+                    .child(self.render_filters(cx))
+                    .child(self.render_files(cx)),
+            )
+            .when_some(error, |this, e| {
+                this.child(crate::ui::field_error("files-fetch-error", e, cx))
+            })
+            .child(
+                h_flex()
+                    .gap_2()
+                    .pt_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .child(
+                        div()
+                            .id("files-summary")
+                            .test_support()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_sm()
+                            .child(self.summary()),
+                    )
+                    .when(counting && self.page.is_some(), |this| {
+                        this.child(
+                            Button::new("files-stop")
+                                .small()
+                                .ghost()
+                                .label("Stop counting")
+                                .on_click(cx.listener(|this, _, _, cx| this.stop(cx))),
+                        )
+                    })
+                    .child(
+                        Button::new("files-reset")
+                            .small()
+                            .ghost()
+                            .label("Reset")
+                            .tooltip("Clear every filter")
+                            .disabled(
+                                self.values.filters_set() == 0 && !self.values.frames_keep_other,
+                            )
+                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
+                    )
+                    .child(
+                        Button::new("files-cancel")
+                            .small()
+                            .label("Cancel")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("files-apply")
+                            .small()
+                            .primary()
+                            .label("Apply")
+                            .disabled(!self.errors.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| this.apply(window, cx))),
+                    ),
+            )
+    }
+}
+
+/// Open Files & Filters for `values` (copying files on this PC), titled
+/// after `name`; `on_apply` gets the values with the filters chosen.
+pub fn open(
+    link: AgentLink,
+    name: String,
+    values: FormValues,
+    on_apply: OnApply,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<FilesDialog> {
+    let view = cx.new(|cx| FilesDialog::new(link, values, on_apply, window, cx));
+    let content = view.clone();
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title(format!("Files & Filters \u{b7} {name}"))
+            .w(px(980.))
+            .child(content.clone())
+    });
+    view
+}

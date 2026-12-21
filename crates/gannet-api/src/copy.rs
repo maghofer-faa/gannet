@@ -57,6 +57,8 @@ pub struct FilterSpec {
     pub exclude: Vec<String>,
     /// Copy only these frames.
     pub frames: Option<FrameRange>,
+    /// The frame range applies to image-sequence files only.
+    pub frames_keep_other: bool,
     /// Smallest file to copy, in bytes.
     pub min_size: Option<u64>,
     /// Largest file to copy, in bytes.
@@ -119,6 +121,7 @@ impl FilterSpec {
             exclude: self.exclude.clone(),
             frame_first: self.frames.map(|r| r.first),
             frame_last: self.frames.map(|r| r.last),
+            frames_keep_other: self.frames.is_some() && self.frames_keep_other,
             min_size: self.min_size,
             max_size: self.max_size,
             newer_than: self.newer_than,

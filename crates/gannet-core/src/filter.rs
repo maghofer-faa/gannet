@@ -22,6 +22,9 @@ pub struct Filter {
     /// Keep only frames in this inclusive range. Files without a frame
     /// number are dropped while a range is set.
     pub frames: Option<FrameRange>,
+    /// The frame range applies only to image-sequence files
+    /// ([`is_sequence_file`]); others (sound, ALE, CDL…) are kept.
+    pub frames_keep_other: bool,
     /// Smallest size kept, in bytes.
     pub min_size: Option<u64>,
     /// Largest size kept, in bytes.
@@ -46,28 +49,94 @@ impl Filter {
 
     /// Whether `e` is copied.
     pub fn keeps(&self, e: &ManifestEntry) -> bool {
-        let path = e.rel_path.as_str();
+        self.left_out(&e.rel_path, e.size, e.mtime).is_none()
+    }
+
+    /// Why the file at `path` (with `size` and `mtime`) is left out, or
+    /// `None` when it is copied.
+    pub fn left_out(&self, path: &str, size: u64, mtime: UnixNanos) -> Option<LeftOut> {
         if !self.include.is_empty() && !self.include.iter().any(|g| g.matches(path)) {
-            return false;
+            return Some(LeftOut::NotIncluded);
         }
-        if self.exclude.iter().any(|g| g.matches(path)) {
-            return false;
+        if let Some(g) = self.exclude.iter().find(|g| g.matches(path)) {
+            return Some(LeftOut::Excluded(g.to_string()));
         }
-        if let Some(r) = self.frames {
+        if let Some(r) = self.frames
+            && !(self.frames_keep_other && !is_sequence_file(path))
+        {
             match frame_number(path) {
                 Some(n) if r.contains(n) => {}
-                _ => return false,
+                Some(n) => return Some(LeftOut::FrameOutside(n)),
+                None => return Some(LeftOut::NoFrame),
             }
         }
-        if self.min_size.is_some_and(|m| e.size < m) || self.max_size.is_some_and(|m| e.size > m) {
-            return false;
+        if self.min_size.is_some_and(|m| size < m) {
+            return Some(LeftOut::TooSmall);
         }
-        if self.newer_than.is_some_and(|t| e.mtime < t)
-            || self.older_than.is_some_and(|t| e.mtime >= t)
-        {
-            return false;
+        if self.max_size.is_some_and(|m| size > m) {
+            return Some(LeftOut::TooLarge);
         }
-        true
+        if self.newer_than.is_some_and(|t| mtime < t) {
+            return Some(LeftOut::TooOld);
+        }
+        if self.older_than.is_some_and(|t| mtime >= t) {
+            return Some(LeftOut::TooNew);
+        }
+        None
+    }
+}
+
+/// Why a filter leaves a file out: the first rule it fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeftOut {
+    /// It matches none of the include patterns.
+    NotIncluded,
+    /// It matches this exclude pattern.
+    Excluded(String),
+    /// Its frame number is outside the range.
+    FrameOutside(u64),
+    /// It has no frame number while a range is set.
+    NoFrame,
+    TooSmall,
+    TooLarge,
+    /// Modified before the "newer than" bound.
+    TooOld,
+    /// Modified at or after the "older than" bound.
+    TooNew,
+}
+
+impl fmt::Display for LeftOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotIncluded => f.write_str("matches no include pattern"),
+            Self::Excluded(p) => write!(f, "excluded by {p}"),
+            Self::FrameOutside(n) => write!(f, "frame {n} is outside the range"),
+            Self::NoFrame => f.write_str("no frame number"),
+            Self::TooSmall => f.write_str("smaller than the smallest size"),
+            Self::TooLarge => f.write_str("larger than the largest size"),
+            Self::TooOld => f.write_str("modified before the time range"),
+            Self::TooNew => f.write_str("modified after the time range"),
+        }
+    }
+}
+
+/// Image-sequence file types, one frame per file.
+pub const SEQUENCE_EXTENSIONS: [&str; 15] = [
+    "dpx", "exr", "tif", "tiff", "cin", "dng", "jpg", "jpeg", "png", "j2c", "j2k", "jp2", "ari",
+    "tga", "bmp",
+];
+
+/// Whether the file at `path` is an image-sequence frame by its type.
+pub fn is_sequence_file(path: &str) -> bool {
+    extension(path).is_some_and(|e| SEQUENCE_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// The lowercased extension of the file at `path`, if it has one.
+pub fn extension(path: &str) -> Option<String> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => Some(ext.to_ascii_lowercase()),
+        _ => None,
     }
 }
 
@@ -87,6 +156,9 @@ impl fmt::Display for Filter {
                 u64::MAX => format!("frames {}-", r.first),
                 last => format!("frames {}-{last}", r.first),
             });
+            if self.frames_keep_other {
+                parts.push("other files kept".to_owned());
+            }
         }
         if let Some(n) = self.min_size {
             parts.push(format!("min size {n} B"));
@@ -613,6 +685,30 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_range_can_keep_files_that_are_not_frames() {
+        let mut f = Filter {
+            frames: Some(FrameRange::parse("10-20").unwrap()),
+            ..Default::default()
+        };
+        assert_eq!(f.left_out("r/sound.wav", 1, 0), Some(LeftOut::NoFrame));
+        assert_eq!(
+            f.left_out("r/f_0030.dpx", 1, 0),
+            Some(LeftOut::FrameOutside(30))
+        );
+        f.frames_keep_other = true;
+        assert_eq!(f.left_out("r/sound.wav", 1, 0), None);
+        assert_eq!(
+            f.left_out("r/take_0030.WAV", 1, 0),
+            None,
+            "numbered, but not a frame"
+        );
+        assert_eq!(
+            f.left_out("r/f_0030.DPX", 1, 0),
+            Some(LeftOut::FrameOutside(30))
+        );
+    }
+
+    #[test]
     fn keeps_combines_all_rules() {
         let f = Filter {
             include: vec![g("*.dpx")],
@@ -622,6 +718,7 @@ mod tests {
             max_size: Some(1000),
             newer_than: Some(50),
             older_than: Some(500),
+            ..Default::default()
         };
         assert!(f.keeps(&entry("r/f_0010.dpx", 100, 50)));
         assert!(f.keeps(&entry("r/f_0020.dpx", 1000, 499)));

@@ -144,6 +144,8 @@ const EXPORTS_FRESH: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct Inner {
+    /// Files & Filters listings of files on this PC.
+    previews: crate::preview::Previews,
     /// What each device exports, by its fingerprint (or address).
     exports_index: Mutex<HashMap<String, DeviceExports>>,
     /// Journals live here, one per (source, destination) pair.
@@ -349,6 +351,7 @@ impl AgentBuilder {
                 state_dir: self.state_dir,
                 jobs: Mutex::new(BTreeMap::new()),
                 exports_index: Mutex::new(HashMap::new()),
+                previews: Default::default(),
                 history: Mutex::new(history),
                 next_id: AtomicU64::new(next_id),
                 allowed_at_start: self.settings.allowed_users.clone(),
@@ -2419,6 +2422,32 @@ impl Agent for AgentService {
         }))
     }
 
+    async fn preview_files(
+        &self,
+        req: Request<gannet_api::v1::PreviewRequest>,
+    ) -> Result<Response<gannet_api::v1::PreviewPage>, Status> {
+        let r = req.into_inner();
+        if r.sources.is_empty() || r.sources.iter().any(|s| !Path::new(s).is_absolute()) {
+            return Err(Status::invalid_argument("give the sources as full paths"));
+        }
+        let filter = to_filter(r.filter.unwrap_or_default()).map_err(Status::invalid_argument)?;
+        let listing = self.inner.previews.listing(r.sources);
+        let page =
+            tokio::task::spawn_blocking(move || listing.page(&filter, r.show, r.offset, r.limit))
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(page))
+    }
+
+    async fn cancel_preview(
+        &self,
+        req: Request<gannet_api::v1::PreviewCancel>,
+    ) -> Result<Response<gannet_api::v1::PreviewCancel>, Status> {
+        let r = req.into_inner();
+        self.inner.previews.cancel(&r.sources);
+        Ok(Response::new(r))
+    }
+
     async fn list_outbound(
         &self,
         _: Request<gannet_api::v1::ListOutboundRequest>,
@@ -2750,6 +2779,7 @@ fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
         include: globs(f.include)?,
         exclude: globs(f.exclude)?,
         frames,
+        frames_keep_other: f.frames_keep_other,
         min_size: f.min_size,
         max_size: f.max_size,
         newer_than: f.newer_than,

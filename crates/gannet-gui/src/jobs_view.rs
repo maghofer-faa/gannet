@@ -174,6 +174,9 @@ pub struct JobsView {
     tile_modes: std::collections::HashMap<u64, (bool, bool)>,
     /// The draft whose target path is being typed.
     editing_dest: Option<u64>,
+    /// What each local draft copies, counted by the agent.
+    counts: std::collections::HashMap<u64, cards::DraftCount>,
+    files_dialog: Option<Entity<crate::files_dialog::FilesDialog>>,
     /// What a Source tile shows of a device's export, per draft.
     tile_browse: std::collections::HashMap<u64, cards::TileBrowse>,
     /// Drafts whose options are folded to one line.
@@ -230,6 +233,7 @@ impl JobsView {
                 cx.background_executor().timer(REFRESH_EVERY).await;
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.refresh(cx);
+                    this.ask_counts(cx);
                     this.show_finished(window, cx);
                 });
                 if alive.is_err() {
@@ -361,6 +365,8 @@ impl JobsView {
             tile_modes: Default::default(),
             editing_dest: None,
             tile_browse: Default::default(),
+            counts: Default::default(),
+            files_dialog: None,
             options_folded: Default::default(),
             disk_space: Default::default(),
             space_asked: Default::default(),

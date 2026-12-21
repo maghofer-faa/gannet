@@ -53,6 +53,15 @@ struct DeviceChoice {
     exports: Vec<String>,
 }
 
+/// What a draft copies, as the agent counted it, for its filters.
+#[derive(Debug)]
+pub struct DraftCount {
+    pub key: String,
+    pub page: Option<gannet_api::v1::PreviewPage>,
+    pub asking: bool,
+    pub asked: std::time::Instant,
+}
+
 /// Browsing a device's export in a Source tile: the folder shown and
 /// what is in it.
 #[derive(Debug, Clone, Default)]
@@ -2223,6 +2232,13 @@ impl JobsView {
         }
         let policy = values.on_conflict;
         let filters = values.filters_set();
+        // One file has nothing to filter; no source, nothing to show.
+        let single_file = values.local
+            && match values.local_sources.as_slice() {
+                [] => true,
+                [one] => std::path::Path::new(one).is_file(),
+                _ => false,
+            };
         let files_button = Button::new(SharedString::from(format!("chip-more-{id}")))
             .xsmall()
             .outline()
@@ -2231,10 +2247,24 @@ impl JobsView {
             } else {
                 format!("Files & Filters · {filters}")
             })
+            .disabled(single_file)
+            .tooltip(if single_file {
+                "Add a folder or several files to choose among them"
+            } else {
+                "See the files and choose which to copy"
+            })
             .on_click(cx.listener(move |this, _, window, cx| {
                 cx.stop_propagation();
-                this.open_draft(id, window, cx);
+                if this.drafts.get(id).is_some_and(|d| d.values.local) {
+                    this.open_files(id, window, cx);
+                } else {
+                    this.open_draft(id, window, cx);
+                }
             }));
+        let files_button = h_flex()
+            .gap_2()
+            .children(self.count_line(id, cx))
+            .child(files_button);
         if self.options_folded.contains(&id) {
             let title = crate::copy_form::POLICIES
                 .iter()
@@ -2489,6 +2519,135 @@ impl JobsView {
 
     /// Change draft `id` with `f`; the panel, if it shows the draft,
     /// follows.
+    /// Files & Filters for draft `id` (copying files on this PC).
+    pub fn open_files(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.panel_draft == Some(id) {
+            let values = self.new_copy.read(cx).values().clone();
+            self.drafts.set(id, &values);
+        }
+        let Some(draft) = self.drafts.get(id).cloned() else {
+            return;
+        };
+        let name = crate::drafts::row(&draft).source;
+        let weak = cx.entity().downgrade();
+        let on_apply: crate::files_dialog::OnApply = std::rc::Rc::new(move |chosen, window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.edit_draft(id, window, cx, move |v| {
+                    for f in Field::FILTERS {
+                        v.set(f, chosen.get(f).to_owned());
+                    }
+                    v.frames_keep_other = chosen.frames_keep_other;
+                });
+            });
+        });
+        let dialog =
+            crate::files_dialog::open(self.link.clone(), name, draft.values, on_apply, window, cx);
+        self.files_dialog = Some(dialog);
+    }
+
+    /// The Files & Filters dialog last opened.
+    pub fn files_dialog(&self) -> Option<&gpui_kit::Entity<crate::files_dialog::FilesDialog>> {
+        self.files_dialog.as_ref()
+    }
+
+    /// What draft `id` copies, as counted so far: "1,240 files · 5.2 GB",
+    /// or "1,240 → 980 files" with filters.
+    fn count_line(&self, id: u64, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        let page = self.counts.get(&id)?.page.as_ref()?;
+        let more = if page.complete { "" } else { "+" };
+        let text = if page.included == page.files {
+            format!(
+                "{}{more} files \u{b7} {}",
+                crate::model::thousands(page.files),
+                human_bytes(page.bytes)
+            )
+        } else {
+            format!(
+                "{}{more} \u{2192} {} files \u{b7} {}",
+                crate::model::thousands(page.files),
+                crate::model::thousands(page.included),
+                human_bytes(page.included_bytes)
+            )
+        };
+        Some(
+            div()
+                .id(SharedString::from(format!("draft-count-{id}")))
+                .test_support()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(text)
+                .into_any_element(),
+        )
+    }
+
+    /// Count what each draft copying files on this PC takes, again when its
+    /// sources or filters change; while the agent lists, ask again.
+    pub(super) fn ask_counts(&mut self, cx: &mut Context<'_, Self>) {
+        let now = std::time::Instant::now();
+        let mut wanted = Vec::new();
+        for d in self.drafts.list() {
+            let v = &d.values;
+            if !v.local || v.local_sources.is_empty() || v.send_to.is_some() {
+                continue;
+            }
+            let Ok(filter) = v.filter_of() else {
+                continue;
+            };
+            let filter = filter.to_api();
+            let key = format!("{:?}|{filter:?}", v.local_sources);
+            let ask = match self.counts.get(&d.id) {
+                None => true,
+                Some(c) if c.key != key => true,
+                Some(c) => {
+                    !c.asking
+                        && c.page.as_ref().is_some_and(|p| !p.complete)
+                        && now.duration_since(c.asked) > std::time::Duration::from_millis(600)
+                }
+            };
+            if ask {
+                wanted.push((d.id, key, v.local_sources.clone(), filter));
+            }
+        }
+        let ids: std::collections::HashSet<u64> = self.drafts.list().iter().map(|d| d.id).collect();
+        self.counts.retain(|id, _| ids.contains(id));
+        for (id, key, sources, filter) in wanted {
+            let changed = self.counts.get(&id).is_none_or(|c| c.key != key);
+            let entry = self.counts.entry(id).or_insert_with(|| DraftCount {
+                key: key.clone(),
+                page: None,
+                asking: false,
+                asked: now,
+            });
+            if changed {
+                entry.key = key.clone();
+            }
+            entry.asking = true;
+            entry.asked = now;
+            let answer = self.link.preview(gannet_api::v1::PreviewRequest {
+                sources,
+                filter,
+                show: 0,
+                offset: 0,
+                limit: 1,
+            });
+            cx.spawn(async move |this, cx| {
+                let result = answer.await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(c) = this.counts.get_mut(&id)
+                        && c.key == key
+                    {
+                        c.asking = false;
+                        if let Ok(Ok(page)) = result {
+                            c.page = Some(page);
+                        }
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
     pub fn edit_draft(
         &mut self,
         id: u64,

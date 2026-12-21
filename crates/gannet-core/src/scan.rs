@@ -226,13 +226,32 @@ pub fn scan(root: &Path) -> io::Result<Manifest> {
 /// a transfer can start before the scan ends. Entries come in manifest order
 /// (depth-first, names sorted within each directory) with IDs `0, 1, 2, …`.
 /// Returns the issues, sorted by path.
-pub fn scan_stream(root: &Path, mut emit: impl FnMut(ManifestEntry)) -> io::Result<Vec<ScanIssue>> {
+pub fn scan_stream(root: &Path, emit: impl FnMut(ManifestEntry)) -> io::Result<Vec<ScanIssue>> {
+    scan_until(root, None, emit)
+}
+
+/// Like [`scan_stream`], but stops walking soon after `stop` is set (what
+/// was found so far stays emitted).
+pub fn scan_stream_stoppable(
+    root: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    emit: impl FnMut(ManifestEntry),
+) -> io::Result<Vec<ScanIssue>> {
+    scan_until(root, Some(stop), emit)
+}
+
+fn scan_until(
+    root: &Path,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+    mut emit: impl FnMut(ManifestEntry),
+) -> io::Result<Vec<ScanIssue>> {
     let meta = fs::symlink_metadata(root)?;
     let mut w = Walker {
         emit: &mut emit,
         next_id: 0,
         seen: HashMap::new(),
         issues: Vec::new(),
+        stop,
     };
     if meta.is_file() {
         let name = root
@@ -272,6 +291,7 @@ struct Walker<'a> {
     /// Lowercased path → first path seen with it (case collisions).
     seen: HashMap<String, String>,
     issues: Vec<ScanIssue>,
+    stop: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
 impl Walker<'_> {
@@ -324,6 +344,12 @@ impl Walker<'_> {
         }
         listed.sort_by_key(|e| e.file_name());
         for entry in listed {
+            if self
+                .stop
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+            {
+                return;
+            }
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 self.issues.push(ScanIssue::BadPath {

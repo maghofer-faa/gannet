@@ -169,6 +169,8 @@ pub struct FormValues {
     pub local_sources: Vec<String>,
     /// Sent to another device instead of copied to a folder here.
     pub send_to: Option<SendTarget>,
+    /// The frame range applies to image-sequence files only.
+    pub frames_keep_other: bool,
 }
 
 /// The options a new draft starts with: only what does not depend on the
@@ -268,6 +270,7 @@ impl FormValues {
             (None, None) => String::new(),
         };
         self.set(Field::Frames, frames);
+        self.frames_keep_other = f.frames_keep_other;
         let size = |v: Option<u64>| v.map(|b| b.to_string()).unwrap_or_default();
         self.set(Field::MinSize, size(f.min_size));
         self.set(Field::MaxSize, size(f.max_size));
@@ -292,6 +295,103 @@ impl FormValues {
             .iter()
             .filter(|f| !self.get(**f).trim().is_empty())
             .count()
+    }
+
+    /// Only the filter the form describes, or what is wrong with each of
+    /// its fields.
+    pub fn filter_of(&self) -> Result<FilterSpec, Vec<(Field, String)>> {
+        let mut errors = Vec::new();
+        let opt = |f: Field| self.get(f);
+        let include = check(
+            &mut errors,
+            Field::Include,
+            copy::parse_patterns(opt(Field::Include)),
+        );
+        let exclude = check(
+            &mut errors,
+            Field::Exclude,
+            copy::parse_patterns(opt(Field::Exclude)),
+        );
+        let frames = check(
+            &mut errors,
+            Field::Frames,
+            copy::optional(opt(Field::Frames), copy::parse_frames),
+        );
+        let min_size = check(
+            &mut errors,
+            Field::MinSize,
+            copy::optional(opt(Field::MinSize), copy::parse_size),
+        );
+        let max_size = check(
+            &mut errors,
+            Field::MaxSize,
+            copy::optional(opt(Field::MaxSize), copy::parse_size),
+        );
+        let newer_than = check(
+            &mut errors,
+            Field::NewerThan,
+            copy::optional(opt(Field::NewerThan), copy::parse_time),
+        );
+        let older_than = check(
+            &mut errors,
+            Field::OlderThan,
+            copy::optional(opt(Field::OlderThan), copy::parse_time),
+        );
+        match (
+            include, exclude, frames, min_size, max_size, newer_than, older_than,
+        ) {
+            (
+                Some(include),
+                Some(exclude),
+                Some(frames),
+                Some(min_size),
+                Some(max_size),
+                Some(newer_than),
+                Some(older_than),
+            ) if errors.is_empty() => Ok(FilterSpec {
+                include,
+                exclude,
+                frames,
+                frames_keep_other: self.frames_keep_other,
+                min_size,
+                max_size,
+                newer_than,
+                older_than,
+            }),
+            _ => Err(errors),
+        }
+    }
+
+    /// Whether the exclude patterns leave out the type `ext` (as `*.ext`).
+    pub fn type_left_out(&self, ext: &str) -> bool {
+        let pattern = type_pattern(ext);
+        self.get(Field::Exclude)
+            .split(';')
+            .any(|p| p.trim().eq_ignore_ascii_case(&pattern))
+    }
+
+    /// Leave out the type `ext`, or copy it again.
+    pub fn set_type_left_out(&mut self, ext: &str, left_out: bool) {
+        let pattern = type_pattern(ext);
+        let mut parts: Vec<String> = self
+            .get(Field::Exclude)
+            .split(';')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && !p.eq_ignore_ascii_case(&pattern))
+            .map(str::to_owned)
+            .collect();
+        if left_out {
+            parts.push(pattern);
+        }
+        self.set(Field::Exclude, parts.join("; "));
+    }
+
+    /// Clear every filter.
+    pub fn clear_filters(&mut self) {
+        for f in Field::FILTERS {
+            self.set(f, "");
+        }
+        self.frames_keep_other = false;
     }
 
     /// The copy the form describes, or what is wrong with each field.
@@ -437,6 +537,7 @@ impl FormValues {
                     include,
                     exclude,
                     frames,
+                    frames_keep_other: self.frames_keep_other,
                     min_size,
                     max_size,
                     newer_than,
@@ -445,6 +546,16 @@ impl FormValues {
             }),
             _ => Err(errors),
         }
+    }
+}
+
+/// The exclude pattern for a file type: `*.wav`; files without an
+/// extension (`""`) have none.
+fn type_pattern(ext: &str) -> String {
+    if ext.is_empty() {
+        "*.".to_owned()
+    } else {
+        format!("*.{ext}")
     }
 }
 

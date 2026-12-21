@@ -88,6 +88,14 @@ service Agent {
   // Free and total space of the disk a folder on this PC is on (or would
   // be on, if it does not exist yet).
   rpc DiskSpace(DiskSpaceRequest) returns (DiskSpaceReply);
+  // What a copy of files and folders on this PC would take with a filter:
+  // counts, file types, and a page of the files with why each is left
+  // out. The first call starts listing the sources in the background;
+  // call again (any filter) until `complete`. The list is kept for the
+  // next calls with the same sources.
+  rpc PreviewFiles(PreviewRequest) returns (PreviewPage);
+  // Stop listing those sources and forget the list.
+  rpc CancelPreview(PreviewCancel) returns (PreviewCancel);
   // Accept an offer: copy it into `dest`, or into the receive folder.
   rpc AcceptOffer(AcceptOfferRequest) returns (JobRef);
   // Decline an offer; the sending PC hears of it.
@@ -122,6 +130,54 @@ enum DropState {
   DROP_CANCELLED = 7;
   // Not copied within 24 hours.
   DROP_EXPIRED = 8;
+}
+
+message PreviewRequest {
+  // Files and folders on this PC, full paths; each is copied as its own
+  // job, so the filter sees paths inside each.
+  repeated string sources = 1;
+  Filter filter = 2;
+  // Files listed: 0 all, 1 copied, 2 left out.
+  uint32 show = 3;
+  uint64 offset = 4;
+  // At most this many (at most 500).
+  uint32 limit = 5;
+}
+
+message PreviewPage {
+  // The sources are listed completely (the counts are final).
+  bool complete = 1;
+  uint64 files = 2;
+  uint64 bytes = 3;
+  uint64 included = 4;
+  uint64 included_bytes = 5;
+  // By extension (lowercase, "" for none), most files first.
+  repeated ExtensionCount extensions = 6;
+  repeated PreviewFile entries = 7;
+  // Files matching `show`, for paging.
+  uint64 shown = 8;
+  // Why listing stopped early, if it did.
+  string error = 9;
+}
+
+message ExtensionCount {
+  string extension = 1;
+  uint64 files = 2;
+  uint64 included = 3;
+}
+
+message PreviewFile {
+  // As copied: inside its folder source, after the folder's name when
+  // there are several sources.
+  string path = 1;
+  uint64 size = 2;
+  bool included = 3;
+  // Why it is left out.
+  string why = 4;
+}
+
+message PreviewCancel {
+  repeated string sources = 1;
 }
 
 message DiskSpaceRequest {
@@ -617,6 +673,9 @@ message Filter {
   // newer_than keeps mtime >= value, older_than keeps mtime < value.
   optional int64 newer_than = 7;
   optional int64 older_than = 8;
+  // The frame range applies to image-sequence files only (.dpx, .exr,
+  // .tif…); sound, ALE, CDL and other files are kept.
+  bool frames_keep_other = 9;
 }
 
 message JobRef {

@@ -49,6 +49,8 @@ struct FakeAgent {
     sends: Arc<Mutex<Vec<gannet_api::v1::SendDropRequest>>>,
     /// Outbound copies stopped.
     stops: Arc<Mutex<Vec<u64>>>,
+    /// Files & Filters previews asked for.
+    previews: Arc<Mutex<Vec<gannet_api::v1::PreviewRequest>>>,
 }
 
 /// What the fake agent says about a second export.
@@ -306,6 +308,89 @@ impl Agent for FakeAgent {
         Ok(Response::new(PeerExports {
             names: vec!["reel".into(), "scans".into()],
         }))
+    }
+
+    async fn preview_files(
+        &self,
+        r: Request<gannet_api::v1::PreviewRequest>,
+    ) -> Result<Response<gannet_api::v1::PreviewPage>, Status> {
+        use gannet_api::v1::{ExtensionCount, PreviewFile, PreviewPage};
+        let r = r.into_inner();
+        self.previews.lock().unwrap().push(r.clone());
+        let f = r.filter.unwrap_or_default();
+        // Four frames, a sound and notes; *.txt and frames 1-2 are known.
+        let files = [
+            ("reel/f_0001.dpx", true),
+            ("reel/f_0002.dpx", true),
+            ("reel/f_0003.dpx", true),
+            ("reel/f_0004.dpx", true),
+            ("reel/sound.wav", false),
+            ("reel/notes.txt", false),
+        ];
+        let entries: Vec<PreviewFile> = files
+            .iter()
+            .map(|(path, frame)| {
+                let late = path.ends_with("3.dpx") || path.ends_with("4.dpx");
+                let why = if path.ends_with(".txt") && f.exclude.contains(&"*.txt".to_owned()) {
+                    "excluded by *.txt"
+                } else if f.frame_last == Some(2) && *frame && late {
+                    "frame is outside the range"
+                } else if f.frame_last.is_some() && !*frame && !f.frames_keep_other {
+                    "no frame number"
+                } else {
+                    ""
+                };
+                PreviewFile {
+                    path: (*path).into(),
+                    size: 1_000,
+                    included: why.is_empty(),
+                    why: why.into(),
+                }
+            })
+            .collect();
+        let included = entries.iter().filter(|e| e.included).count() as u64;
+        let shown: Vec<PreviewFile> = entries
+            .into_iter()
+            .filter(|e| match r.show {
+                1 => e.included,
+                2 => !e.included,
+                _ => true,
+            })
+            .collect();
+        Ok(Response::new(PreviewPage {
+            complete: true,
+            files: 6,
+            bytes: 6_000,
+            included,
+            included_bytes: included * 1_000,
+            extensions: vec![
+                ExtensionCount {
+                    extension: "dpx".into(),
+                    files: 4,
+                    included: 4,
+                },
+                ExtensionCount {
+                    extension: "txt".into(),
+                    files: 1,
+                    included: 1,
+                },
+                ExtensionCount {
+                    extension: "wav".into(),
+                    files: 1,
+                    included: 1,
+                },
+            ],
+            shown: shown.len() as u64,
+            entries: shown,
+            error: String::new(),
+        }))
+    }
+
+    async fn cancel_preview(
+        &self,
+        r: Request<gannet_api::v1::PreviewCancel>,
+    ) -> Result<Response<gannet_api::v1::PreviewCancel>, Status> {
+        Ok(Response::new(r.into_inner()))
     }
 
     async fn list_peer_dir(&self, r: Request<PeerDirRequest>) -> Result<Response<PeerDir>, Status> {
@@ -982,6 +1067,70 @@ async fn files_dropped_on_the_window_become_one_local_job_each(cx: &mut TestAppC
     settle(cx);
     // The Source tile lists the devices to copy from.
     assert!(shown(cx, handle, &format!("source-pick-{draft}-0")));
+}
+
+#[gpui_kit::test]
+async fn files_and_filters_shows_what_a_filter_leaves_out_and_applies_it(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "files", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let (a, b) = if cfg!(windows) {
+        (r"C:\scans\reel", r"C:\scans\reel2")
+    } else {
+        ("/scans/reel", "/scans/reel2")
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.copy_here(vec![a.into(), b.into()], window, cx)
+        });
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    // The card counts the files without waiting for anything.
+    wait_until(cx, "the count on the card", |cx| {
+        shown(cx, handle, &format!("draft-count-{draft}"))
+    });
+    click(cx, handle, &format!("chip-more-{draft}"));
+    let dialog = cx.read(|cx| view.read(cx).files_dialog().unwrap().clone());
+    wait_until(cx, "the files", |cx| {
+        cx.read(|cx| dialog.read(cx).page().is_some())
+    });
+    assert!(shown(cx, handle, "files-row-5"));
+
+    // Leave out .txt with its chip, set a frame range, keep the sound.
+    click(cx, handle, "files-type-txt");
+    type_into(cx, handle, "files-7".into(), "1-2");
+    click(cx, handle, "files-keep-other");
+    wait_until(cx, "the filtered counts", |cx| {
+        cx.read(|cx| dialog.read(cx).page().is_some_and(|p| p.included == 3))
+    });
+    let last = agent.previews.lock().unwrap().last().cloned().unwrap();
+    let f = last.filter.unwrap();
+    assert_eq!(f.exclude, ["*.txt"]);
+    assert_eq!((f.frame_first, f.frame_last), (Some(1), Some(2)));
+    assert!(f.frames_keep_other);
+    // Left out lists those files, with why.
+    click(cx, handle, "files-show-2");
+    wait_until(cx, "the files left out", |cx| {
+        cx.read(|cx| {
+            dialog
+                .read(cx)
+                .page()
+                .is_some_and(|p| p.entries.iter().all(|e| !e.why.is_empty()) && p.shown == 3)
+        })
+    });
+
+    // Apply puts the filters on the draft; the card counts them.
+    click(cx, handle, "files-apply");
+    settle(cx);
+    cx.read(|cx| {
+        let d = view.read(cx).new_copy_form().read(cx).values().clone();
+        assert_eq!(d.get(Field::Exclude), "*.txt");
+        assert_eq!(d.get(Field::Frames), "1-2");
+        assert!(d.frames_keep_other);
+        assert_eq!(d.filters_set(), 2);
+    });
+    assert!(!shown(cx, handle, "files-dialog"), "Apply closes it");
 }
 
 #[gpui_kit::test]

@@ -39,6 +39,7 @@ struct Saved {
     local_sources: Vec<String>,
     move_sources: bool,
     send_to: Option<crate::copy_form::SendTarget>,
+    frames_keep_other: bool,
 }
 
 impl Saved {
@@ -55,6 +56,7 @@ impl Saved {
             local_sources: v.local_sources.clone(),
             move_sources: v.move_sources,
             send_to: v.send_to.clone(),
+            frames_keep_other: v.frames_keep_other,
         }
     }
 
@@ -71,6 +73,7 @@ impl Saved {
             local_sources: self.local_sources.clone(),
             move_sources: self.move_sources,
             send_to: self.send_to.clone(),
+            frames_keep_other: self.frames_keep_other,
             ..FormValues::default()
         };
         for (i, t) in self.text.iter().enumerate().take(v.text.len()) {

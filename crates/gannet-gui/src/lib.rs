@@ -10,6 +10,7 @@ pub mod agent_link;
 pub mod autostart;
 pub mod copy_form;
 pub mod drafts;
+pub mod files_dialog;
 pub mod job_detail;
 pub mod jobs_view;
 pub mod model;

@@ -63,6 +63,13 @@ pub enum Command {
     Report(u64, oneshot::Sender<Result<JobReport, String>>),
     /// Free and total space where a folder on this PC is.
     DiskSpace(String, oneshot::Sender<Result<(u64, u64), String>>),
+    /// What a copy of files on this PC would take with a filter.
+    Preview(
+        Box<gannet_api::v1::PreviewRequest>,
+        oneshot::Sender<Result<gannet_api::v1::PreviewPage, String>>,
+    ),
+    /// Stop listing those sources.
+    CancelPreview(Vec<String>),
     /// Fetch a page of a job's files.
     Files(JobFilesRequest, oneshot::Sender<Result<JobFiles, String>>),
     /// Ask a sender for its exports.
@@ -347,6 +354,25 @@ impl AgentLink {
             let _ = tx.send(Err(LINK_ENDED.into()));
         }
         rx
+    }
+
+    /// What copying `request.sources` with its filter would take.
+    pub fn preview(
+        &self,
+        request: gannet_api::v1::PreviewRequest,
+    ) -> oneshot::Receiver<Result<gannet_api::v1::PreviewPage, String>> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::Preview(_, tx))) =
+            self.commands.send(Command::Preview(Box::new(request), tx))
+        {
+            let _ = tx.send(Err(LINK_ENDED.into()));
+        }
+        rx
+    }
+
+    /// Stop listing `sources` for previews.
+    pub fn cancel_preview(&self, sources: Vec<String>) {
+        let _ = self.commands.send(Command::CancelPreview(sources));
     }
 
     pub fn report(&self, id: u64) -> oneshot::Receiver<Result<JobReport, String>> {
@@ -714,6 +740,23 @@ async fn serve(
                     }
                     let _ = reply.send(result);
                 }
+                Command::Preview(request, reply) => {
+                    let mut c = client.clone();
+                    let answer = tokio::time::timeout(CALL_TIMEOUT, c.preview_files(*request)).await;
+                    let _ = reply.send(match answer {
+                        Ok(Ok(r)) => Ok(r.into_inner()),
+                        Ok(Err(status)) => Err(status.message().to_owned()),
+                        Err(_) => Err("the agent did not answer in time".into()),
+                    });
+                }
+                Command::CancelPreview(sources) => {
+                    let mut c = client.clone();
+                    let _ = tokio::time::timeout(
+                        CALL_TIMEOUT,
+                        c.cancel_preview(gannet_api::v1::PreviewCancel { sources }),
+                    )
+                    .await;
+                }
                 Command::DiskSpace(path, reply) => {
                     let mut c = client.clone();
                     let answer = tokio::time::timeout(
@@ -844,6 +887,10 @@ fn drain(
             Command::DiskSpace(_, reply) => {
                 let _ = reply.send(Err(why.to_owned()));
             }
+            Command::Preview(_, reply) => {
+                let _ = reply.send(Err(why.to_owned()));
+            }
+            Command::CancelPreview(_) => {}
             Command::PeerExports(_, reply) => {
                 let _ = reply.send(Err(why.to_owned()));
             }

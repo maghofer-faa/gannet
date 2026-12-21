@@ -7,6 +7,7 @@ pub mod drops;
 pub mod history;
 pub mod identity;
 pub mod moving;
+pub mod preview;
 pub mod report;
 pub mod service;
 pub mod settings;

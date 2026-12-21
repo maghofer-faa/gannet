@@ -81,6 +81,10 @@ pub struct FilterArgs {
     /// are left out.
     #[arg(long, value_name = "RANGE", value_parser = copy::parse_frames)]
     pub frames: Option<FrameRange>,
+    /// With --frames: apply the range to image-sequence files only (.dpx,
+    /// .exr, .tif…) and keep the others (sound, ALE, CDL…).
+    #[arg(long, requires = "frames")]
+    pub keep_other_files: bool,
     /// Smallest file to copy: `500`, `10M`, `1.5G`, `4MiB`.
     #[arg(long, value_name = "SIZE", value_parser = copy::parse_size)]
     pub min_size: Option<u64>,
@@ -148,6 +152,7 @@ impl FilterArgs {
             include: self.include.clone(),
             exclude: self.exclude.clone(),
             frames: self.frames,
+            frames_keep_other: self.keep_other_files,
             min_size: self.min_size,
             max_size: self.max_size,
             newer_than: self.newer_than,
