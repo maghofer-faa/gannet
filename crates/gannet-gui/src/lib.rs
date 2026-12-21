@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 pub mod agent_link;
+pub mod autostart;
 pub mod copy_form;
 pub mod drafts;
 pub mod job_detail;

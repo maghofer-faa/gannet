@@ -18,6 +18,18 @@ Status: early development (Milestone 1, CLI prototype).
 | `gannet-gui` | bin | GPUI + GPUI Kit client (Milestone 3). |
 | `bench/gannet-bench` | bin | Benchmark harness, compares against robocopy over SMB. |
 
+## Download
+
+Builds for Windows (installer, or a zip to run without installing), Linux
+(AppImage, or a tar.gz) and macOS on Apple silicon (dmg, or a tar.gz; not
+signed yet, so right-click → Open the first time) are on the
+[releases page](https://github.com/maghofer-faa/gannet/releases). Each has
+the window (`gannet-gui`), the agent (`gannet-agent`) and the command line
+(`gannet`). The window starts the agent installed beside it when none is
+running; the Windows installer can also start it at logon, so copies
+continue after a restart. A release is made by pushing a version tag:
+`git tag v0.2.0 && git push origin v0.2.0`.
+
 ## Try it
 
 On the machine that has the files (the sender), export a folder:

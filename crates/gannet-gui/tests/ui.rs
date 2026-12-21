@@ -942,7 +942,7 @@ async fn a_rows_detail_lists_problems_and_resolves_conflicts(cx: &mut TestAppCon
     .unwrap();
     settle(cx);
     // A click selects the row; Ctrl+\ opens the side panel on it.
-    press(cx, handle, "ctrl-\\");
+    press(cx, handle, PANEL_KEY);
     let detail = cx.read(|cx| view.read(cx).job_detail().clone());
     cx.read(|cx| {
         assert!(view.read(cx).is_detail_open());
@@ -1226,15 +1226,22 @@ async fn the_detail_pane_closes_and_gives_the_list_its_width_back(cx: &mut TestA
     .unwrap();
     settle(cx);
     // A click selects the row; Ctrl+\ opens the side panel on it.
-    press(cx, handle, "ctrl-\\");
+    press(cx, handle, PANEL_KEY);
     assert!(shown(cx, handle, "detail-pane"));
-    press(cx, handle, "ctrl-\\");
+    press(cx, handle, PANEL_KEY);
     cx.read(|cx| {
         assert!(!view.read(cx).is_detail_open());
         assert_eq!(view.read(cx).job_detail().read(cx).id(), None);
     });
     assert!(!shown(cx, handle, "detail-pane"));
 }
+
+/// The shortcut that opens or closes the selected card.
+const PANEL_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-\\"
+} else {
+    "ctrl-\\"
+};
 
 /// Press `key` in the window.
 fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
@@ -1292,7 +1299,7 @@ async fn escape_closes_the_detail_and_the_row_menu_copies_again(cx: &mut TestApp
     .unwrap();
     settle(cx);
     // A click selects the row; Ctrl+\ opens the side panel on it.
-    press(cx, handle, "ctrl-\\");
+    press(cx, handle, PANEL_KEY);
     cx.read(|cx| assert!(view.read(cx).is_detail_open()));
     press(cx, handle, "escape");
     cx.read(|cx| assert!(!view.read(cx).is_detail_open()));
@@ -1395,7 +1402,7 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
     .unwrap();
     settle(cx);
     // A click selects the row; Ctrl+\ opens the side panel on it.
-    press(cx, handle, "ctrl-\\");
+    press(cx, handle, PANEL_KEY);
     cx.read(|cx| {
         assert_eq!(
             view.read(cx).tab(),
@@ -1566,7 +1573,7 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
     })
     .unwrap();
     // Closing the panel keeps the draft.
-    press(cx, handle, "ctrl-\\");
+    press(cx, handle, PANEL_KEY);
     cx.read(|cx| assert_eq!(view.read(cx).drafts().len(), 1));
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| v.open_draft(draft, window, cx));

@@ -13,13 +13,22 @@ use gpui_kit::{
 
 fn main() {
     // `--api PATH`: talk to the agent on another pipe or socket (as the
-    // CLI's --api does).
+    // CLI's --api does). `--start-agent`: only start the agent installed
+    // beside the window, if none runs (what the installer runs at logon).
     let mut args = std::env::args().skip(1);
     let endpoint = match (args.next().as_deref(), args.next()) {
-        (None, _) => Endpoint::default_for_user(),
+        (None, _) => {
+            let endpoint = Endpoint::default_for_user();
+            gannet_gui::autostart::ensure_agent(&endpoint);
+            endpoint
+        }
+        (Some("--start-agent"), None) => {
+            let ok = gannet_gui::autostart::ensure_agent(&Endpoint::default_for_user());
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         (Some("--api"), Some(path)) => Endpoint(path.into()),
         _ => {
-            eprintln!("usage: gannet-gui [--api PATH]");
+            eprintln!("usage: gannet-gui [--api PATH | --start-agent]");
             std::process::exit(2);
         }
     };

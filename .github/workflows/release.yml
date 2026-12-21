@@ -1,0 +1,139 @@
+name: Release
+
+# A version tag (v0.2.0, v0.2.0-rc1, …) builds gannet for Windows (setup
+# and zip), Linux (AppImage and tar.gz) and macOS (dmg and tar.gz) and
+# publishes the builds as a GitHub release; a tag with a
+# hyphen is marked as a pre-release. Run by hand (Actions → Release → Run
+# workflow), it builds the same files as workflow artifacts and publishes
+# nothing.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p gannet-gui -p gannet-agent -p gannet-cli
+      - name: Package
+        shell: pwsh
+        run: |
+          $name = "gannet-${{ github.ref_name }}-windows-x86_64"
+          New-Item -ItemType Directory -Force dist/$name | Out-Null
+          Copy-Item target/release/gannet-gui.exe, target/release/gannet-agent.exe, target/release/gannet.exe dist/$name/
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE dist/$name/
+          Compress-Archive -Path dist/$name -DestinationPath dist/$name.zip
+          Remove-Item -Recurse dist/$name
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          # The installer's version: the tag without its v (a run by hand
+          # gets the crate's version, marked dev).
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          if ("${{ github.ref_type }}" -ne "tag") {
+            $crate = (Select-String -Path Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+            $version = "$crate-dev"
+          }
+          & $iscc /Q "/DVersion=$version" "/DFileVersion=${{ github.ref_name }}" "/DBinDir=$PWD\target\release" "/DOutDir=$PWD\dist" installer\windows\gannet.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+
+  linux:
+    # The oldest supported Ubuntu, so the builds run on older glibc too.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc g++ clang libfontconfig-dev libwayland-dev \
+            libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1 file
+      - name: AppImage
+        run: scripts/build-appimage.sh --here --out dist-appimage
+      - name: Package
+        run: |
+          name="gannet-${GITHUB_REF_NAME}-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp -L dist-appimage/gannet-x86_64.AppImage "dist/$name.AppImage"
+          cp target/release/gannet-gui target/release/gannet-agent target/release/gannet \
+            contrib/gannet-agent.service README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*
+
+  macos:
+    # Apple silicon; the builds are not signed (right-click → Open the
+    # first time).
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - uses: Swatinem/rust-cache@v2
+      - name: App and disk image
+        run: scripts/build-dmg.sh --version "${GITHUB_REF_NAME}" --out dist
+      - name: Package
+        run: |
+          name="gannet-${GITHUB_REF_NAME}-macos-arm64"
+          mkdir -p "dist/$name"
+          cp target/release/gannet-gui target/release/gannet-agent target/release/gannet \
+            README.md LICENSE-MIT LICENSE-APACHE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*
+
+  publish:
+    # macOS runners are sometimes not available for a while: the release
+    # goes out with the Windows and Linux builds then, and the macOS ones
+    # can be added by running the job again.
+    if: >-
+      always() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.windows.result == 'success' && needs.linux.result == 'success'
+    needs: [windows, linux, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: cd dist && sha256sum * > SHA256SUMS.txt
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pre=""
+          case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
+          # A release that exists (a job run again) gets the files added.
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+              --title "gannet $GITHUB_REF_NAME" --generate-notes $pre
+          fi
