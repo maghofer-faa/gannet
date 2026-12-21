@@ -155,6 +155,9 @@ pub struct JobsView {
     _refresh: Task<()>,
     _detail_events: gpui_kit::Subscription,
     _remote_events: gpui_kit::Subscription,
+    /// Copies other PCs made from this one while the window was open: the
+    /// last state seen, whether it ended, and when (seconds).
+    outbound_seen: std::collections::BTreeMap<u64, (gannet_api::v1::Outbound, bool, u64)>,
     /// Copies set up but not started, and the one the panel shows.
     drafts: crate::drafts::Drafts,
     panel_draft: Option<u64>,
@@ -314,6 +317,7 @@ impl JobsView {
             _refresh: refresh,
             _detail_events: detail_events,
             _remote_events: remote_events,
+            outbound_seen: Default::default(),
             drafts,
             panel_draft: None,
             _form_events: form_events,
@@ -376,8 +380,8 @@ impl JobsView {
 
     /// Show job `id` in the detail pane beside the list.
     pub fn open_detail(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        // Something sent has no detail of its own yet.
-        if cards::is_sent(id) {
+        // Sent, outbound and offered: no detail of their own yet.
+        if cards::has_no_detail(id) {
             return;
         }
         if crate::drafts::is_draft(id) {
@@ -814,37 +818,84 @@ impl JobsView {
         // Rows Clear finished took away stay away; the rest are counted for
         // each filter, and the chosen one decides what shows.
         let cleared = prefs::current(cx).cleared_before.unwrap_or(0);
-        let mut rows: Vec<JobRow> = self.drafts.list().iter().map(crate::drafts::row).collect();
-        // What this PC sent, newest first, then the jobs.
+        // Offers waiting for an answer first, then drafts, what this PC sent
+        // and what other PCs copy from it (newest first), then the jobs.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let live: std::collections::BTreeSet<u64> =
+            snapshot.outbound.iter().map(|o| o.id).collect();
+        for o in &snapshot.outbound {
+            // When it ended: the first time it was seen ended.
+            let at = match self.outbound_seen.get(&o.id) {
+                Some((_, true, at)) => *at,
+                _ => now,
+            };
+            self.outbound_seen.insert(o.id, (o.clone(), o.ended, at));
+        }
+        for (id, seen) in self.outbound_seen.iter_mut() {
+            if !live.contains(id) && !seen.1 {
+                seen.1 = true;
+                seen.2 = now;
+            }
+        }
+        let mut extra: std::collections::HashMap<u64, cards::Card> = Default::default();
+        let mut order: Vec<u64> = Vec::new();
+        if let Some(drops) = &snapshot.drops {
+            for offer in crate::remote_view::offer_cards(drops) {
+                let c = cards::offer_card(&offer);
+                order.push(c.row.id);
+                extra.insert(c.row.id, c);
+            }
+        }
+        let offers_end = order.len();
         let mut sent: Vec<&gannet_api::v1::SentDrop> = snapshot
             .drops
             .as_ref()
             .map(|d| d.sent.iter().collect())
             .unwrap_or_default();
         sent.sort_by_key(|d| std::cmp::Reverse(d.created_unix));
-        let sent_cards: std::collections::HashMap<u64, cards::Card> = sent
-            .into_iter()
-            .map(cards::sent_card)
-            .map(|c| (c.row.id, c))
+        let mut later: Vec<(u64, u64)> = Vec::new();
+        for d in sent {
+            let mut c = cards::sent_card(d);
+            c.outbound = snapshot
+                .outbound
+                .iter()
+                .find(|o| !o.drop_token.is_empty() && o.drop_token == d.token)
+                .cloned();
+            later.push((d.created_unix, c.row.id));
+            extra.insert(c.row.id, c);
+        }
+        for (o, ended, at) in self.outbound_seen.values() {
+            // A drop's copy shows on the drop's own card.
+            if !o.drop_token.is_empty() {
+                continue;
+            }
+            let c = cards::outbound_card(o, *ended);
+            later.push((o.started_unix.max(if *ended { *at } else { 0 }), c.row.id));
+            extra.insert(c.row.id, c);
+        }
+        later.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+        let mut rows: Vec<JobRow> = order[..offers_end]
+            .iter()
+            .map(|id| extra[id].row.clone())
             .collect();
-        let mut sent_rows: Vec<JobRow> = sent_cards.values().map(|c| c.row.clone()).collect();
-        sent_rows.sort_by_key(|r| {
-            std::cmp::Reverse(
-                sent_cards[&r.id]
-                    .sent
-                    .as_ref()
-                    .map_or(0, |d| d.created_unix),
-            )
-        });
-        rows.extend(sent_rows);
+        rows.extend(self.drafts.list().iter().map(crate::drafts::row));
+        rows.extend(later.iter().map(|(_, id)| extra[id].row.clone()));
         rows.extend(snapshot.rows());
-        rows.retain(|r| {
-            let ended = match sent_cards.get(&r.id) {
-                Some(c) => c.sent.as_ref().map(|d| d.created_unix),
-                None => snapshot.jobs.get(&r.id).and_then(ended_unix),
-            };
-            !(clears(r.status) && ended.is_some_and(|at| at <= cleared))
-        });
+        let ended_at = |id: u64| -> Option<u64> {
+            match extra.get(&id) {
+                Some(c) if c.sent.is_some() => c.sent.as_ref().map(|d| d.created_unix),
+                Some(c) if c.outbound.is_some() => self
+                    .outbound_seen
+                    .values()
+                    .find(|(o, ..)| cards::outbound_id(o.id) == id)
+                    .map(|(_, _, at)| *at),
+                Some(_) => None,
+                None => snapshot.jobs.get(&id).and_then(ended_unix),
+            }
+        };
+        rows.retain(|r| !(clears(r.status) && ended_at(r.id).is_some_and(|at| at <= cleared)));
         self.has_jobs = !rows.is_empty();
         self.clearable = rows.iter().any(|r| clears(r.status));
         self.filter_counts =
@@ -854,13 +905,16 @@ impl JobsView {
         rows.retain(|r| filter.keeps(r.status));
         self.cards = rows
             .into_iter()
-            .map(|row| match sent_cards.get(&row.id) {
+            .map(|row| match extra.get(&row.id) {
                 Some(c) => c.clone(),
                 None => cards::Card {
                     job: snapshot.jobs.get(&row.id).cloned(),
                     pace: snapshot.pace.get(&row.id).cloned(),
                     draft: self.drafts.get(row.id).map(|d| d.values.clone()),
                     sent: None,
+                    outbound: None,
+                    ended: false,
+                    offer: None,
                     row,
                 },
             })

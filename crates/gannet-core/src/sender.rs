@@ -28,7 +28,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -214,7 +214,58 @@ struct Job {
     buffered: bool,
     /// The device that opened it; only it may attach more streams.
     peer: Option<Fingerprint>,
+    /// What was asked for: the export (or `drop/<token>`) and the path in it.
+    root: String,
+    sub: Option<String>,
+    /// When it was opened, seconds since the Unix epoch.
+    started_unix: u64,
+    /// What was sent, and whether it was stopped: shared with the
+    /// sender's list, which keeps it after the job ends.
+    stats: Arc<JobStats>,
 }
+
+/// A job's counters, kept by the sender after the job ends.
+#[derive(Debug, Default)]
+struct JobStats {
+    /// Bytes and files sent so far (a file counts once it is sent whole).
+    bytes_sent: AtomicU64,
+    files_sent: AtomicU64,
+    /// What the scan found.
+    files_total: AtomicU64,
+    bytes_total: AtomicU64,
+    /// Stopped on this PC: every read is refused from now on.
+    stopped: AtomicBool,
+}
+
+/// Ended jobs [`Sender::outbound`] keeps listing.
+const ENDED_KEPT: usize = 20;
+
+/// A job a receiver is copying from this sender, as [`Sender::outbound`]
+/// reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutboundJob {
+    pub id: u64,
+    /// The export, or `drop/<token>` for a drop.
+    pub root: String,
+    /// The folder or file in it, if one was asked for.
+    pub sub: Option<String>,
+    /// The receiving device's key, if it proved one.
+    pub peer: Option<Fingerprint>,
+    /// Where it connected from.
+    pub from: Option<SocketAddr>,
+    /// What the scan found so far.
+    pub files_total: u64,
+    pub bytes_total: u64,
+    pub files_sent: u64,
+    pub bytes_sent: u64,
+    pub started_unix: u64,
+    pub stopped: bool,
+    /// The receiver is done with it (finished, stopped or gone).
+    pub ended: bool,
+}
+
+/// Why a read of a stopped job is refused.
+const STOPPED: &str = "stopped by the sending PC";
 
 impl Job {
     /// Reply to `OpenJob`/`AttachJob`. Counts are what is known so far; the
@@ -274,7 +325,17 @@ pub struct Sender {
     drops: RwLock<HashMap<String, DropExport>>,
     /// Jobs stay attachable while at least one stream holds them.
     jobs: Mutex<HashMap<u64, Weak<Job>>>,
+    /// Every job opened, oldest first, the ended ones kept a while.
+    outbound: Mutex<Vec<OutboundEntry>>,
     next_job: AtomicU64,
+}
+
+/// A job in [`Sender::outbound`]'s list.
+#[derive(Debug)]
+struct OutboundEntry {
+    job: Weak<Job>,
+    stats: Arc<JobStats>,
+    info: OutboundJob,
 }
 
 /// Why a read request could not be served.
@@ -293,6 +354,7 @@ impl Sender {
             drops: RwLock::new(HashMap::new()),
             cfg,
             jobs: Mutex::new(HashMap::new()),
+            outbound: Mutex::new(Vec::new()),
             next_job: AtomicU64::new(1),
         })
     }
@@ -524,7 +586,7 @@ impl Sender {
 
         let job = match next {
             Msg::OpenJob { root, sub_path } => {
-                match self.open_job(&root, sub_path.as_deref(), peer) {
+                match self.open_job(&root, sub_path.as_deref(), peer, from) {
                     Ok((job, target)) => {
                         if let (Some(token), Some(peer), Some(h)) =
                             (proto::drop_token(&root), peer, &self.cfg.drops)
@@ -693,6 +755,7 @@ impl Sender {
         root: &str,
         sub: Option<&str>,
         peer: Option<Fingerprint>,
+        from: Option<SocketAddr>,
     ) -> Result<(Arc<Job>, PathBuf), (ErrorCode, String)> {
         let export = self.root_path(root, peer.as_ref());
         let Some(export) = export else {
@@ -724,7 +787,48 @@ impl Sender {
             entries: RwLock::new(Vec::new()),
             buffered,
             peer,
+            root: root.to_owned(),
+            sub: sub.map(str::to_owned),
+            started_unix: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs()),
+            stats: Arc::new(JobStats::default()),
         });
+        {
+            let mut outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+            outbound.push(OutboundEntry {
+                job: Arc::downgrade(&job),
+                stats: Arc::clone(&job.stats),
+                info: OutboundJob {
+                    id,
+                    root: job.root.clone(),
+                    sub: job.sub.clone(),
+                    peer,
+                    from,
+                    files_total: 0,
+                    bytes_total: 0,
+                    files_sent: 0,
+                    bytes_sent: 0,
+                    started_unix: job.started_unix,
+                    stopped: false,
+                    ended: false,
+                },
+            });
+            // Keep the running ones and the last few that ended.
+            let ended = outbound
+                .iter()
+                .filter(|e| e.job.strong_count() == 0)
+                .count();
+            let mut drop = ended.saturating_sub(ENDED_KEPT);
+            outbound.retain(|e| {
+                if drop > 0 && e.job.strong_count() == 0 {
+                    drop -= 1;
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         let mut jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         jobs.retain(|_, w| w.strong_count() > 0);
         jobs.insert(id, Arc::downgrade(&job));
@@ -733,6 +837,49 @@ impl Sender {
 
     /// Job `id`, if it is open and `peer` opened it (job IDs are easy to
     /// guess; the device is not).
+    /// The jobs receivers are copying from this sender now, oldest first.
+    pub fn outbound(&self) -> Vec<OutboundJob> {
+        let outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+        outbound
+            .iter()
+            .map(|e| {
+                // A running job: what its scan found so far.
+                if let Some(job) = e.job.upgrade() {
+                    let entries = job.entries.read().unwrap_or_else(|p| p.into_inner());
+                    e.stats
+                        .files_total
+                        .store(entries.len() as u64, Ordering::Relaxed);
+                    e.stats
+                        .bytes_total
+                        .store(entries.iter().map(|x| x.size).sum(), Ordering::Relaxed);
+                }
+                OutboundJob {
+                    files_total: e.stats.files_total.load(Ordering::Relaxed),
+                    bytes_total: e.stats.bytes_total.load(Ordering::Relaxed),
+                    files_sent: e.stats.files_sent.load(Ordering::Relaxed),
+                    bytes_sent: e.stats.bytes_sent.load(Ordering::Relaxed),
+                    stopped: e.stats.stopped.load(Ordering::Relaxed),
+                    ended: e.job.strong_count() == 0,
+                    ..e.info.clone()
+                }
+            })
+            .collect()
+    }
+
+    /// Stop job `id`: every read of it is refused from now on (the
+    /// receiver's job ends with its files not copied, to be resumed
+    /// later). Returns whether the job was open.
+    pub fn stop_job(&self, id: u64) -> bool {
+        let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        match jobs.get(&id).and_then(Weak::upgrade) {
+            Some(job) => {
+                job.stats.stopped.store(true, Ordering::Relaxed);
+                true
+            }
+            None => false,
+        }
+    }
+
     fn attach(&self, id: u64, peer: Option<&Fingerprint>) -> Option<Arc<Job>> {
         let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         jobs.get(&id)?
@@ -802,10 +949,17 @@ impl Sender {
                 return Ok(false);
             }
         };
-        job.entries
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .extend(pending.iter().cloned());
+        {
+            let mut entries = job.entries.write().unwrap_or_else(|p| p.into_inner());
+            entries.extend(pending.iter().cloned());
+            // The totals, kept after the job ends.
+            job.stats
+                .files_total
+                .store(entries.len() as u64, Ordering::Relaxed);
+            job.stats
+                .bytes_total
+                .store(entries.iter().map(|e| e.size).sum(), Ordering::Relaxed);
+        }
         write_msg(
             conn,
             &Msg::ManifestBatch {
@@ -967,6 +1121,9 @@ impl<S: Read + Write> Stream<S> {
     /// Serve one read. The outer error ends the connection; the inner one is
     /// a per-request refusal to report to the receiver.
     fn serve_read(&mut self, job: &Job, mut r: ReadReq) -> Result<Result<(), Refusal>, StopOr> {
+        if job.stats.stopped.load(Ordering::Relaxed) {
+            return Ok(Err(Refusal::Error(ErrorCode::Internal, STOPPED.into())));
+        }
         let Some(entry) = job.entry(r.file) else {
             return Ok(Err(Refusal::Error(
                 ErrorCode::NoSuchFile,
@@ -1031,7 +1188,7 @@ impl<S: Read + Write> Stream<S> {
             };
             let reader = s.spawn(move || read_ahead(&file, range, whole, free_rx, full_tx));
             // Dropping both channel ends stops the reader if we stop early.
-            let sent = self.send_pieces(r, &path, full_rx, free_tx);
+            let sent = self.send_pieces(job, r, &path, full_rx, free_tx);
             let (hash, free_rx) = reader
                 .join()
                 .unwrap_or_else(|p| std::panic::resume_unwind(p));
@@ -1048,12 +1205,14 @@ impl<S: Read + Write> Stream<S> {
             return Ok(Err(refusal));
         }
         write_msg(&mut self.conn, &Msg::file_end(r.req, hash)).map_err(StopOr::Proto)?;
+        job.stats.files_sent.fetch_add(1, Ordering::Relaxed);
         Ok(Ok(()))
     }
     /// Send the pieces the reader produces, within the granted credit, and
     /// hand each buffer back for reuse.
     fn send_pieces(
         &mut self,
+        job: &Job,
         r: ReadReq,
         path: &Path,
         full: mpsc::Receiver<ReadOut>,
@@ -1099,6 +1258,10 @@ impl<S: Read + Write> Stream<S> {
                 self.credit -= n as u64;
                 off += n;
                 sent += n as u64;
+                job.stats.bytes_sent.fetch_add(n as u64, Ordering::Relaxed);
+                if job.stats.stopped.load(Ordering::Relaxed) {
+                    return Ok(Err(Refusal::Error(ErrorCode::Internal, STOPPED.into())));
+                }
             }
             let _ = free.send(buf);
         }

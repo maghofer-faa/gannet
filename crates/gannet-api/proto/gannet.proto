@@ -81,6 +81,10 @@ service Agent {
   // Take back a drop this PC sent; a copy already running stops getting
   // new files.
   rpc CancelDrop(DropRef) returns (DropList);
+  // What other PCs are copying from this one now (exports and drops).
+  rpc ListOutbound(ListOutboundRequest) returns (OutboundList);
+  // Stop one: the other PC's copy ends with the rest not copied.
+  rpc StopOutbound(OutboundRef) returns (OutboundList);
   // Accept an offer: copy it into `dest`, or into the receive folder.
   rpc AcceptOffer(AcceptOfferRequest) returns (JobRef);
   // Decline an offer; the sending PC hears of it.
@@ -115,6 +119,43 @@ enum DropState {
   DROP_CANCELLED = 7;
   // Not copied within 24 hours.
   DROP_EXPIRED = 8;
+}
+
+message ListOutboundRequest {}
+
+message OutboundRef {
+  uint64 id = 1;
+}
+
+// A copy another PC makes from this one.
+message Outbound {
+  uint64 id = 1;
+  // The export, and the folder or file in it (empty: all of it).
+  string export = 2;
+  string path = 3;
+  // For a drop this PC sent: its token (export and path are empty).
+  string drop_token = 4;
+  // The receiving PC, as this one knows it (empty if it proved no key).
+  string device_name = 5;
+  string fingerprint = 6;
+  // Where it connected from.
+  string address = 7;
+  // What the scan found so far, and what was sent.
+  uint64 files_total = 8;
+  uint64 bytes_total = 9;
+  uint64 files_sent = 10;
+  uint64 bytes_sent = 11;
+  // Seconds since the Unix epoch.
+  uint64 started_unix = 12;
+  // Stopped on this PC.
+  bool stopped = 13;
+  // The other PC is done with it (finished, stopped or gone); the agent
+  // keeps the last ones listed for a while.
+  bool ended = 14;
+}
+
+message OutboundList {
+  repeated Outbound outbound = 1;
 }
 
 message SentDrop {

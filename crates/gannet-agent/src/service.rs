@@ -940,6 +940,53 @@ impl AgentService {
         }
     }
 
+    /// What other PCs copy from this one now, named as this PC knows them.
+    fn outbound_list(&self) -> gannet_api::v1::OutboundList {
+        let Some(sender) = &self.inner.sender else {
+            return Default::default();
+        };
+        let outbound = sender
+            .outbound()
+            .into_iter()
+            .map(|j| {
+                let fingerprint = j
+                    .peer
+                    .as_ref()
+                    .map(gannet_api::identity::fingerprint_hex)
+                    .unwrap_or_default();
+                let (export, path, drop_token) = match gannet_core::proto::drop_token(&j.root) {
+                    Some(token) => (String::new(), String::new(), token.to_owned()),
+                    None => (
+                        j.root.clone(),
+                        j.sub.clone().unwrap_or_default(),
+                        String::new(),
+                    ),
+                };
+                gannet_api::v1::Outbound {
+                    id: j.id,
+                    export,
+                    path,
+                    drop_token,
+                    // A PC this one does not know: its two words.
+                    device_name: self
+                        .name_of(&fingerprint)
+                        .or_else(|| j.peer.as_ref().map(gannet_api::identity::words))
+                        .unwrap_or_default(),
+                    fingerprint,
+                    address: j.from.map(|a| a.to_string()).unwrap_or_default(),
+                    files_total: j.files_total,
+                    bytes_total: j.bytes_total,
+                    files_sent: j.files_sent,
+                    bytes_sent: j.bytes_sent,
+                    started_unix: j.started_unix,
+                    stopped: j.stopped,
+                    ended: j.ended,
+                }
+            })
+            .collect();
+        gannet_api::v1::OutboundList { outbound }
+    }
+
     fn drops(&self) -> Result<&Arc<Drops>, Status> {
         self.inner
             .drops
@@ -2275,6 +2322,27 @@ impl Agent for AgentService {
 
     async fn list_drops(&self, _: Request<ListDropsRequest>) -> Result<Response<DropList>, Status> {
         Ok(Response::new(self.drop_list()))
+    }
+
+    async fn list_outbound(
+        &self,
+        _: Request<gannet_api::v1::ListOutboundRequest>,
+    ) -> Result<Response<gannet_api::v1::OutboundList>, Status> {
+        Ok(Response::new(self.outbound_list()))
+    }
+
+    async fn stop_outbound(
+        &self,
+        req: Request<gannet_api::v1::OutboundRef>,
+    ) -> Result<Response<gannet_api::v1::OutboundList>, Status> {
+        let id = req.into_inner().id;
+        let stopped = self.inner.sender.as_ref().is_some_and(|s| s.stop_job(id));
+        if !stopped {
+            return Err(Status::not_found(format!(
+                "nothing is copying {id} from this PC now"
+            )));
+        }
+        Ok(Response::new(self.outbound_list()))
     }
 
     async fn cancel_drop(&self, req: Request<DropRef>) -> Result<Response<DropList>, Status> {

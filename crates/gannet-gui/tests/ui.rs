@@ -48,6 +48,8 @@ struct FakeAgent {
     resumed: Arc<Mutex<Vec<u64>>>,
     /// Files and folders sent to other PCs.
     sends: Arc<Mutex<Vec<gannet_api::v1::SendDropRequest>>>,
+    /// Outbound copies stopped.
+    stops: Arc<Mutex<Vec<u64>>>,
 }
 
 /// What the fake agent says about a second export.
@@ -360,6 +362,37 @@ impl Agent for FakeAgent {
         Ok(Response::new(self.drops()))
     }
 
+    async fn list_outbound(
+        &self,
+        _: Request<gannet_api::v1::ListOutboundRequest>,
+    ) -> Result<Response<gannet_api::v1::OutboundList>, Status> {
+        let stopped = !self.stops.lock().unwrap().is_empty();
+        Ok(Response::new(gannet_api::v1::OutboundList {
+            outbound: vec![gannet_api::v1::Outbound {
+                id: 9,
+                export: "scans".into(),
+                path: "r1".into(),
+                device_name: "Edit bay".into(),
+                address: "10.0.0.7:51234".into(),
+                files_total: 4,
+                bytes_total: 4_000,
+                files_sent: 2,
+                bytes_sent: 2_000,
+                started_unix: 1_797_000_000,
+                stopped,
+                ..Default::default()
+            }],
+        }))
+    }
+
+    async fn stop_outbound(
+        &self,
+        r: Request<gannet_api::v1::OutboundRef>,
+    ) -> Result<Response<gannet_api::v1::OutboundList>, Status> {
+        self.stops.lock().unwrap().push(r.into_inner().id);
+        Ok(Response::new(Default::default()))
+    }
+
     async fn cancel_drop(
         &self,
         r: Request<gannet_api::v1::DropRef>,
@@ -559,7 +592,7 @@ async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         Default::default(),
-                        size(px(1100.), px(420.)),
+                        size(px(1100.), px(640.)),
                     ))),
                     ..Default::default()
                 },
@@ -600,9 +633,7 @@ async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
         window.render_frame(cx);
         let cancel = window.find_by_label("Cancel");
         assert!(cancel.visible());
-        let at = cancel.bounds().center();
-        window.pointer_down(at, MouseButton::Left, cx);
-        window.pointer_up(at, MouseButton::Left, cx);
+        window.click(cancel.path().last().unwrap().clone(), cx);
     })
     .unwrap();
     pump(cx, &view, |_| !agent.cancelled.lock().unwrap().is_empty());
@@ -1412,7 +1443,7 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let at = window
-            .find_by_label("Devices & Exports (2)")
+            .find_by_label("Devices & Exports (1)")
             .bounds()
             .center();
         window.pointer_down(at, MouseButton::Left, cx);
@@ -1491,17 +1522,7 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
     // The PC nearby can be asked to pair, and has more commands.
     cx.read(|cx| assert!(remote.read(cx).rows()[0].can_pair));
 
-    click(cx, handle, "accept-5");
-    wait_until(cx, "the accept", |cx| {
-        cx.read(|cx| remote.read(cx).offers().is_empty())
-    });
-    assert_eq!(
-        *agent.answered.lock().unwrap(),
-        [(5, true, String::new())],
-        "accepted into the receive folder"
-    );
-
-    // What this PC sent is in Transfers, taken back from its card.
+    // Offers and what this PC sent are in Transfers.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let at = window.find_by_label("Transfers").bounds().center();
@@ -1510,6 +1531,15 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
     })
     .unwrap();
     settle(cx);
+    click(cx, handle, "offer-accept-5");
+    wait_until(cx, "the accept", |cx| {
+        cx.read(|cx| remote.read(cx).offers().is_empty())
+    });
+    assert_eq!(
+        *agent.answered.lock().unwrap(),
+        [(5, true, String::new())],
+        "accepted into the receive folder"
+    );
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let at = window.find_by_label("Take back").bounds().center();
@@ -1532,7 +1562,7 @@ async fn the_filter_strip_counts_and_filters_the_jobs(cx: &mut TestAppContext) {
     pump(cx, &view, |v| v.has_jobs());
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        for label in ["All 3", "Active 2", "Needs you 1", "Finished 0"] {
+        for label in ["All 5", "Active 3", "Needs you 2", "Finished 0"] {
             assert!(window.find_by_label(label).visible(), "{label}");
         }
         assert!(window.find_by_label("Cancel").visible());
@@ -1688,12 +1718,16 @@ async fn cards_are_selected_decided_and_started_in_place(cx: &mut TestAppContext
     use gannet_api::v1::ConflictPolicy;
     let (handle, view, agent) = open(cx, "cards", RecentPeers::default()).await;
     pump(cx, &view, |v| v.has_jobs());
-    // What this PC sent comes first, then the jobs.
+    // An offer, what this PC sent and what is copied from it come first,
+    // then the jobs.
     let ids = cx.read(|cx| view.read(cx).card_ids());
-    assert_eq!(ids[1..], [5, 1]);
+    assert_eq!(ids.len(), 5);
+    assert_eq!(ids[3..], [5, 1]);
     press(cx, handle, "down");
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(ids[0])));
-    press(cx, handle, "down");
+    for _ in 0..3 {
+        press(cx, handle, "down");
+    }
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(5)));
     press(cx, handle, "down");
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(1)));
@@ -1816,4 +1850,24 @@ async fn a_transfer_to_a_device_is_sent(cx: &mut TestAppContext) {
         ]
     );
     assert!(agent.submitted.lock().unwrap().is_empty(), "no copy here");
+}
+
+/// What another PC copies from this one shows as an outbound card, and
+/// Stop reaches the agent.
+#[gpui_kit::test]
+async fn an_outbound_copy_shows_and_stops(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "outbound", RecentPeers::default()).await;
+    pump(cx, &view, |v| v.has_jobs());
+    wait_until(cx, "the outbound card", |cx| {
+        shown(cx, handle, &format!("out-state-{}", (1u64 << 60) | 9))
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find_by_label("Sending").visible());
+        let stop = window.find_by_label("Stop sending");
+        window.click(stop.path().last().unwrap().clone(), cx);
+    })
+    .unwrap();
+    wait_until(cx, "the stop", |_| !agent.stops.lock().unwrap().is_empty());
+    assert_eq!(*agent.stops.lock().unwrap(), [9]);
 }

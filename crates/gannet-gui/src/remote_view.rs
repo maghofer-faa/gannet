@@ -282,6 +282,10 @@ pub struct OfferCard {
     pub dest: String,
     /// Why the last copy failed, if one did.
     pub error: String,
+    /// The sending PC's fingerprint.
+    pub fingerprint: String,
+    /// The file or folder's name.
+    pub item: String,
 }
 
 /// The offers still waiting, newest first.
@@ -296,6 +300,8 @@ pub fn offer_cards(list: &DropList) -> Vec<OfferCard> {
             what: what_it_is(&o.item, o.dir, o.files, o.bytes),
             dest: o.dest.clone(),
             error: o.error.clone(),
+            fingerprint: o.fingerprint.clone(),
+            item: o.item.clone(),
         })
         .collect()
 }
@@ -559,13 +565,57 @@ impl RemoteView {
     /// The pairings shown.
     /// How many things wait for an answer here: offers, and requests to
     /// pair from other PCs. The Remote tab shows the count.
+    /// Requests to pair waiting for this PC's answer (offers wait in
+    /// Transfers).
     pub fn waiting_count(&self) -> usize {
-        self.offers().len()
-            + self
-                .pairings()
-                .iter()
-                .filter(|p| p.incoming && p.waiting)
-                .count()
+        self.pairings()
+            .iter()
+            .filter(|p| p.incoming && p.waiting)
+            .count()
+    }
+
+    /// Decline offer `id` from `from`.
+    pub fn decline(
+        &mut self,
+        id: u64,
+        from: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.drop_command(
+            format!("offer-{id}"),
+            DropCommand::Decline(id),
+            format!("decline what {from} sends"),
+            window,
+            cx,
+        );
+    }
+
+    /// Take what the trusted PC `fingerprint` sends without asking.
+    pub fn always_accept(
+        &mut self,
+        fingerprint: String,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.trust_command(
+            format!("ask-{fingerprint}"),
+            TrustCommand::Ask(fingerprint, false),
+            format!("change how {name}'s transfers are taken"),
+            window,
+            cx,
+        );
+    }
+
+    /// Whether offer `id` is being answered.
+    pub fn is_busy(&self, key: &str) -> bool {
+        self.busy.contains(key)
+    }
+
+    /// Why the last command on this tab did not work.
+    pub fn take_notice(&mut self) -> Option<String> {
+        self.notice.take()
     }
 
     pub fn pairings(&self) -> Vec<PairingCard> {
@@ -1522,123 +1572,11 @@ impl RemoteView {
                 .into_any_element(),
         )
     }
-
-    /// What other PCs send here and wait for an answer on.
-    fn render_offers(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
-        let cards = self.offers();
-        if cards.is_empty() {
-            return None;
-        }
-        let theme = cx.theme();
-        Some(
-            v_flex()
-                .gap_2()
-                .child(div().text_sm().font_semibold().child("Sent to this PC"))
-                .children(cards.into_iter().map(|c| {
-                    let busy = self.busy.contains(&format!("offer-{}", c.id));
-                    let where_to = if c.dest.is_empty() {
-                        "Accept asks where to put it.".to_owned()
-                    } else {
-                        format!("Accept puts it in {}", c.dest)
-                    };
-                    let (accept, other, decline) = (c.clone(), c.clone(), c.clone());
-                    v_flex()
-                        .id(SharedString::from(format!("offer-{}", c.id)))
-                        .gap_2()
-                        .p_3()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(theme.primary)
-                        .child(
-                            v_flex()
-                                .gap_0p5()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_semibold()
-                                                .child(format!("{} sends you", c.from)),
-                                        )
-                                        .when(c.trusted, |this| {
-                                            this.child(Tag::success().small().child("Trusted"))
-                                        }),
-                                )
-                                .child(div().text_sm().child(c.what.clone()))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme.muted_foreground)
-                                        .truncate()
-                                        .child(where_to),
-                                ),
-                        )
-                        .when(!c.error.is_empty(), |this| {
-                            this.child(field_error(
-                                SharedString::from(format!("offer-error-{}", c.id)),
-                                format!("The last try failed: {}. Accept to try again.", c.error),
-                                cx,
-                            ))
-                        })
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .child(
-                                    Button::new(SharedString::from(format!("accept-{}", c.id)))
-                                        .small()
-                                        .primary()
-                                        .label("Accept")
-                                        .loading(busy)
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.accept(&accept, false, window, cx);
-                                        })),
-                                )
-                                .when(!c.dest.is_empty(), |this| {
-                                    this.child(
-                                        Button::new(SharedString::from(format!(
-                                            "accept-to-{}",
-                                            c.id
-                                        )))
-                                        .small()
-                                        .outline()
-                                        .label("Accept to…")
-                                        .disabled(busy)
-                                        .on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.accept(&other, true, window, cx);
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .child(
-                                    Button::new(SharedString::from(format!("decline-{}", c.id)))
-                                        .small()
-                                        .ghost()
-                                        .label("Decline")
-                                        .disabled(busy)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.drop_command(
-                                                format!("offer-{}", decline.id),
-                                                DropCommand::Decline(decline.id),
-                                                format!("decline what {} sends", decline.from),
-                                                window,
-                                                cx,
-                                            );
-                                        })),
-                                ),
-                        )
-                }))
-                .into_any_element(),
-        )
-    }
 }
 
 impl Render for RemoteView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let pairings = self.render_pairings(cx);
-        let offers = self.render_offers(cx);
         h_flex()
             .id("remote")
             .size_full()
@@ -1663,7 +1601,6 @@ impl Render for RemoteView {
                         this.child(field_error("remote-notice", n, cx))
                     })
                     .children(pairings)
-                    .children(offers)
                     .child(self.render_devices(cx)),
             )
     }

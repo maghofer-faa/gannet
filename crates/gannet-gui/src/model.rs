@@ -51,6 +51,8 @@ pub struct Snapshot {
     pub devices: Option<DeviceList>,
     /// Drops sent and offers got; `None` from an agent before drops.
     pub drops: Option<DropList>,
+    /// What other PCs copy from this one now.
+    pub outbound: Vec<gannet_api::v1::Outbound>,
     /// Pairings in progress; `None` from an agent before pairing.
     pub pairings: Option<PairingList>,
     /// The PCs this one trusts; `None` from an agent before pairing.
@@ -70,6 +72,7 @@ impl Default for Snapshot {
             info: None,
             devices: None,
             drops: None,
+            outbound: Vec::new(),
             pairings: None,
             trusted: None,
             revision: 0,
@@ -107,6 +110,14 @@ impl Snapshot {
         if self.pairings.as_ref() != Some(&pairings) || self.trusted.as_ref() != Some(&trusted) {
             self.pairings = Some(pairings);
             self.trusted = Some(trusted);
+            self.revision += 1;
+        }
+    }
+
+    /// Record what other PCs copy from this one.
+    pub fn set_outbound(&mut self, outbound: Vec<gannet_api::v1::Outbound>) {
+        if self.outbound != outbound {
+            self.outbound = outbound;
             self.revision += 1;
         }
     }

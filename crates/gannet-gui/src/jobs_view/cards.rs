@@ -3,7 +3,7 @@
 //! files in flight; a draft is set up in its card; a job that needs a
 //! decision offers the decisions; ended jobs keep to one line.
 
-use gannet_api::v1::{ConflictPolicy, DropState, JobStatus, SentDrop};
+use gannet_api::v1::{ConflictPolicy, DropState, JobStatus, Outbound, SentDrop};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -35,15 +35,138 @@ pub struct Card {
     pub draft: Option<FormValues>,
     /// Something this PC sent to another device.
     pub sent: Option<SentDrop>,
+    /// Another PC copying from this one (for a sent drop: its copy).
+    pub outbound: Option<Outbound>,
+    /// Ended: no longer copying (an outbound copy that was seen running).
+    pub ended: bool,
+    /// Something another PC wants to send to this one.
+    pub offer: Option<crate::remote_view::OfferCard>,
+}
+
+/// Card ids of copies other PCs make from this one.
+const OUT_BASE: u64 = 1 << 60;
+/// Card ids of what other PCs offer.
+const OFFER_BASE: u64 = 1 << 59;
+
+/// The card id of outbound copy `id`.
+pub fn outbound_id(id: u64) -> u64 {
+    OUT_BASE | (id & (OUT_BASE - 1))
+}
+
+/// Whether card `id` has no detail to open (sent, outbound, offered).
+pub fn has_no_detail(id: u64) -> bool {
+    (OFFER_BASE..crate::drafts::DRAFT_BASE).contains(&id)
+}
+
+/// A card for another PC copying from this one; `ended` once it is no
+/// longer listed.
+pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
+    let done = o.bytes_total > 0 && o.bytes_sent >= o.bytes_total && o.files_sent >= o.files_total;
+    let (status, word) = match (ended, o.stopped, done) {
+        (false, true, _) => (RowStatus::Cancelling, "Stopping"),
+        (false, false, _) => (RowStatus::Running, "Sending"),
+        (true, _, true) => (RowStatus::Done, "Sent"),
+        (true, true, false) => (RowStatus::Cancelled, "Stopped"),
+        (true, false, false) => (RowStatus::Interrupted, "Ended"),
+    };
+    let percent = if o.bytes_total == 0 {
+        0.0
+    } else {
+        (o.bytes_sent as f64 * 100.0 / o.bytes_total as f64).min(100.0) as f32
+    };
+    let who = if o.device_name.is_empty() {
+        o.address.clone()
+    } else {
+        o.device_name.clone()
+    };
+    let what = format!(
+        "{} of {} files · {} of {}",
+        crate::model::thousands(o.files_sent),
+        crate::model::thousands(o.files_total),
+        human_bytes(o.bytes_sent),
+        human_bytes(o.bytes_total)
+    );
+    let item = if o.path.is_empty() {
+        o.export.clone()
+    } else {
+        o.path.rsplit('/').next().unwrap_or(&o.path).to_owned()
+    };
+    let row = JobRow {
+        id: outbound_id(o.id),
+        status,
+        state: word,
+        running: !ended,
+        resumable: false,
+        can_copy_again: false,
+        cancelling: o.stopped && !ended,
+        from: "This PC".into(),
+        source: item,
+        dest: who.clone(),
+        dest_short: who,
+        files: what.clone(),
+        bytes: String::new(),
+        percent,
+        show_bar: true,
+        progress: what,
+        progress_detail: if o.path.is_empty() {
+            o.export.clone()
+        } else {
+            format!("{}/{}", o.export, o.path)
+        },
+        speed: String::new(),
+        streams: String::new(),
+        error: String::new(),
+    };
+    Card {
+        row,
+        job: None,
+        pace: None,
+        draft: None,
+        sent: None,
+        outbound: Some(o.clone()),
+        ended,
+        offer: None,
+    }
+}
+
+/// A card for an offer from another PC, waiting for this PC's answer.
+pub fn offer_card(o: &crate::remote_view::OfferCard) -> Card {
+    let row = JobRow {
+        id: OFFER_BASE | (o.id & (OFFER_BASE - 1)),
+        status: RowStatus::NeedsDecision,
+        state: "Wants to send",
+        running: false,
+        resumable: false,
+        can_copy_again: false,
+        cancelling: false,
+        from: o.from.clone(),
+        source: o.item.clone(),
+        dest: o.dest.clone(),
+        dest_short: o.dest.clone(),
+        files: o.what.clone(),
+        bytes: String::new(),
+        percent: 0.0,
+        show_bar: false,
+        progress: o.what.clone(),
+        progress_detail: String::new(),
+        speed: String::new(),
+        streams: String::new(),
+        error: o.error.clone(),
+    };
+    Card {
+        row,
+        job: None,
+        pace: None,
+        draft: None,
+        sent: None,
+        outbound: None,
+        ended: false,
+        offer: Some(o.clone()),
+    }
 }
 
 /// Card ids of what this PC sent: above job ids, below drafts.
 const SENT_BASE: u64 = 1 << 61;
-
-/// Whether card `id` is something this PC sent.
-pub fn is_sent(id: u64) -> bool {
-    (SENT_BASE..crate::drafts::DRAFT_BASE).contains(&id)
-}
 
 /// A card for `d`, sent to another device: its row (the state it is in,
 /// for the filters) and the drop itself.
@@ -105,6 +228,9 @@ pub fn sent_card(d: &SentDrop) -> Card {
         pace: None,
         draft: None,
         sent: Some(d.clone()),
+        outbound: None,
+        ended: false,
+        offer: None,
     }
 }
 
@@ -150,7 +276,9 @@ impl JobsView {
         };
         let draft = row.status == RowStatus::Draft;
         let body = match row.status {
+            _ if card.offer.is_some() => self.offer_body(card, cx),
             _ if card.sent.is_some() => self.sent_body(card, cx),
+            _ if card.outbound.is_some() => self.outbound_body(card, cx),
             RowStatus::Draft => self.draft_body(card, cx),
             RowStatus::Running | RowStatus::Cancelling => self.running_body(card, cx),
             RowStatus::NeedsDecision => self.decision_body(card, cx),
@@ -284,8 +412,18 @@ impl JobsView {
             _ => Badge::Muted,
         };
         let mut facts = vec![format!("to {}", d.device_name)];
-        if !row.progress.is_empty() {
-            facts.push(row.progress.clone());
+        match card
+            .outbound
+            .as_ref()
+            .filter(|_| state == DropState::DropCopying)
+        {
+            Some(o) => facts.push(format!(
+                "{} of {}",
+                human_bytes(o.bytes_sent),
+                human_bytes(o.bytes_total.max(d.bytes))
+            )),
+            None if !row.progress.is_empty() => facts.push(row.progress.clone()),
+            None => {}
         }
         if !d.detail.is_empty() {
             facts.push(d.detail.clone());
@@ -328,7 +466,6 @@ impl JobsView {
                 div()
                     .id(SharedString::from(format!("sent-state-{id}")))
                     .test_support()
-                    .aria_label(row.state)
                     .child(badge_el(id, row.state.to_owned(), row.state, badge, cx)),
             )
             .child(
@@ -359,6 +496,282 @@ impl JobsView {
                         }),
                 )
             })
+            .into_any_element()
+    }
+
+    /// Another PC copying from one of this PC's exports: who, what, how
+    /// far, and Stop while it runs.
+    fn outbound_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
+        let theme = cx.theme();
+        let row = &card.row;
+        let Some(o) = card.outbound.clone() else {
+            return div().into_any_element();
+        };
+        let id = row.id;
+        let running = !card.ended;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        let secs = now.saturating_sub(o.started_unix).max(1);
+        let speed = format!("{}/s", human_bytes(o.bytes_sent / secs));
+        let badge = match row.status {
+            RowStatus::Done => Badge::Success,
+            RowStatus::Running => Badge::Success,
+            _ => Badge::Muted,
+        };
+        let link = self.link.clone();
+        let outbound_id = o.id;
+        v_flex()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .child(
+                h_flex()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_none()
+                            .size_8()
+                            .rounded_md()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .bg(theme.success.opacity(0.12))
+                            .text_color(theme.success)
+                            .child("↑"),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_base()
+                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                            .child(row.source.clone()),
+                                    )
+                                    .child(badge_el(
+                                        id,
+                                        "↑ Outbound".into(),
+                                        "Outbound",
+                                        Badge::Success,
+                                        cx,
+                                    ))
+                                    .child(
+                                        div()
+                                            .id(SharedString::from(format!("out-state-{id}")))
+                                            .test_support()
+                                            .child(badge_el(
+                                                id,
+                                                row.state.to_owned(),
+                                                row.state,
+                                                badge,
+                                                cx,
+                                            )),
+                                    ),
+                            )
+                            .child(muted_line(
+                                format!(
+                                    "{} copies it from your export “{}” · {}",
+                                    row.dest,
+                                    if o.path.is_empty() {
+                                        o.export.clone()
+                                    } else {
+                                        format!("{}/{}", o.export, o.path)
+                                    },
+                                    row.progress
+                                ),
+                                cx,
+                            )),
+                    )
+                    .when(running, |this| {
+                        this.child(
+                            div()
+                                .flex_none()
+                                .text_sm()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{:.0}% · {speed}", row.percent)),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("stop-out-{id}")))
+                                .small()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Stop sending")
+                                .disabled(o.stopped)
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    link.stop_outbound(outbound_id);
+                                }),
+                        )
+                    }),
+            )
+            .when(running, |this| {
+                this.child(
+                    Progress::new(("out-progress", id))
+                        .xsmall()
+                        .value(row.percent)
+                        .color(theme.success)
+                        .w_full(),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// Another PC wants to send something: Accept (into the receive
+    /// folder, or one picked), Decline, and for a trusted PC "Always
+    /// accept".
+    fn offer_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
+        let theme = cx.theme();
+        let row = &card.row;
+        let Some(o) = card.offer.clone() else {
+            return div().into_any_element();
+        };
+        let id = row.id;
+        let busy = self.remote.read(cx).is_busy(&format!("offer-{}", o.id));
+        let ask = o.dest.is_empty();
+        let (accept, pick, decline, always) = (o.clone(), o.clone(), o.clone(), o.clone());
+        h_flex()
+            .px_4()
+            .py_3()
+            .gap_3()
+            .child(
+                div()
+                    .flex_none()
+                    .size_8()
+                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(theme.warning.opacity(0.12))
+                    .text_color(theme.warning)
+                    .child("↓"),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_base()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .child(o.item.clone()),
+                            )
+                            .child(badge_el(
+                                id,
+                                "↓ Inbound".into(),
+                                "Inbound",
+                                Badge::Primary,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("offer-state-{id}")))
+                                    .test_support()
+                                    .child(badge_el(
+                                        id,
+                                        row.state.to_owned(),
+                                        row.state,
+                                        Badge::Warning,
+                                        cx,
+                                    )),
+                            ),
+                    )
+                    .child(muted_line(
+                        format!(
+                            "From {} · {}{}",
+                            o.from,
+                            o.what,
+                            if ask {
+                                String::new()
+                            } else {
+                                format!(" · to {}", o.dest)
+                            }
+                        ),
+                        cx,
+                    ))
+                    .when(!o.error.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.danger)
+                                .child(format!("The last copy failed: {}", o.error)),
+                        )
+                    }),
+            )
+            .when(o.trusted, |this| {
+                this.child(
+                    Button::new(SharedString::from(format!("offer-always-{}", o.id)))
+                        .small()
+                        .ghost()
+                        .label("Always accept from it")
+                        .tooltip("Take what it sends without asking from now on")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let o = always.clone();
+                            this.remote.update(cx, |r, cx| {
+                                r.always_accept(o.fingerprint.clone(), &o.from, window, cx);
+                                r.accept(&o, false, window, cx);
+                            });
+                        })),
+                )
+            })
+            .child(
+                Button::new(SharedString::from(format!("offer-decline-{}", o.id)))
+                    .small()
+                    .ghost()
+                    .label("Decline")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let o = decline.clone();
+                        this.remote
+                            .update(cx, |r, cx| r.decline(o.id, &o.from, window, cx));
+                    })),
+            )
+            .when(!ask, |this| {
+                this.child(
+                    Button::new(SharedString::from(format!("offer-accept-to-{}", o.id)))
+                        .small()
+                        .outline()
+                        .label("Accept to…")
+                        .disabled(busy)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let o = pick.clone();
+                            this.remote
+                                .update(cx, |r, cx| r.accept(&o, true, window, cx));
+                        })),
+                )
+            })
+            .child(
+                Button::new(SharedString::from(format!("offer-accept-{}", o.id)))
+                    .small()
+                    .primary()
+                    .label(if ask { "Accept to…" } else { "Accept" })
+                    .loading(busy)
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let o = accept.clone();
+                        this.remote
+                            .update(cx, |r, cx| r.accept(&o, false, window, cx));
+                    })),
+            )
             .into_any_element()
     }
 

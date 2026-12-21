@@ -1603,3 +1603,87 @@ fn current_files_follow_each_stream() {
     p.set_current(2, None);
     assert_eq!(p.current_files(), ["c.dpx"]);
 }
+
+#[test]
+fn the_sender_lists_its_outbound_job_and_stopping_it_fails_the_rest() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(&dst).unwrap();
+    for i in 0..20 {
+        write_src(&src, &format!("f{i:02}.bin"), 50_000);
+    }
+    let mut cfg = SenderConfig {
+        chunk: 16 << 10,
+        manifest_batch: 1,
+        // Slow enough to be seen, and stopped, while it runs.
+        scan_delay: std::time::Duration::from_millis(40),
+        ..Default::default()
+    };
+    cfg.exports.insert("src".into(), src.clone());
+    let sender = Sender::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = Arc::clone(&sender);
+    std::thread::spawn(move || serving.listen(listener));
+
+    let watcher = {
+        let sender = Arc::clone(&sender);
+        std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                if let Some(job) = sender.outbound().first().cloned() {
+                    assert_eq!(job.root, "src");
+                    assert!(job.from.is_some());
+                    // Let a few files go first.
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    assert!(sender.stop_job(job.id));
+                    return sender.outbound().first().cloned().unwrap();
+                }
+                assert!(std::time::Instant::now() < deadline, "no outbound job");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        })
+    };
+    let mut j = MemJournal::default();
+    let report = receive(
+        &Remote {
+            addr,
+            root: "src".into(),
+            sub_path: None,
+        },
+        &mut j,
+        &mut StdFs::new(&dst),
+        &DirectSink::new(&dst, 8192),
+        &ReceiveConfig {
+            streams: 1,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let stopped = watcher.join().unwrap();
+    assert!(stopped.stopped);
+    assert!(
+        stopped.bytes_sent > 0 && stopped.files_sent > 0,
+        "{stopped:?}"
+    );
+    assert!(!report.failed.is_empty(), "{report:?}");
+    assert!(
+        report
+            .failed
+            .iter()
+            .all(|(_, why)| why.contains("stopped by the sending PC")),
+        "{report:?}"
+    );
+    // Once the receiver is gone, the job is listed as ended, with what
+    // was sent.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !sender.outbound().first().is_some_and(|j| j.ended) {
+        assert!(std::time::Instant::now() < deadline, "the job did not end");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let ended = sender.outbound().first().cloned().unwrap();
+    assert!(ended.stopped);
+    assert_eq!(ended.files_total, 20);
+    assert!(ended.bytes_sent >= stopped.bytes_sent);
+}

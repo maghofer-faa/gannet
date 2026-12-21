@@ -48,6 +48,8 @@ pub type SubmitResult = Result<u64, String>;
 pub enum Command {
     /// Stop a running job.
     Cancel(u64),
+    /// Stop what another PC copies from this one.
+    StopOutbound(u64),
     /// Pause a running or queued job.
     Pause(u64),
     /// Run an ended job again; the new job's ID goes back on the channel.
@@ -157,6 +159,11 @@ impl AgentLink {
 
     /// Ask the agent to cancel `id`. Returns at once; the result shows in
     /// the snapshot.
+    /// Stop outbound copy `id` (another PC copying from this one).
+    pub fn stop_outbound(&self, id: u64) {
+        let _ = self.commands.send(Command::StopOutbound(id));
+    }
+
     pub fn cancel(&self, id: u64) {
         {
             let mut s = lock(&self.snapshot);
@@ -458,6 +465,15 @@ async fn serve(
                     s.set_connection(Connection::Connected);
                     s.apply_list(jobs);
                 }
+                // What other PCs copy from this one (an older agent: none).
+                if let Ok(Ok(list)) = tokio::time::timeout(
+                    CALL_TIMEOUT,
+                    c.list_outbound(gannet_api::v1::ListOutboundRequest {}),
+                )
+                .await
+                {
+                    lock(snapshot).set_outbound(list.into_inner().outbound);
+                }
                 for id in running {
                     if watched.lock().unwrap_or_else(|p| p.into_inner()).insert(id) {
                         tokio::spawn(watch(client.clone(), id, snapshot.clone(), watched.clone()));
@@ -721,6 +737,21 @@ async fn serve(
                     }
                     s.revision += 1;
                 }
+                Command::StopOutbound(id) => {
+                    let mut c = client.clone();
+                    let result = c
+                        .stop_outbound(gannet_api::v1::OutboundRef { id })
+                        .await;
+                    let mut s = lock(snapshot);
+                    match result {
+                        Ok(list) => {
+                            s.error = None;
+                            s.set_outbound(list.into_inner().outbound);
+                        }
+                        Err(e) => s.error = Some(format!("Couldn't stop it: {}", e.message())),
+                    }
+                    s.revision += 1;
+                }
             },
         }
     }
@@ -760,6 +791,11 @@ fn drain(
                 let mut s = lock(snapshot);
                 s.cancelling.remove(&id);
                 s.error = Some(format!("Couldn't cancel job {id}: {why}"));
+                s.revision += 1;
+            }
+            Command::StopOutbound(_) => {
+                let mut s = lock(snapshot);
+                s.error = Some(format!("Couldn't stop it: {why}"));
                 s.revision += 1;
             }
             Command::Submit(_, reply) | Command::Resolve(_, reply) | Command::Resume(_, reply) => {
