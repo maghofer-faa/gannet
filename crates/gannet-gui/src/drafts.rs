@@ -283,6 +283,7 @@ pub fn row(d: &Draft) -> JobRow {
         "Draft"
     };
     JobRow {
+        reading_back: false,
         id: d.id,
         status: RowStatus::Draft,
         state: RowStatus::Draft.label(),

@@ -41,7 +41,9 @@ not copy, such as files skipped because they were already there, stay.
 
 `gannet-gui` shows the same jobs in a window: a table with a row for each
 transfer, and below it the selected one with its speed so far, its files and
-its log. The buttons above the table (**Pause**, **Resume**, **Cancel**, **Open
+its log. While a copy runs, each file on its way has a bar of its own; with
+**Read back** on, the bar turns green while the file is read again from the
+target, and so does the row's own once everything has arrived. The buttons above the table (**Pause**, **Resume**, **Cancel**, **Open
 folder**) are about the selected row. Escape closes the lower part; Enter, a
 double click or Ctrl+\ opens it again.
 

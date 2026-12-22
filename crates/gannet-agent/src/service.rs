@@ -608,6 +608,8 @@ impl Job {
             bytes_done: get(&p.bytes_done),
             bytes_skipped: get(&p.bytes_skipped),
             files_failed: get(&p.files_failed),
+            bytes_to_read_back: get(&p.bytes_to_read_back),
+            bytes_read_back: get(&p.bytes_read_back),
             streams: u32::try_from(get(&p.streams)).unwrap_or(u32::MAX),
             elapsed_ms: match self.ended_ms.load(Ordering::Relaxed) {
                 0 => self.elapsed_ms(),
@@ -1911,7 +1913,12 @@ fn job_files(
                 "",
             ),
         };
+        let amount = activity
+            .filter(|_| state == "copying")
+            .and_then(|a| a.amounts.get(&rec.entry.id));
         JobFile {
+            bytes: amount.map(|a| a.read_back.unwrap_or(a.received)),
+            reading_back: amount.is_some_and(|a| a.read_back.is_some()),
             path: rec.entry.rel_path.clone(),
             size: rec.entry.size,
             state: state.to_owned(),
@@ -3220,6 +3227,7 @@ mod tests {
             receiving: vec![6, 3],
             arrived: vec![],
             ended: vec![2, 5],
+            ..Default::default()
         };
         let list = |a, offset, limit| {
             let r = gannet_api::v1::JobFilesRequest {
@@ -3250,11 +3258,33 @@ mod tests {
             receiving: vec![6, 3, 1],
             arrived: vec![4, 0],
             ended: vec![2, 5],
+            ..Default::default()
         };
         let order: Vec<String> = list(Some(&many), 0, 0);
         assert_eq!(order[0], "f4 copying", "the next to be done");
         assert_eq!(order[1..4], ["f6 copying", "f3 copying", "f1 copying"]);
         assert_eq!(order[4..6], ["f5 done", "f2 done"]);
+        // How far each is: received, read back, or not said.
+        let amount = |received, read_back| gannet_core::receiver::Amount {
+            received,
+            read_back,
+        };
+        let far = gannet_core::receiver::Activity {
+            receiving: vec![6, 3],
+            arrived: vec![4],
+            amounts: [(6, amount(7, None)), (4, amount(9, Some(5)))].into(),
+            ..Default::default()
+        };
+        let r = gannet_api::v1::JobFilesRequest::default();
+        let files = job_files(&path, &JobStatus::default(), Some(&far), &r).unwrap();
+        let first: Vec<_> = files.files[..4]
+            .iter()
+            .map(|f| (f.path.as_str(), f.bytes, f.reading_back))
+            .collect();
+        assert_eq!(first[0], ("f4", Some(5), true));
+        assert_eq!(first[1], ("f6", Some(7), false));
+        assert_eq!(first[2], ("f3", None, false));
+        assert_eq!((first[3].1, first[3].2), (None, false));
         let ended = list(None, 0, 0);
         assert_eq!(ended[0], "f0 done");
         assert_eq!(ended[6], "f6 pending");

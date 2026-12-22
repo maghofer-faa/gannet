@@ -725,6 +725,8 @@ impl Agent for FakeAgent {
             size: 1_000,
             state: state.into(),
             note: note.into(),
+            bytes: None,
+            reading_back: false,
             hash: if state == "done" {
                 "0123456789abcdef".repeat(2)
             } else {
@@ -736,7 +738,13 @@ impl Agent for FakeAgent {
             // As the agent does: two being copied, the done ones (the
             // latest first), the waiting ones.
             let name = |i: usize| format!("f{i:03}");
-            let copying = (copied..copied + 2).map(|i| file(&name(i), "copying", ""));
+            // One arrives, the other is read back; an older agent (once ten
+            // are copied) does not say how far they are.
+            let copying = (copied..copied + 2).map(|i| JobFile {
+                bytes: (copied < 10).then_some(420),
+                reading_back: copied < 10 && i > copied,
+                ..file(&name(i), "copying", "")
+            });
             let done = (0..copied).rev().map(|i| file(&name(i), "done", ""));
             let waiting = (copied + 2..200).map(|i| file(&name(i), "pending", ""));
             return Ok(Response::new(gannet_api::v1::JobFiles {
@@ -2374,6 +2382,9 @@ async fn the_files_being_copied_are_at_the_top_and_get_ticked_off(cx: &mut TestA
     );
     assert!(shown(cx, handle, "file-copying-f001"));
     assert!(shown(cx, handle, "file-copied-f000"));
+    // Each with how far it is, or how far it was read back.
+    assert!(shown(cx, handle, "file-bar-f001"));
+    assert!(shown(cx, handle, "file-reading-f002"));
 
     // It is fetched again while the copy goes on.
     agent.copied.store(3, Ordering::Relaxed);
@@ -2397,6 +2408,16 @@ async fn the_files_being_copied_are_at_the_top_and_get_ticked_off(cx: &mut TestA
         cx,
         ["f006 copying", "f007 copying", "f005 done", "f004 done"],
     );
+
+    // An older agent does not say how far they are: a word, no bar.
+    agent.copied.store(10, Ordering::Relaxed);
+    expect(
+        cx,
+        ["f010 copying", "f011 copying", "f009 done", "f008 done"],
+    );
+    assert!(shown(cx, handle, "file-copying-f010"));
+    assert!(!shown(cx, handle, "file-bar-f010"));
+    assert!(!shown(cx, handle, "file-reading-f011"));
 }
 
 /// The middle of job `id`'s card.

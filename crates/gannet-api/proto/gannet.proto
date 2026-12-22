@@ -838,6 +838,12 @@ message JobStatus {
   repeated LogLine log = 32;
   // The files being copied right now (one per busy stream), while it runs.
   repeated string current_files = 33;
+  // A copy that reads every file back (verify_read_back): the bytes of the
+  // files that arrived so far, all to be read back, and how many were. Once
+  // everything arrived, this is what is left to do. 0 from an agent that
+  // does not count them.
+  uint64 bytes_to_read_back = 36;
+  uint64 bytes_read_back = 37;
 }
 
 message LogLine {
@@ -873,6 +879,11 @@ message JobFile {
   // The sender's XXH3-128 hash of the file as lowercase hex, once all of it
   // arrived; empty before. A "done" file's copy matched it.
   string hash = 5;
+  // A "copying" file: how many bytes of it arrived, or, with `reading_back`,
+  // were read back from the target. Missing for other files, and from an
+  // agent that does not say.
+  optional uint64 bytes = 6;
+  bool reading_back = 7;
 }
 
 message JobFiles {
