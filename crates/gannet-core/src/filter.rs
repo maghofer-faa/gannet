@@ -13,7 +13,7 @@ use crate::manifest::{ManifestEntry, UnixNanos};
 
 /// A file passes when it matches any `include` pattern (or there are none),
 /// no `exclude` pattern, and every bound that is set.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Filter {
     /// Keep only files matching one of these.
     pub include: Vec<Glob>,

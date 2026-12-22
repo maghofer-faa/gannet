@@ -15,8 +15,9 @@ use gannet_api::tonic::Code;
 use gannet_api::tonic::transport::Channel;
 use gannet_api::v1::agent_client::AgentClient;
 use gannet_api::v1::{
-    AcceptOfferRequest, AgentSettings, DropList, DropState, GetAgentInfoRequest, IncomingOffer,
-    JobRef, JobState, ListDropsRequest, OfferRef, OfferState, SendDropRequest, SentDrop,
+    AcceptOfferRequest, AgentSettings, DropList, DropState, Filter, GetAgentInfoRequest,
+    IncomingOffer, JobRef, JobState, ListDropsRequest, OfferRef, OfferState, SendDropRequest,
+    SentDrop,
 };
 use gannet_core::sender::{Sender, SenderConfig};
 
@@ -147,6 +148,7 @@ async fn a_folder_sent_to_another_pc_lands_in_its_receive_folder() {
             path: reel.display().to_string(),
             address: b_addr.clone(),
             fingerprint: b_fp.clone(),
+            ..Default::default()
         })
         .await
         .unwrap()
@@ -231,6 +233,7 @@ async fn a_declined_offer_is_reported_to_the_sending_pc() {
         path: file.display().to_string(),
         address: b_addr,
         fingerprint: String::new(),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -270,6 +273,7 @@ async fn asking_every_time_needs_a_folder_and_an_invisible_pc_cannot_send() {
         path: file.display().to_string(),
         address: b_addr.clone(),
         fingerprint: String::new(),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -303,6 +307,7 @@ async fn asking_every_time_needs_a_folder_and_an_invisible_pc_cannot_send() {
             path: file.display().to_string(),
             address: b_addr,
             fingerprint: String::new(),
+            ..Default::default()
         })
         .await
         .unwrap_err();
@@ -322,6 +327,7 @@ async fn an_offer_whose_copy_failed_can_be_accepted_again() {
         path: file.display().to_string(),
         address: b_addr,
         fingerprint: String::new(),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -437,6 +443,7 @@ async fn what_a_trusted_pc_sends_lands_without_asking_unless_told_to_ask() {
         path: file.display().to_string(),
         address: b_addr.clone(),
         fingerprint: String::new(),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -463,6 +470,7 @@ async fn what_a_trusted_pc_sends_lands_without_asking_unless_told_to_ask() {
         path: other.display().to_string(),
         address: b_addr,
         fingerprint: String::new(),
+        ..Default::default()
     })
     .await
     .unwrap();
@@ -485,4 +493,96 @@ async fn what_a_trusted_pc_sends_lands_without_asking_unless_told_to_ask() {
         .find(|o| o.item == "more.txt")
         .unwrap();
     assert_eq!(o.state, OfferState::OfferWaiting as i32);
+}
+
+/// A filter leaves files out of what is offered: the other PC is told the
+/// smaller count, and never learns of or copies the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn files_a_filter_leaves_out_are_not_sent() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (a_dir, b_dir) = (tmp.path().join("a"), tmp.path().join("b"));
+    let (mut a, _) = agent(&a_dir).await;
+    let (mut b, b_addr) = agent(&b_dir).await;
+    let reel = a_dir.join("reel1");
+    std::fs::create_dir_all(reel.join("proxy")).unwrap();
+    std::fs::write(reel.join("a.dpx"), vec![7u8; 10_000]).unwrap();
+    std::fs::write(reel.join("notes.txt"), b"private").unwrap();
+    std::fs::write(reel.join("proxy").join("b.dpx"), b"bee").unwrap();
+    let filter = Filter {
+        exclude: vec!["*.txt".into(), "proxy/**".into()],
+        ..Default::default()
+    };
+    let send = SendDropRequest {
+        path: reel.display().to_string(),
+        address: b_addr.clone(),
+        filter: Some(filter.clone()),
+        ..Default::default()
+    };
+
+    // A filter that cannot be read is refused at once.
+    let e = a
+        .send_drop(SendDropRequest {
+            filter: Some(Filter {
+                include: vec!["[".into()],
+                ..Default::default()
+            }),
+            ..send.clone()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument, "{e:?}");
+
+    let sent = a.send_drop(send.clone()).await.unwrap().into_inner();
+    assert_eq!(sent.filter, Some(filter), "the answer has the filter");
+    let o = wait_offer(&mut b).await;
+    assert_eq!((o.files, o.bytes), (1, 10_000));
+    let job = b
+        .accept_offer(AcceptOfferRequest {
+            id: o.id,
+            dest: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    wait_job(&mut b, job).await;
+    // The job keeps what it is and who sent it, for lists.
+    let mut watch = b.watch_job(JobRef { id: job }).await.unwrap().into_inner();
+    let request = watch.message().await.unwrap().unwrap().request.unwrap();
+    assert_eq!(
+        (&request.sent_item, &request.sent_by),
+        (&"reel1".to_owned(), &o.name)
+    );
+    assert_eq!(
+        request.filter, None,
+        "what is left out stays with the sender"
+    );
+    let got = b_dir.join("incoming").join(&o.name).join("reel1");
+    assert_eq!(std::fs::read(got.join("a.dpx")).unwrap().len(), 10_000);
+    assert!(!got.join("notes.txt").exists());
+    assert!(!got.join("proxy").exists());
+
+    // Nothing left to send: say so instead of offering an empty folder.
+    a.send_drop(SendDropRequest {
+        filter: Some(Filter {
+            include: vec!["*.mov".into()],
+            ..Default::default()
+        }),
+        ..send
+    })
+    .await
+    .unwrap();
+    for _ in 0..500 {
+        let failed = drops(&mut a)
+            .await
+            .sent
+            .into_iter()
+            .find(|d| d.state == DropState::DropFailed as i32);
+        if let Some(d) = failed {
+            assert!(d.detail.contains("leave out every file"), "{}", d.detail);
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("the empty drop did not fail");
 }

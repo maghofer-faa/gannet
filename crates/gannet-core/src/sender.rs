@@ -38,6 +38,7 @@ use gannet_sys::direct::DirectFile;
 pub use gannet_sys::direct::is_network_path;
 
 use crate::auth::{self, Fingerprint, LocalKey};
+use crate::filter::Filter;
 use crate::hash::{Digest, Hasher};
 use crate::manifest::{FileId, ManifestEntry, UnixNanos};
 use crate::proto::{
@@ -132,6 +133,9 @@ pub struct Offer {
 pub struct DropExport {
     /// The file or folder.
     pub path: PathBuf,
+    /// What of it is offered: files this leaves out are not named to the
+    /// receiver. Paths are those inside the folder.
+    pub filter: Filter,
     /// The only device that may copy it.
     pub peer: Fingerprint,
     /// After this it cannot be opened any more (jobs already open carry
@@ -217,6 +221,8 @@ struct Job {
     /// What was asked for: the export (or `drop/<token>`) and the path in it.
     root: String,
     sub: Option<String>,
+    /// What of it is offered (a drop can leave files out).
+    filter: Filter,
     /// When it was opened, seconds since the Unix epoch.
     started_unix: u64,
     /// What was sent, and whether it was stopped: shared with the
@@ -389,22 +395,23 @@ impl Sender {
         *self.drops.write().unwrap_or_else(|p| p.into_inner()) = drops;
     }
 
-    /// The folder or file behind `root` for `peer`: an export it may see,
-    /// or a drop meant for it. `None` looks the same as a missing export.
-    fn root_path(&self, root: &str, peer: Option<&Fingerprint>) -> Option<PathBuf> {
+    /// The folder or file behind `root` for `peer`, and what of it is
+    /// offered: an export it may see, or a drop meant for it. `None` looks
+    /// the same as a missing export.
+    fn root_path(&self, root: &str, peer: Option<&Fingerprint>) -> Option<(PathBuf, Filter)> {
         if let Some(token) = proto::drop_token(root) {
             let drops = self.drops.read().unwrap_or_else(|p| p.into_inner());
             return drops
                 .get(token)
                 .filter(|d| peer == Some(&d.peer) && std::time::SystemTime::now() < d.until)
-                .map(|d| d.path.clone());
+                .map(|d| (d.path.clone(), d.filter.clone()));
         }
         self.exports
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(root)
             .filter(|_| self.admits(root, peer))
-            .cloned()
+            .map(|path| (path.clone(), Filter::default()))
     }
 
     /// Whether `peer` may see export `root` (it need not exist).
@@ -702,7 +709,7 @@ impl Sender {
         path: Option<&str>,
         peer: Option<&Fingerprint>,
     ) -> Result<Msg, (ErrorCode, String)> {
-        let export = self
+        let (export, filter) = self
             .root_path(root, peer)
             .ok_or_else(|| (ErrorCode::NoSuchRoot, not_exported(root)))?;
         // `path` was validated by the codec.
@@ -730,6 +737,14 @@ impl Sender {
             if meta.file_type().is_symlink() || !(meta.is_dir() || meta.is_file()) {
                 continue;
             }
+            let mtime = meta.modified().map_or(0, to_unix_nanos);
+            if meta.is_file()
+                && filter
+                    .left_out(&in_root(path, &name), meta.len(), mtime)
+                    .is_some()
+            {
+                continue;
+            }
             if entries.len() == proto::MAX_LISTING {
                 truncated = true;
                 break;
@@ -738,7 +753,7 @@ impl Sender {
                 name,
                 dir: meta.is_dir(),
                 size: if meta.is_file() { meta.len() } else { 0 },
-                mtime: meta.modified().map_or(0, to_unix_nanos),
+                mtime,
             });
         }
         entries.sort_by(|a, b| {
@@ -759,7 +774,7 @@ impl Sender {
         path: Option<&str>,
         peer: Option<&Fingerprint>,
     ) -> Result<(), ProtoError> {
-        let Some(export) = self.root_path(root, peer) else {
+        let Some((export, filter)) = self.root_path(root, peer) else {
             return send_error(conn, None, ErrorCode::NoSuchRoot, not_exported(root));
         };
         let shown = path.map_or_else(|| root.to_owned(), |p| format!("{root}/{p}"));
@@ -778,8 +793,9 @@ impl Sender {
         let mut batch = Vec::new();
         let mut sent = std::time::Instant::now();
         let mut failed: Option<ProtoError> = None;
+        let folder = folder_of(path, &dir);
         let scanned = crate::scan::scan_stream_stoppable(&dir, &stop, |e| {
-            if failed.is_some() {
+            if failed.is_some() || left_out(&filter, folder, &e) {
                 return;
             }
             batch.push(proto::WireEntry::from(&e));
@@ -833,8 +849,7 @@ impl Sender {
         peer: Option<Fingerprint>,
         from: Option<SocketAddr>,
     ) -> Result<(Arc<Job>, PathBuf), (ErrorCode, String)> {
-        let export = self.root_path(root, peer.as_ref());
-        let Some(export) = export else {
+        let Some((export, filter)) = self.root_path(root, peer.as_ref()) else {
             return Err((ErrorCode::NoSuchRoot, not_exported(root)));
         };
         // `sub` was validated by the codec; join it component by component.
@@ -865,6 +880,7 @@ impl Sender {
             peer,
             root: root.to_owned(),
             sub: sub.map(str::to_owned),
+            filter,
             started_unix: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
@@ -995,8 +1011,9 @@ impl Sender {
             pending.clear();
             Ok(())
         };
+        let folder = folder_of(job.sub.as_deref(), target);
         let scanned = scan::scan_stream(target, |e| {
-            if failed.is_some() {
+            if failed.is_some() || left_out(&job.filter, folder, &e) {
                 return;
             }
             if !self.cfg.scan_delay.is_zero() {
@@ -1047,6 +1064,31 @@ impl Sender {
         send_meta(conn, &pending, version)?;
         Ok(true)
     }
+}
+
+/// `name` in folder `folder` of a root, as a path inside the root.
+fn in_root(folder: Option<&str>, name: &str) -> String {
+    match folder.filter(|f| !f.is_empty()) {
+        Some(f) => format!("{f}/{name}"),
+        None => name.to_owned(),
+    }
+}
+
+/// The folder of the root that a scan of `target` (`path` inside the root)
+/// names its files from: the folder itself, or the one a single file is in.
+fn folder_of<'a>(path: Option<&'a str>, target: &Path) -> Option<&'a str> {
+    match path {
+        Some(p) if target.is_file() => p.rsplit_once('/').map(|(folder, _)| folder),
+        p => p,
+    }
+}
+
+/// Whether `filter` leaves out `e`, found by a scan of `folder` of a root.
+fn left_out(filter: &Filter, folder: Option<&str>, e: &ManifestEntry) -> bool {
+    !filter.is_empty()
+        && filter
+            .left_out(&in_root(folder, &e.rel_path), e.size, e.mtime)
+            .is_some()
 }
 
 /// Protocol 4: the metadata of the batch just sent.
@@ -2428,6 +2470,7 @@ mod tests {
                 "t0k3n".to_string(),
                 DropExport {
                     path: f.root.join("reel"),
+                    filter: Filter::default(),
                     peer: *friend.fingerprint(),
                     until: std::time::SystemTime::now() + Duration::from_secs(60),
                 },
@@ -2488,6 +2531,7 @@ mod tests {
                 "abc".to_string(),
                 DropExport {
                     path: f.root.clone(),
+                    filter: Filter::default(),
                     peer: *me.fingerprint(),
                     until: std::time::SystemTime::now() + Duration::from_secs(60),
                 },

@@ -66,12 +66,11 @@ failed, each original whose copy was verified (and that has not changed
 since) is deleted, then the folders that left empty. Originals the job did
 not copy, such as files skipped because they were already there, stay.
 
-`gannet-gui` shows the same jobs in a window. **New copy…** opens a form with
-the `gannet copy` options (sender, export and folder, destination with a
-folder picker, existing files, streams, the keep/verify options and the
-filters); it checks the fields with the same rules as the command line and
-starts the job on the local agent. **Browse sender…** next to Export lists the
-sender's exports and folders, so the source can be picked instead of typed.
+`gannet-gui` shows the same jobs in a window. **New transfer** adds a draft
+card with a Source and a Target tile, each either this PC or a device, and
+the `gannet copy` options laid out below them. **Files & Filters** lists the
+files and leaves some out, also when the target is a device: the other PC is
+then offered only the rest. Files dragged onto a tile go to that tile.
 To try the newest work on Windows, `scripts\try-latest.ps1 [-Pr N | -Branch NAME] [-MyAgent]`
 builds it from GitHub into `%USERPROFILE%\gannet-test\latest` and opens the window on a test agent
 (or, with `-MyAgent`, on the agent you normally run).

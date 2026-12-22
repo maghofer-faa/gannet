@@ -146,7 +146,11 @@ pub struct JobsView {
     remote: Entity<RemoteView>,
     tab: WindowTab,
     connection: Connection,
+    /// What the link could not do, from its snapshot.
     error: Option<String>,
+    /// What this window could not do (send, take a dropped target…); a
+    /// snapshot does not replace it, the next edit or its × does.
+    problem: Option<String>,
     info: Option<SharedString>,
     host: Option<SharedString>,
     has_jobs: bool,
@@ -233,11 +237,7 @@ impl JobsView {
         // kept on disk (tests keep neither, or keep both in a folder of
         // their own).
         let drafts_path = recent.path().map(|p| p.with_file_name("drafts.json"));
-        let new_copy = cx.new(|cx| {
-            let mut form = NewCopyForm::new(link.clone(), recent, window, cx);
-            form.set_compact(true);
-            form
-        });
+        let new_copy = cx.new(|cx| NewCopyForm::new(link.clone(), recent, window, cx));
         let detail = cx.new(|_| JobDetail::new(link.clone()));
         let settings = cx.new(|cx| SettingsPanel::new(link.clone(), window, cx));
         let remote = cx.new(|cx| RemoteView::new(link.clone(), window, cx));
@@ -271,10 +271,8 @@ impl JobsView {
                     this.tab = WindowTab::Local;
                     this.new_draft(FormValues::default(), window, cx);
                     if let Some(id) = this.panel_draft {
-                        this.open_draft(id, window, cx);
+                        this.copy_from_device(id, peer, window, cx);
                     }
-                    this.new_copy
-                        .update(cx, |form, cx| form.browse_peer(peer, window, cx));
                 }
                 crate::remote_view::RemoteEvent::OpenSettings => {
                     settings_view::open_network(&this.settings, window, cx);
@@ -372,6 +370,7 @@ impl JobsView {
             tab: WindowTab::Local,
             connection: Connection::Connecting,
             error: None,
+            problem: None,
             info: None,
             host: None,
             has_jobs: false,
@@ -469,7 +468,8 @@ impl JobsView {
             return;
         }
         if crate::drafts::is_draft(id) {
-            self.open_draft(id, window, cx);
+            // Its card is its setup: nothing more to open.
+            self.bind_draft(id, window, cx);
             return;
         }
         self.leave_draft(cx);
@@ -598,34 +598,6 @@ impl JobsView {
         cx.notify();
     }
 
-    /// Show draft `id` in the side panel, its values in the form.
-    pub fn open_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(values) = self.drafts.get(id).map(|d| d.values.clone()) else {
-            return;
-        };
-        self.leave_draft(cx);
-        self.detail.update(cx, |d, cx| d.clear(cx));
-        self.new_copy
-            .update(cx, |form, cx| form.load(values, window, cx));
-        self.panel_draft = Some(id);
-        self.selected_id = Some(id);
-        if !self.detail_open {
-            self.detail_open = true;
-        }
-        self.seen_revision = None;
-        self.refresh(cx);
-        // Start typing where the draft needs something.
-        let form = self.new_copy.read(cx);
-        let first = if form.values().local {
-            crate::copy_form::Field::Dest
-        } else {
-            crate::copy_form::Field::Peer
-        };
-        let input = form.input(first).clone();
-        input.update(cx, |i, cx| i.focus(window, cx));
-        cx.notify();
-    }
-
     /// Keep what the panel's draft holds, and stop showing it.
     fn leave_draft(&mut self, cx: &mut Context<'_, Self>) {
         if let Some(id) = self.panel_draft.take() {
@@ -634,9 +606,21 @@ impl JobsView {
         }
     }
 
-    /// Remove draft `id` (never started); the panel closes if it showed it.
-    /// A notice offers to undo it.
+    /// Remove draft `id` (never started). A notice offers to undo it.
     pub fn delete_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if let Some(draft) = self.forget_draft(id, window, cx) {
+            self.offer_undo(draft, window, cx);
+        }
+    }
+
+    /// Take draft `id` out of the list without a word: it was sent, or is
+    /// about to be told as deleted.
+    fn forget_draft(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<crate::drafts::Draft> {
         if self.panel_draft == Some(id) {
             let values = self.new_copy.read(cx).values().clone();
             self.drafts.set(id, &values);
@@ -647,9 +631,7 @@ impl JobsView {
         self.drafts.remove(id);
         self.seen_revision = None;
         self.refresh(cx);
-        if let Some(draft) = gone {
-            self.offer_undo(draft, window, cx);
-        }
+        gone
     }
 
     /// "Deleted reel_301 · Undo".
@@ -678,7 +660,9 @@ impl JobsView {
                             let _ = weak.update(cx, |this, cx| this.restore_draft(values, cx));
                             window.remove_notification::<DraftDeleted>(cx);
                         })
-                }),
+                })
+                // Goes by itself: it lies over the first card's buttons.
+                .autohide(true),
             cx,
         );
     }
@@ -701,8 +685,42 @@ impl JobsView {
         self.panel_draft
     }
 
-    /// While files are dragged over the Local tab: a frame that takes them
-    /// to New copy, and the recent destinations, which take them at once.
+    /// Whether files dragged over the window have a draft's Source and
+    /// Target to go to.
+    fn draft_takes_files(&self) -> bool {
+        self.cards.iter().any(|c| c.row.status == RowStatus::Draft)
+    }
+
+    /// While files are dragged and a draft is shown: where they can go,
+    /// below the cards so that the tiles stay free.
+    fn render_drop_hint(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        div()
+            .id("drop-hint")
+            .test_support()
+            .absolute()
+            .bottom_3()
+            .left_0()
+            .right_0()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .px_3()
+                    .py_1p5()
+                    .rounded_lg()
+                    .bg(theme.popover)
+                    .border_1()
+                    .border_color(theme.border)
+                    .shadow_md()
+                    .text_sm()
+                    .child("Drop on Source or Target, or anywhere else for a new transfer"),
+            )
+    }
+
+    /// While files are dragged over the Local tab without a draft: a frame
+    /// that takes them to a new one, and the recent destinations, which
+    /// take them at once.
     fn render_drop_overlay(&self, cx: &Context<'_, Self>) -> impl IntoElement {
         let theme = cx.theme();
         let dests = self.new_copy.read(cx).recent_destinations();
@@ -758,7 +776,7 @@ impl JobsView {
                                         div()
                                             .text_sm()
                                             .text_color(theme.muted_foreground)
-                                            .child("Set it up in the side panel"),
+                                            .child("Then choose where it goes"),
                                     ),
                             )
                             .on_drop(cx.listener(
@@ -1117,14 +1135,18 @@ impl JobsView {
             Notification::warning(text)
         };
         let note = match dest {
-            Some(dest) => note.action(move |_, _, _| {
-                let dest = dest.clone();
-                Button::new("finished-open-folder")
-                    .small()
-                    .outline()
-                    .label("Open folder")
-                    .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest)))
-            }),
+            Some(dest) => note
+                .action(move |_, _, _| {
+                    let dest = dest.clone();
+                    Button::new("finished-open-folder")
+                        .small()
+                        .outline()
+                        .label("Open folder")
+                        .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest)))
+                })
+                // Goes by itself: it lies over the list's buttons, and the
+                // card opens the folder too.
+                .autohide(true),
             None => note,
         };
         let delivery = if window.is_window_active() {
@@ -1205,8 +1227,11 @@ impl JobsView {
             )
     }
 
-    fn render_header(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn render_header(&self, window: &Window, cx: &Context<'_, Self>) -> impl IntoElement {
         let theme = cx.theme();
+        // A narrow window has no room for every word beside its own
+        // buttons: Settings keeps its icon, a good connection its mark.
+        let narrow = window.viewport_size().width < window.rem_size() * NARROW_REMS;
         let indicator = match self.connection {
             Connection::Connected => Icon::new(IconName::CircleCheck)
                 .small()
@@ -1221,6 +1246,10 @@ impl JobsView {
         let bar = h_flex()
             .flex_1()
             .min_w_0()
+            // The library's bar grows with what is in it, and would push the
+            // window's own buttons out.
+            .max_w(window.viewport_size().width - TITLE_BAR_KEPT)
+            .overflow_hidden()
             .gap_3()
             .pr_2()
             // The app's mark and name, then the tabs.
@@ -1270,10 +1299,19 @@ impl JobsView {
             ))
             .child(
                 h_flex()
+                    .id("connection")
+                    .flex_none()
                     .gap_2()
                     .text_sm()
                     .child(indicator)
-                    .child(self.connection.label()),
+                    .map(|this| {
+                        let label = self.connection.label();
+                        if narrow && self.connection == Connection::Connected {
+                            this.tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
+                        } else {
+                            this.child(label)
+                        }
+                    }),
             )
             // The machine's name; version, listen address and exports on hover.
             .child(
@@ -1303,7 +1341,7 @@ impl JobsView {
                         .small()
                         .ghost()
                         .icon(IconName::Settings)
-                        .label("Settings…")
+                        .when(!narrow, |b| b.label("Settings…"))
                         .tooltip(shortcut_hint("Settings", ","))
                         .disabled(self.connection != Connection::Connected)
                         .on_click(move |_, window, cx| settings_view::open(&panel, window, cx)),
@@ -1425,14 +1463,23 @@ impl JobsView {
         v_flex()
             .flex_1()
             .min_h_0()
-            .when_some(self.error.clone(), |this, error| {
-                this.child(
-                    div()
-                        .px_4()
-                        .pt_3()
-                        .child(Alert::error("cancel-error", error).small()),
-                )
-            })
+            .when_some(
+                self.problem.clone().or(self.error.clone()),
+                |this, error| {
+                    this.child(
+                        div().id("problem").test_support().px_4().pt_3().child(
+                            Alert::error("cancel-error", error)
+                                .small()
+                                .on_close(cx.listener(|this, _, _, cx| {
+                                    this.problem = None;
+                                    this.error = None;
+                                    this.link.clear_error();
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                },
+            )
             .when(lost, |this| {
                 this.child(
                     v_flex()
@@ -1518,7 +1565,7 @@ impl JobsView {
 }
 
 impl Render for JobsView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         v_flex()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus)
@@ -1587,7 +1634,7 @@ impl Render for JobsView {
                 "tnum".into(),
                 1,
             )])))
-            .child(self.render_header(cx))
+            .child(self.render_header(window, cx))
             .child(
                 h_flex().flex_1().min_h_0().items_stretch().child(
                     v_flex()
@@ -1632,12 +1679,24 @@ impl Render for JobsView {
                             self.tab == WindowTab::Local
                                 && self.connection == Connection::Connected
                                 && self.files_over,
-                            |this| this.child(self.render_drop_overlay(cx)),
+                            |this| {
+                                if self.draft_takes_files() {
+                                    this.child(self.render_drop_hint(cx))
+                                } else {
+                                    this.child(self.render_drop_overlay(cx))
+                                }
+                            },
                         ),
                 ),
             )
     }
 }
+
+/// Below this width (in rem) the title bar leaves out words.
+const NARROW_REMS: f32 = 60.;
+
+/// What the title bar keeps for the window's own buttons and its start edge.
+const TITLE_BAR_KEPT: gpui_kit::Pixels = gpui_kit::px(120.);
 
 /// How long the window must rest before its place is saved.
 const SAVE_PLACE_AFTER: Duration = Duration::from_millis(500);

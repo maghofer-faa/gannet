@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
 use gannet_api::identity::{fingerprint_hex, parse_fingerprint};
+use gannet_api::v1::Filter as ApiFilter;
 use gannet_core::auth::{Expect, Fingerprint, LocalKey, random_token};
 use gannet_core::receiver::browse::{self, BrowseConfig};
 use gannet_core::sender::{DropExport, DropHandler, Offer, Sender};
@@ -69,7 +70,9 @@ pub struct Sent {
     pub item: String,
     /// Whether it is a folder.
     pub dir: bool,
-    /// Files and bytes in it (0 while preparing).
+    /// Which of its files go (the default: all).
+    pub filter: ApiFilter,
+    /// Files and bytes that go (0 while preparing).
     pub files: u64,
     /// Bytes.
     pub bytes: u64,
@@ -133,6 +136,58 @@ struct SavedDrop {
     address: String,
     created_unix: u64,
     copying: bool,
+    /// Which files go (missing: all).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    filter: Option<SavedFilter>,
+}
+
+/// A drop's filter as `drops.toml` keeps it. A rule this agent does not
+/// know spoils the file: rather no offer than more than was meant.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct SavedFilter {
+    include: Vec<String>,
+    exclude: Vec<String>,
+    frame_first: Option<u64>,
+    frame_last: Option<u64>,
+    frames_keep_other: bool,
+    min_size: Option<u64>,
+    max_size: Option<u64>,
+    newer_than: Option<i64>,
+    older_than: Option<i64>,
+}
+
+impl SavedFilter {
+    /// `f` to save, or `None` when it leaves nothing out.
+    fn of(f: &ApiFilter) -> Option<Self> {
+        // TOML has no number above `i64::MAX`; no file or frame has either.
+        let number = |n: Option<u64>| n.map(|n| n.min(i64::MAX.unsigned_abs()));
+        (*f != ApiFilter::default()).then(|| Self {
+            include: f.include.clone(),
+            exclude: f.exclude.clone(),
+            frame_first: number(f.frame_first),
+            frame_last: number(f.frame_last),
+            frames_keep_other: f.frames_keep_other,
+            min_size: number(f.min_size),
+            max_size: number(f.max_size),
+            newer_than: f.newer_than,
+            older_than: f.older_than,
+        })
+    }
+
+    fn into_api(self) -> ApiFilter {
+        ApiFilter {
+            include: self.include,
+            exclude: self.exclude,
+            frame_first: self.frame_first,
+            frame_last: self.frame_last,
+            frames_keep_other: self.frames_keep_other,
+            min_size: self.min_size,
+            max_size: self.max_size,
+            newer_than: self.newer_than,
+            older_than: self.older_than,
+        }
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -195,9 +250,13 @@ impl Drops {
             .drop
             .into_iter()
             .filter_map(|d| {
+                let filter = d.filter.map(SavedFilter::into_api).unwrap_or_default();
+                // Never offer more than was meant.
+                crate::service::to_filter(filter.clone()).ok()?;
                 Some((
                     d.token.clone(),
                     Sent {
+                        filter,
                         peer: Some(parse_fingerprint(&d.peer)?),
                         state: if d.copying {
                             SentState::Copying
@@ -374,8 +433,9 @@ impl Drops {
         }
     }
 
-    /// Send `path` to the PC at `addr` (only to `expect`, if given), which
-    /// copies it back from this PC's `port`. Returns the drop as it starts;
+    /// Send `path` (the files of it that `filter` keeps) to the PC at
+    /// `addr` (only to `expect`, if given), which copies it back from this
+    /// PC's `port`. Returns the drop as it starts;
     /// counting, offering and the answer happen in the background.
     pub fn send(
         self: &Arc<Self>,
@@ -384,7 +444,9 @@ impl Drops {
         expect: Option<Fingerprint>,
         peer_name: &str,
         port: u16,
+        filter: ApiFilter,
     ) -> Result<Sent, String> {
+        crate::service::to_filter(filter.clone())?;
         if self.key.is_none() {
             return Err("this PC has no key to send with".into());
         }
@@ -403,6 +465,7 @@ impl Drops {
             path: path.clone(),
             item,
             dir: meta.is_dir(),
+            filter,
             files: 0,
             bytes: 0,
             peer: expect,
@@ -439,12 +502,23 @@ impl Drops {
             return;
         };
         // Count what goes.
-        let (mut files, mut bytes) = (0u64, 0u64);
+        let filter = match crate::service::to_filter(d.filter.clone()) {
+            Ok(f) => f,
+            Err(why) => return fail(why),
+        };
+        let (mut files, mut bytes, mut left_out) = (0u64, 0u64, 0u64);
         if let Err(e) = gannet_core::scan::scan_stream(&d.path, |e| {
-            files += 1;
-            bytes += e.size;
+            if filter.keeps(&e) {
+                files += 1;
+                bytes += e.size;
+            } else {
+                left_out += 1;
+            }
         }) {
             return fail(format!("cannot read {}: {e}", d.path.display()));
+        }
+        if files == 0 && left_out > 0 {
+            return fail("the filters leave out every file".into());
         }
         // Who is at the address, unless the caller said.
         let cfg = self.browse_config(expect);
@@ -506,6 +580,7 @@ impl Drops {
                             d.token.clone(),
                             DropExport {
                                 path: d.path.clone(),
+                                filter: crate::service::to_filter(d.filter.clone()).ok()?,
                                 peer: d.peer?,
                                 until: SystemTime::UNIX_EPOCH
                                     + Duration::from_secs(d.created_unix)
@@ -532,6 +607,7 @@ impl Drops {
                         address: d.address.clone(),
                         created_unix: d.created_unix,
                         copying: d.state == SentState::Copying,
+                        filter: SavedFilter::of(&d.filter),
                     })
                 })
                 .collect(),
@@ -684,6 +760,12 @@ mod tests {
     fn live_drops_survive_a_restart_and_ended_ones_do_not() {
         let tmp = tempfile::tempdir().unwrap();
         let drops = Drops::load(tmp.path(), Some(Arc::new(LocalKey::generate())));
+        let filter = ApiFilter {
+            exclude: vec!["*.txt".into()],
+            frame_last: Some(u64::MAX),
+            newer_than: Some(-5),
+            ..Default::default()
+        };
         for (token, state) in [("live", SentState::Copying), ("done", SentState::Done)] {
             lock(&drops.sent).insert(
                 token.into(),
@@ -692,6 +774,7 @@ mod tests {
                     path: tmp.path().into(),
                     item: "x".into(),
                     dir: true,
+                    filter: filter.clone(),
                     files: 1,
                     bytes: 1,
                     peer: Some([5; 32]),
@@ -708,6 +791,11 @@ mod tests {
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].token, "live");
         assert_eq!(sent[0].state, SentState::Copying);
+        // It still leaves out the same files.
+        let kept = &sent[0].filter;
+        assert_eq!(kept.exclude, filter.exclude);
+        assert_eq!(kept.frame_last, Some(i64::MAX.unsigned_abs()));
+        assert_eq!(kept.newer_than, filter.newer_than);
     }
 
     #[test]
@@ -721,6 +809,7 @@ mod tests {
                 path: tmp.path().into(),
                 item: "x".into(),
                 dir: true,
+                filter: ApiFilter::default(),
                 files: 1,
                 bytes: 1,
                 peer: Some([5; 32]),

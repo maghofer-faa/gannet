@@ -892,6 +892,7 @@ async fn send(
                 path: path.clone(),
                 address,
                 fingerprint,
+                filter: None,
             })
             .await
             .map_err(status)?

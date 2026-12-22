@@ -110,6 +110,9 @@ message SendDropRequest {
   // Its fingerprint (from ListDevices), so only that PC gets it; empty:
   // whichever PC answers at the address.
   string fingerprint = 3;
+  // Which files of a folder go; the others are not offered. The answer
+  // has the same filter (an agent that does not know it leaves it out).
+  Filter filter = 4;
 }
 
 enum DropState {
@@ -253,6 +256,9 @@ message SentDrop {
   string detail = 11;
   // Seconds since the Unix epoch.
   uint64 created_unix = 12;
+  // Which files of the folder go (unset: all). `files` and `bytes` count
+  // only those.
+  Filter filter = 13;
 }
 
 enum OfferState {
@@ -641,6 +647,10 @@ message SubmitJobRequest {
   // that has not changed since), then the folders left empty. Originals
   // not copied by this job (skipped, kept, filtered) stay.
   bool move = 15;
+  // For showing only, set by the agent for something another PC sent: its
+  // name and the name of that PC (`root` holds just a token then).
+  string sent_item = 16;
+  string sent_by = 17;
 }
 
 enum ConflictPolicy {

@@ -1100,6 +1100,8 @@ impl AgentService {
             dest: dest.display().to_string(),
             expect_fingerprint: gannet_api::identity::fingerprint_hex(&o.peer),
             auto_resume: Some(true),
+            sent_item: o.offer.item.clone(),
+            sent_by: o.name.clone(),
             ..Default::default()
         })?;
         drops.accepted(id, job, dest);
@@ -1402,6 +1404,8 @@ impl AgentService {
             (
                 gannet_core::sender::DropExport {
                     path: source.to_path_buf(),
+                    // The copying side filters, to count what is left out.
+                    filter: Filter::default(),
                     peer: fp,
                     until: SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600),
                 },
@@ -2602,7 +2606,14 @@ impl Agent for AgentService {
             })
             .unwrap_or_else(|| r.address.trim().to_owned());
         let sent = drops
-            .send(&path, addr, expect, &peer_name, port)
+            .send(
+                &path,
+                addr,
+                expect,
+                &peer_name,
+                port,
+                r.filter.unwrap_or_default(),
+            )
             .map_err(Status::invalid_argument)?;
         Ok(Response::new(to_api_sent(sent)))
     }
@@ -2864,6 +2875,7 @@ fn to_api_pairing(p: crate::trust::Pairing) -> ApiPairing {
 }
 
 fn to_api_sent(d: crate::drops::Sent) -> SentDrop {
+    let filter = (d.filter != gannet_api::v1::Filter::default()).then_some(d.filter);
     let (state, detail) = match d.state {
         SentState::Preparing => (DropState::DropPreparing, String::new()),
         SentState::Offered => (DropState::DropOffered, String::new()),
@@ -2889,6 +2901,7 @@ fn to_api_sent(d: crate::drops::Sent) -> SentDrop {
         address: d.address,
         state: state as i32,
         detail,
+        filter,
         created_unix: d.created_unix,
     }
 }
@@ -2963,7 +2976,7 @@ fn hostname() -> String {
 
 /// The core filter for an API one; patterns are checked here so that a
 /// bad one is refused before the job starts.
-fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
+pub(crate) fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
     let globs = |v: Vec<String>| -> Result<Vec<Glob>, String> {
         v.iter()
             .map(|p| Glob::new(p).map_err(|e| e.to_string()))

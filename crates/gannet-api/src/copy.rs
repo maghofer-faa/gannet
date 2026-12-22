@@ -109,6 +109,8 @@ impl CopySpec {
             expect_fingerprint: String::new(),
             local_source: String::new(),
             r#move: false,
+            sent_item: String::new(),
+            sent_by: String::new(),
         }
     }
 }
