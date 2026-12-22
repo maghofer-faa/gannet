@@ -1,14 +1,16 @@
-//! The main window: the agent connection and the job list.
+//! The main window: the transfers as a table, and the selected one below it.
 //!
 //! Primary task: see what the local agent is copying, start a copy (New
-//! copy…, a sheet), look into one (click its row: the detail sheet) and
-//! stop one. The window owns no copy state of its own;
+//! transfer), look into one (select its row) and stop one, with the toolbar
+//! acting on the selected row. The window owns no copy state of its own;
 //! it shows the agent's jobs and sends Submit and Cancel. Closing it leaves
 //! running jobs alone.
 
 use std::time::Duration;
 
 mod cards;
+mod pane;
+mod table;
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -16,8 +18,10 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
     h_flex,
-    spinner::Spinner,
+    resizable::{ResizableState, resizable_panel, v_resizable},
+    status_bar::StatusBar,
     tab::{Tab, TabBar},
+    table::{DataTable, TableEvent, TableState},
     tooltip::Tooltip,
     v_flex,
 };
@@ -39,7 +43,7 @@ use crate::model::{
     is_running, live_summary, start_hint, this_account,
 };
 use crate::new_copy::{self, NewCopyForm};
-use crate::prefs::{self, Prefs, ThemeChoice, WindowPlace};
+use crate::prefs::{self, Prefs, WindowPlace};
 use crate::recent::{self, RecentPeers};
 use crate::remote_view::RemoteView;
 use crate::settings_view::{self, SettingsPanel};
@@ -56,15 +60,15 @@ actions!(
         NewCopy,
         /// Open the Settings sheet.
         OpenSettings,
-        /// Close the job detail beside the list.
+        /// Close the pane below the table.
         CloseDetail,
-        /// Open or close the selected card.
+        /// Open or close the pane below the table.
         TogglePanel,
-        /// Select the card above.
+        /// Select the row above.
         SelectPrevious,
-        /// Select the card below.
+        /// Select the row below.
         SelectNext,
-        /// Open the selected card.
+        /// Open the pane on the selected row.
         OpenSelected,
         /// Paste a path as the target of the draft in hand.
         PastePath,
@@ -139,7 +143,7 @@ pub enum WindowTab {
 const KEY_CONTEXT: &str = "JobsView";
 
 /// The window's shortcuts: Ctrl+N (Cmd+N on macOS) New copy, Ctrl+, Settings,
-/// Escape closes the job detail.
+/// Escape closes the pane below the table.
 pub fn bind_keys(cx: &mut App) {
     let (new_copy, settings, panel) = if cfg!(target_os = "macos") {
         ("cmd-n", "cmd-,", "cmd-\\")
@@ -178,12 +182,17 @@ pub fn bind_keys(cx: &mut App) {
 /// The window's root view.
 pub struct JobsView {
     link: AgentLink,
-    /// The list: one card per job or draft, as filtered.
-    cards: Vec<cards::Card>,
-    list_scroll: gpui_kit::ScrollHandle,
+    /// The rows, one per job or draft, as filtered.
+    cards: std::rc::Rc<[cards::Card]>,
+    /// The table that shows them.
+    table: Entity<TableState<table::Transfers>>,
+    /// The table's selection is being cleared by the window, not by Escape.
+    clearing: bool,
+    /// A column was made wider or narrower: the widths are the user's.
+    columns_set: bool,
+    /// How the window is divided between the table and the pane.
+    panes: Entity<ResizableState>,
     weak: WeakEntity<Self>,
-    /// A draft started from its card: its job does not open the panel.
-    quiet_start: bool,
     new_copy: Entity<NewCopyForm>,
     detail: Entity<JobDetail>,
     settings: Entity<SettingsPanel>,
@@ -213,12 +222,17 @@ pub struct JobsView {
     files_over: bool,
     /// The window stays above all others (the title bar's pin).
     pinned: bool,
-    /// The job last clicked in the list (the panel shows it when opened).
+    /// The selected row, which the toolbar and the pane are about.
     selected_id: Option<u64>,
+    /// It as last listed, whatever the filter leaves out.
+    shown: Option<cards::Card>,
+    /// It has been in the list, at this place: once it is gone, the row
+    /// there is selected. (A job just started is not listed yet.)
+    selected_at: Option<usize>,
     local_ended: Vec<JobStatus>,
     /// The notice to show, once the window can.
     finished_notice: Option<(String, bool, Option<String>)>,
-    /// The job detail pane is open beside the list.
+    /// The pane below the table is open.
     detail_open: bool,
     /// Saves the window's place once it stops moving.
     save_place: Option<Task<()>>,
@@ -247,8 +261,6 @@ pub struct JobsView {
     /// paths asked about.
     disk_space: std::collections::HashMap<String, crate::agent_link::TargetSpace>,
     space_asked: std::collections::HashMap<String, SpaceAsked>,
-    /// The draft shown in full; the others are one line each.
-    draft_open: Option<u64>,
     /// Starts the agent beside the window, where that can be done.
     starter: Option<AgentStarter>,
     /// Replaces an older agent, where the window can.
@@ -259,8 +271,11 @@ pub struct JobsView {
     /// Copies set up but not started, and the one the panel shows.
     drafts: crate::drafts::Drafts,
     panel_draft: Option<u64>,
+    /// The draft being started; its job takes its place.
+    starting: Option<u64>,
     _form_events: Vec<gpui_kit::Subscription>,
     _window: Vec<gpui_kit::Subscription>,
+    _table: gpui_kit::Subscription,
     focus: FocusHandle,
 }
 
@@ -302,6 +317,7 @@ impl JobsView {
                     this.refresh(cx);
                     this.ask_counts(cx);
                     this.ask_disk_space(cx);
+                    this.keep_selection(window, cx);
                     this.show_finished(window, cx);
                 });
                 if alive.is_err() {
@@ -313,7 +329,12 @@ impl JobsView {
             &detail,
             window,
             |this: &mut Self, _, event: &DetailEvent, window, cx| match event {
-                DetailEvent::Close => this.close_detail(window, cx),
+                // Unless you have gone on to something else meanwhile.
+                DetailEvent::Moved { from, to } => {
+                    if this.selected_id == Some(*from) {
+                        this.select(*to, window, cx);
+                    }
+                }
             },
         );
         // Send… and Copy from… on a device start a draft with it.
@@ -380,6 +401,8 @@ impl JobsView {
             ),
             cx.observe(&new_copy, |this: &mut Self, form, cx| {
                 if let Some(id) = this.panel_draft {
+                    // Something to fix: the pane says what.
+                    this.detail_open |= form.read(cx).problem().is_some();
                     let values = form.read(cx).values().clone();
                     this.drafts.set(id, &values);
                     this.seen_revision = None;
@@ -391,41 +414,54 @@ impl JobsView {
                 window,
                 |this: &mut Self, _, event: &new_copy::NewCopyEvent, window, cx| match event {
                     new_copy::NewCopyEvent::Started(job) => {
-                        if let Some(id) = this.panel_draft.take() {
-                            this.drafts.remove(id);
+                        // The job takes the place of its draft, unless you
+                        // have gone on to something else.
+                        let Some(id) = this.starting.take() else {
+                            this.select(*job, window, cx);
+                            return;
+                        };
+                        if this.panel_draft == Some(id) {
+                            this.panel_draft = None;
                         }
-                        if std::mem::take(&mut this.quiet_start) {
-                            this.selected_id = Some(*job);
+                        this.drafts.remove(id);
+                        if this.selected_id == Some(id) {
+                            this.select(*job, window, cx);
                         } else {
-                            this.open_detail(*job, window, cx);
+                            this.seen_revision = None;
+                            this.refresh(cx);
                         }
-                        this.seen_revision = None;
-                        this.refresh(cx);
                     }
                 },
             ),
         ];
-        // Light or dark as chosen; "as the system" follows it when it changes.
-        prefs::apply_theme(prefs::current(cx).theme, window, cx);
+        crate::palette::apply(window, cx);
         let watch_window = vec![
-            cx.observe_window_appearance(window, |_, window, cx| {
-                if prefs::current(cx).theme == ThemeChoice::System {
-                    prefs::apply_theme(ThemeChoice::System, window, cx);
-                }
-            }),
             cx.observe_window_bounds(window, |this: &mut Self, window, cx| {
                 this.window_moved(window, cx);
             }),
         ];
+        let weak = cx.weak_entity();
+        let table = cx.new(|cx| {
+            let mut rows = table::Transfers::new(weak, link.clone());
+            rows.fit(f32::from(window.viewport_size().width));
+            TableState::new(rows, window, cx)
+                .loop_selection(false)
+                .col_selectable(false)
+                .col_movable(false)
+                .sortable(false)
+        });
+        let table_events = cx.subscribe_in(&table, window, Self::table_event);
         // Shortcuts work from the start, before anything was clicked.
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let mut view = Self {
             link,
-            cards: Vec::new(),
-            list_scroll: gpui_kit::ScrollHandle::new(),
+            cards: std::rc::Rc::new([]),
+            table,
+            clearing: false,
+            columns_set: false,
+            panes: cx.new(|_| ResizableState::default()),
             weak: cx.weak_entity(),
-            quiet_start: false,
             new_copy,
             detail,
             settings,
@@ -446,9 +482,11 @@ impl JobsView {
             files_over: false,
             pinned: false,
             selected_id: None,
+            shown: None,
+            selected_at: None,
             local_ended: Vec::new(),
             finished_notice: None,
-            detail_open: false,
+            detail_open: true,
             save_place: None,
             _refresh: refresh,
             _detail_events: detail_events,
@@ -464,15 +502,16 @@ impl JobsView {
             options_folded: Default::default(),
             disk_space: Default::default(),
             space_asked: Default::default(),
-            draft_open: None,
             starter: None,
             starting_agent: false,
             updater: None,
             old_agent: None,
             drafts,
             panel_draft: None,
+            starting: None,
             _form_events: form_events,
             _window: watch_window,
+            _table: table_events,
             focus,
         };
         view.refresh(cx);
@@ -482,6 +521,14 @@ impl JobsView {
     /// The window was moved or resized: fit the columns, and remember the
     /// place once it stops changing.
     fn window_moved(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if !self.columns_set {
+            let width = f32::from(window.viewport_size().width);
+            self.table.update(cx, |t, cx| {
+                t.delegate_mut().fit(width);
+                t.refresh(cx);
+                cx.notify();
+            });
+        }
         let (maximized, bounds) = match window.window_bounds() {
             gpui_kit::WindowBounds::Windowed(b) => (false, b),
             gpui_kit::WindowBounds::Maximized(b) | gpui_kit::WindowBounds::Fullscreen(b) => {
@@ -529,41 +576,120 @@ impl JobsView {
         &self.settings
     }
 
-    /// Show job `id` in the detail pane beside the list.
+    /// Show transfer `id` in the pane below the table.
     pub fn open_detail(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        // Sent, outbound and offered: no detail of their own yet.
-        if cards::has_no_detail(id) {
-            return;
-        }
-        if crate::drafts::is_draft(id) {
-            // Its card is its setup: nothing more to open.
-            self.bind_draft(id, window, cx);
-            return;
-        }
-        self.leave_draft(cx);
-        let snapshot = self.link.snapshot();
-        let job = snapshot.jobs.get(&id).cloned();
-        let cancelling = snapshot.cancelling.contains(&id);
-        self.detail.update(cx, |d, cx| {
-            d.show(id, job.clone(), cx);
-            d.update(job.as_ref(), cancelling, cx);
-        });
-        if !self.detail_open {
-            self.detail_open = true;
-        }
-        self.select_shown_row(cx);
-        cx.notify();
+        self.detail_open = true;
+        self.select(id, window, cx);
     }
 
-    /// Close the detail pane; the list gets the whole width again.
+    /// Select transfer `id`; the pane shows it if it is open.
+    pub fn select(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.selected_id != Some(id) {
+            self.selected_id = Some(id);
+            self.selected_at = None;
+            self.shown = None;
+        }
+        self.show_selected(window, cx);
+    }
+
+    /// Point the pane at the selected row: the form at a draft, the detail
+    /// at a job.
+    fn show_selected(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        // The form holds the selected draft also while the pane is closed:
+        // Ctrl+Enter starts it, Ctrl+V sets its target.
+        let id = self.selected_id;
+        let draft = id.filter(|id| crate::drafts::is_draft(*id));
+        if self.panel_draft != draft {
+            self.leave_draft(cx);
+            if let Some(values) = draft.and_then(|id| self.drafts.get(id)) {
+                let values = values.values.clone();
+                self.new_copy
+                    .update(cx, |form, cx| form.load(values, window, cx));
+                self.panel_draft = draft;
+            }
+        }
+        let job = id.filter(|id| self.detail_open && draft.is_none() && !cards::has_no_detail(*id));
+        if self.detail.read(cx).id() != job {
+            let known = job.and_then(|id| self.link.snapshot().jobs.get(&id).cloned());
+            self.detail.update(cx, |d, cx| match job {
+                Some(id) => d.show(id, known, cx),
+                None => d.clear(cx),
+            });
+        }
+        self.seen_revision = None;
+        self.refresh(cx);
+        self.scroll_to_selected(cx);
+    }
+
+    /// While the pane is open it shows a row: once the selected one is gone,
+    /// the one that took its place.
+    fn keep_selection(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.selected_id.is_some() && (self.shown.is_some() || self.selected_at.is_none()) {
+            return;
+        }
+        let at = self.selected_at.unwrap_or(0);
+        match self.cards.get(at).or(self.cards.last()) {
+            Some(card) if self.detail_open => {
+                let id = card.row.id;
+                self.select(id, window, cx);
+            }
+            _ if self.selected_id.is_some() => {
+                self.selected_id = None;
+                self.selected_at = None;
+                self.show_selected(window, cx);
+            }
+            _ => {}
+        }
+    }
+
+    /// Close the pane; the table gets the whole window.
     pub fn close_detail(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.leave_draft(cx);
-        // Focus may have been in the panel: give it back to the window, so
+        // Focus may have been in the pane: give it back to the window, so
         // its shortcuts keep working.
         self.focus.focus(window, cx);
         self.detail_open = false;
-        self.detail.update(cx, |d, cx| d.clear(cx));
-        cx.notify();
+        self.show_selected(window, cx);
+    }
+
+    /// What was done in the table.
+    fn table_event(
+        &mut self,
+        _: &Entity<TableState<table::Transfers>>,
+        event: &TableEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            TableEvent::SelectRow(ix) => {
+                let id = self.cards.get(*ix).map(|c| c.row.id);
+                if let Some(id) = id.filter(|id| self.selected_id != Some(*id)) {
+                    self.select(id, window, cx);
+                }
+            }
+            TableEvent::RightClickedRow(Some(ix)) => {
+                if let Some(id) = self.cards.get(*ix).map(|c| c.row.id) {
+                    self.select(id, window, cx);
+                }
+            }
+            TableEvent::DoubleClickedRow(ix) => {
+                if let Some(id) = self.cards.get(*ix).map(|c| c.row.id) {
+                    self.open_detail(id, window, cx);
+                }
+            }
+            TableEvent::ClearSelection if std::mem::take(&mut self.clearing) => {}
+            // Escape in the table: the pane first, then the selection.
+            TableEvent::ClearSelection if self.detail_open => self.close_detail(window, cx),
+            TableEvent::ClearSelection => {
+                self.selected_id = None;
+                self.show_selected(window, cx);
+            }
+            TableEvent::ColumnWidthsChanged(widths) => {
+                self.columns_set = true;
+                self.table
+                    .update(cx, |t, _| t.delegate_mut().set_widths(widths));
+            }
+            _ => {}
+        }
     }
 
     /// Run ended job `id` again from where it stopped. A detail showing
@@ -577,14 +703,36 @@ impl JobsView {
                 .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(new) => {
-                    if this.detail_open && this.detail.read(cx).id() == Some(id) {
-                        this.open_detail(new, window, cx);
+                    if this.selected_id == Some(id) {
+                        this.select(new, window, cx);
                     }
                 }
                 Err(e) => link.set_error(format!("Couldn't resume job {id}: {e}")),
             });
         })
         .detach();
+    }
+
+    /// Stop transfer `id`: a job after asking, something sent by taking it
+    /// back, another PC's copy at once.
+    pub fn cancel_row(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let listed = self.cards.iter().find(|c| c.row.id == id);
+        let Some(card) = listed
+            .or(self.shown.as_ref().filter(|c| c.row.id == id))
+            .filter(|c| pane::can_cancel(c))
+        else {
+            return;
+        };
+        if let Some(d) = &card.sent {
+            let cancel = crate::agent_link::DropCommand::Cancel(d.token.clone());
+            drop(self.link.drop_command(cancel));
+        } else if let Some(o) = &card.outbound {
+            self.link.stop_outbound(o.id);
+        } else if card.row.status == RowStatus::Waiting {
+            self.link.cancel(id);
+        } else {
+            pane::confirm_cancel(self.link.clone(), id, card.name(), window, cx);
+        }
     }
 
     /// Open New copy filled in like job `id`: same sender, source and
@@ -641,7 +789,7 @@ impl JobsView {
     }
 
     /// A new draft with `values` (the saved defaults applied to its
-    /// options), shown in the side panel.
+    /// options), shown in the pane.
     pub fn new_draft(
         &mut self,
         values: FormValues,
@@ -659,8 +807,12 @@ impl JobsView {
             .unwrap_or_default()
             .apply(&mut values);
         let id = self.drafts.add(values);
-        self.bind_draft(id, window, cx);
-        self.scroll_to_selected();
+        self.tab = WindowTab::Local;
+        // It is no use to set it up out of sight.
+        if !self.filter.keeps(RowStatus::Draft) {
+            self.filter = JobFilter::All;
+        }
+        self.open_detail(id, window, cx);
         // Keys stay with the window (Ctrl+V pastes a target path).
         self.focus.focus(window, cx);
         cx.notify();
@@ -696,12 +848,12 @@ impl JobsView {
             let values = self.new_copy.read(cx).values().clone();
             self.drafts.set(id, &values);
             self.panel_draft = None;
-            self.close_detail(window, cx);
         }
         let gone = self.drafts.get(id).cloned();
         self.drafts.remove(id);
         self.seen_revision = None;
         self.refresh(cx);
+        self.keep_selection(window, cx);
         gone
     }
 
@@ -728,23 +880,27 @@ impl JobsView {
                         .label("Undo")
                         .on_click(move |_, window, cx| {
                             let values = values.clone();
-                            let _ = weak.update(cx, |this, cx| this.restore_draft(values, cx));
+                            let _ = weak.update(cx, |this, cx| {
+                                this.restore_draft(values, window, cx);
+                            });
                             window.remove_notification::<DraftDeleted>(cx);
                         })
                 })
-                // Goes by itself: it lies over the first card's buttons.
+                // Goes by itself: it lies over the table.
                 .autohide(true),
             cx,
         );
     }
 
     /// Bring a deleted draft back.
-    pub fn restore_draft(&mut self, values: FormValues, cx: &mut Context<'_, Self>) {
+    pub fn restore_draft(
+        &mut self,
+        values: FormValues,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let id = self.drafts.add(values);
-        self.draft_open = Some(id);
-        self.selected_id = Some(id);
-        self.seen_revision = None;
-        self.refresh(cx);
+        self.select(id, window, cx);
     }
 
     /// The drafts, newest first.
@@ -752,7 +908,7 @@ impl JobsView {
         self.drafts.list()
     }
 
-    /// The draft the side panel shows.
+    /// The draft the pane shows.
     pub fn shown_draft(&self) -> Option<u64> {
         self.panel_draft
     }
@@ -760,18 +916,18 @@ impl JobsView {
     /// Whether files dragged over the window have a draft's Source and
     /// Target to go to.
     fn draft_takes_files(&self) -> bool {
-        self.cards.iter().any(|c| c.row.status == RowStatus::Draft)
+        self.detail_open && self.panel_draft.is_some()
     }
 
     /// While files are dragged and a draft is shown: where they can go,
-    /// below the cards so that the tiles stay free.
+    /// over the table so that the tiles stay free.
     fn render_drop_hint(&self, cx: &Context<'_, Self>) -> impl IntoElement {
         let theme = cx.theme();
         div()
             .id("drop-hint")
             .test_support()
             .absolute()
-            .bottom_3()
+            .top_3()
             .left_0()
             .right_0()
             .flex()
@@ -922,39 +1078,20 @@ impl JobsView {
         self.detail_open
     }
 
-    /// Keep the shown job's card selected and in view.
-    fn select_shown_row(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(id) = self
-            .detail_open
-            .then(|| self.panel_draft.or_else(|| self.detail.read(cx).id()))
-            .flatten()
-        else {
+    /// Bring the selected row into view.
+    fn scroll_to_selected(&self, cx: &mut Context<'_, Self>) {
+        let id = self.selected_id;
+        if let Some(ix) = self.cards.iter().position(|c| Some(c.row.id) == id) {
+            self.table.update(cx, |t, cx| t.scroll_to_row(ix, cx));
+        }
+    }
+
+    /// Select the row `step` places from the selected one (the first or last
+    /// when none is); the pane follows.
+    fn select_step(&mut self, step: isize, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(last) = self.cards.len().checked_sub(1) else {
             return;
         };
-        if self.selected_id != Some(id) {
-            self.selected_id = Some(id);
-            self.scroll_to_selected();
-        }
-    }
-
-    /// Bring the selected card into view.
-    fn scroll_to_selected(&self) {
-        if let Some(ix) = self
-            .cards
-            .iter()
-            .position(|c| Some(c.row.id) == self.selected_id)
-        {
-            self.list_scroll.scroll_to_item(ix);
-        }
-    }
-
-    /// Select the card `step` places from the selected one (the first or
-    /// last when none is); the open panel follows.
-    fn select_step(&mut self, step: isize, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.cards.is_empty() {
-            return;
-        }
-        let last = self.cards.len() - 1;
         let at = self
             .cards
             .iter()
@@ -964,17 +1101,15 @@ impl JobsView {
             None if step < 0 => last,
             None => 0,
         };
-        let id = self.cards[ix].row.id;
-        self.card_clicked(id, false, window, cx);
-        self.scroll_to_selected();
+        self.select(self.cards[ix].row.id, window, cx);
     }
 
-    /// The cards shown, in order.
-    pub fn card_ids(&self) -> Vec<u64> {
+    /// The rows shown, in order.
+    pub fn row_ids(&self) -> Vec<u64> {
         self.cards.iter().map(|c| c.row.id).collect()
     }
 
-    /// The selected card.
+    /// The selected row.
     pub fn selected(&self) -> Option<u64> {
         self.selected_id
     }
@@ -1122,16 +1257,18 @@ impl JobsView {
         };
         rows.sort_by_key(|r| match rank(r) {
             3 => (3, std::cmp::Reverse(ended_at(r.id).unwrap_or(0))),
-            n => (n, std::cmp::Reverse(0)),
+            // What copies now before what waits its turn.
+            n => (
+                n,
+                std::cmp::Reverse(u64::from(r.status == RowStatus::Running)),
+            ),
         });
         self.has_jobs = !rows.is_empty();
         self.clearable = rows.iter().any(|r| clears(r.status));
         self.filter_counts =
             JobFilter::ALL.map(|f| rows.iter().filter(|r| f.keeps(r.status)).count());
         self.summary = live_summary(&snapshot);
-        let filter = self.filter;
-        rows.retain(|r| filter.keeps(r.status));
-        self.cards = rows
+        let all: Vec<cards::Card> = rows
             .into_iter()
             .map(|row| match extra.get(&row.id) {
                 Some(c) => cards::Card {
@@ -1142,6 +1279,7 @@ impl JobsView {
                     when: ended_at(row.id).filter(|_| rank(&row) == 3),
                     job: snapshot.jobs.get(&row.id).cloned(),
                     pace: snapshot.pace.get(&row.id).cloned(),
+                    graph: snapshot.graphs.get(&row.id).cloned(),
                     draft: self.drafts.get(row.id).map(|d| d.values.clone()),
                     sent: None,
                     outbound: None,
@@ -1151,12 +1289,51 @@ impl JobsView {
                 },
             })
             .collect();
-        self.select_shown_row(cx);
+        self.shown = all
+            .iter()
+            .find(|c| Some(c.row.id) == self.selected_id)
+            .cloned();
+        let filter = self.filter;
+        self.cards = all
+            .into_iter()
+            .filter(|c| filter.keeps(c.row.status))
+            .collect();
+        let at = self
+            .cards
+            .iter()
+            .position(|c| Some(c.row.id) == self.selected_id);
+        if self.shown.is_some() {
+            self.selected_at = at.or(self.selected_at).or(Some(0));
+        }
+        let rows = self.cards.clone();
+        let clearing = &mut self.clearing;
+        self.table.update(cx, |t, cx| {
+            t.delegate_mut().set_rows(rows);
+            match at {
+                Some(ix) if t.selected_row() != Some(ix) => {
+                    // Selecting a row forgets that its menu is opening.
+                    let menu = t.right_clicked_row().filter(|row| *row == ix);
+                    t.set_selected_row(ix, cx);
+                    if menu.is_some() {
+                        t.set_right_clicked_row(menu, cx);
+                    }
+                }
+                // Not listed (filtered out, or just started): nobody asked
+                // to deselect it.
+                None if t.selected_row().is_some() => {
+                    *clearing = true;
+                    t.clear_selection(cx);
+                }
+                _ => {}
+            }
+            cx.notify();
+        });
         cx.notify();
     }
 
     /// Ask the agent whether each draft's target folder is there and how
-    /// much space it has, again every few seconds.
+    /// much space it has, again every few seconds; and the space for the
+    /// running job in the pane.
     fn ask_disk_space(&mut self, cx: &mut Context<'_, Self>) {
         let now = std::time::Instant::now();
         let paths: std::collections::HashSet<String> = self
@@ -1170,6 +1347,14 @@ impl JobsView {
                     .trim()
                     .to_owned()
             })
+            .chain(
+                self.shown
+                    .as_ref()
+                    .filter(|_| self.detail_open)
+                    .and_then(|c| c.job.as_ref())
+                    .filter(|j| is_running(j))
+                    .map(|j| j.dest.trim().to_owned()),
+            )
             .filter(|p| std::path::Path::new(p).is_absolute())
             .collect();
         self.space_asked.retain(|p, _| paths.contains(p));
@@ -1478,10 +1663,23 @@ impl JobsView {
     }
 
     /// Show only the jobs `filter` keeps.
-    pub fn set_filter(&mut self, filter: JobFilter, cx: &mut Context<'_, Self>) {
+    pub fn set_filter(
+        &mut self,
+        filter: JobFilter,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.filter = filter;
         self.seen_revision = None;
         self.refresh(cx);
+        // The pane shows one of them.
+        let listed = |id| self.cards.iter().any(|c| c.row.id == id);
+        if self.detail_open
+            && !self.selected_id.is_some_and(listed)
+            && let Some(id) = self.cards.first().map(|c| c.row.id)
+        {
+            self.select(id, window, cx);
+        }
     }
 
     /// Take finished copies (done or cancelled) out of the list; they stay
@@ -1495,68 +1693,225 @@ impl JobsView {
         self.refresh(cx);
     }
 
-    /// The strip above the list: which jobs show, and the live total.
-    fn render_filters(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+    /// The toolbar: New transfer, what applies to the selected row, and
+    /// which rows show.
+    fn render_toolbar(&self, window: &Window, cx: &Context<'_, Self>) -> impl IntoElement {
+        let narrow = window.viewport_size().width < window.rem_size() * NARROW_REMS;
+        let connected = self.connection == Connection::Connected;
+        let card = self.shown.as_ref().filter(|_| connected);
+        let id = card.map_or(0, |c| c.row.id);
+        let status = card.map(|c| c.row.status);
+        // A command for the selected row: always in its place, so that it
+        // can be found, and dimmed where it does not apply.
+        let tool = |id: &'static str, icon: IconName, label: &'static str, on: bool| {
+            Button::new(id)
+                .small()
+                .icon(icon)
+                .map(|b| {
+                    if narrow {
+                        b.tooltip(label)
+                    } else {
+                        b.label(label)
+                    }
+                })
+                .disabled(!on)
+        };
+        let can_pause = card.is_some_and(|c| c.job.is_some() && c.row.running && !c.row.cancelling);
+        let folder = card
+            .filter(|c| c.job.is_some())
+            .map(|c| std::path::PathBuf::from(&c.row.dest));
+        let pause = self.link.clone();
         let selected = JobFilter::ALL.iter().position(|f| *f == self.filter);
         h_flex()
-            .id("job-filters")
+            .id("toolbar")
             .flex_none()
-            .gap_3()
-            .px_4()
-            .py_2()
+            .gap_1p5()
+            .px_2()
+            .py_1()
             .border_b_1()
             .border_color(cx.theme().border)
             .child(
-                TabBar::new("job-filter")
-                    .segmented()
-                    .xsmall()
-                    .selected_index(selected.unwrap_or(0))
-                    .children(
-                        JobFilter::ALL
-                            .iter()
-                            .zip(self.filter_counts)
-                            .map(|(f, n)| Tab::new().label(format!("{} {n}", f.label()))),
-                    )
-                    .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                        this.set_filter(JobFilter::ALL[*ix], cx);
+                Button::new("new-copy")
+                    .small()
+                    .icon(IconName::Plus)
+                    .label("New transfer")
+                    .tooltip(shortcut_hint("New transfer", "N"))
+                    .disabled(!connected)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.new_draft(FormValues::default(), window, cx);
                     })),
             )
+            .child(
+                tool("tool-pause", IconName::Pause, "Pause", can_pause)
+                    .on_click(move |_, _, _| pause.pause(id)),
+            )
+            .child(
+                tool(
+                    "tool-resume",
+                    IconName::Play,
+                    "Resume",
+                    card.is_some_and(|c| c.row.resumable),
+                )
+                .when_some(status.filter(|_| !narrow), |b, s| {
+                    b.tooltip(pane::resume_word(s))
+                })
+                .on_click(cx.listener(move |this, _, window, cx| this.resume(id, window, cx))),
+            )
+            .child(
+                tool(
+                    "tool-cancel",
+                    IconName::Close,
+                    "Cancel",
+                    card.is_some_and(pane::can_cancel),
+                )
+                .on_click(cx.listener(move |this, _, window, cx| this.cancel_row(id, window, cx))),
+            )
+            .child(
+                tool(
+                    "tool-open-folder",
+                    IconName::FolderOpen,
+                    "Open folder",
+                    folder.is_some(),
+                )
+                .on_click(move |_, _, cx| {
+                    if let Some(folder) = &folder {
+                        cx.open_with_system(folder);
+                    }
+                }),
+            )
             .child(div().flex_1())
-            .when_some(self.summary.clone(), |this, s| {
+            .when(self.has_jobs, |this| {
                 this.child(
+                    TabBar::new("job-filter")
+                        .segmented()
+                        .xsmall()
+                        .selected_index(selected.unwrap_or(0))
+                        .children(
+                            JobFilter::ALL
+                                .iter()
+                                .zip(self.filter_counts)
+                                .map(|(f, n)| Tab::new().label(format!("{} {n}", f.label()))),
+                        )
+                        .on_click(cx.listener(|this, ix: &usize, window, cx| {
+                            this.set_filter(JobFilter::ALL[*ix], window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("clear-finished")
+                        .small()
+                        .label(if narrow { "Clear" } else { "Clear finished" })
+                        .tooltip("Take done and cancelled transfers out of the list")
+                        .disabled(!self.clearable)
+                        .on_click(cx.listener(|this, _, _, cx| this.clear_finished(cx))),
+                )
+            })
+    }
+
+    /// The table, and below it the pane for the selected row.
+    fn render_transfers(&self, window: &Window, cx: &Context<'_, Self>) -> AnyElement {
+        let table = DataTable::new(&self.table)
+            .accessibility_label("Transfers")
+            .bordered(false)
+            .stripe(true)
+            .with_size(gpui_kit::component::Size::Size(gpui_kit::px(
+                table::ROW_HEIGHT,
+            )));
+        if !self.detail_open {
+            return table.into_any_element();
+        }
+        v_resizable("table-and-pane")
+            .with_state(&self.panes)
+            .child(
+                resizable_panel()
+                    .size_range(MIN_TABLE..gpui_kit::Pixels::MAX)
+                    .child(table),
+            )
+            .child(
+                resizable_panel()
+                    .size(window.viewport_size().height * PANE_SHARE)
+                    .size_range(MIN_PANE..gpui_kit::Pixels::MAX)
+                    .child(self.render_pane(cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The bottom line: the agent, and what goes on.
+    fn render_status_bar(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let sem = crate::palette::semantic(cx);
+        let color = match self.connection {
+            Connection::Connected => sem.done,
+            Connection::Connecting => sem.attention,
+            Connection::AgentNotRunning | Connection::AccessDenied => sem.failed,
+        };
+        let state = self.connection.label();
+        // This PC's name; version, listen address and exports on hover.
+        let host = match &self.host {
+            Some(host) => host.clone(),
+            None => SharedString::from(self.link.endpoint().to_string()),
+        };
+        let info = self.info.clone().unwrap_or_else(|| state.into());
+        let rule = || div().flex_none().w(gpui_kit::px(1.)).h_3().bg(theme.border);
+        let waiting = self.filter_counts[2];
+        StatusBar::new()
+            .left(
+                h_flex()
+                    .id("connection")
+                    .test_support()
+                    .aria_label(state)
+                    .gap_1p5()
+                    .child(div().flex_none().size_2().rounded_full().bg(color))
+                    .when(self.connection != Connection::Connected, |this| {
+                        this.child(state)
+                    })
+                    .child(host)
+                    .tooltip(move |window, cx| Tooltip::new(info.clone()).build(window, cx)),
+            )
+            .when_some(self.summary.clone(), |this, summary| {
+                this.left(rule()).left(
                     div()
                         .id("live-summary")
                         .test_support()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(s),
+                        .truncate()
+                        .child(summary),
                 )
             })
-            .child(
-                Button::new("clear-finished")
-                    .xsmall()
-                    .ghost()
-                    .label("Clear finished")
-                    .disabled(!self.clearable)
-                    .on_click(cx.listener(|this, _, _, cx| this.clear_finished(cx))),
-            )
+            .when(waiting > 0, |this| {
+                this.left(rule())
+                    .left(
+                        div()
+                            .flex_none()
+                            .text_color(sem.attention)
+                            .child(match waiting {
+                                1 => "1 needs you".to_owned(),
+                                n => format!("{n} need you"),
+                            }),
+                    )
+            })
     }
 
     fn render_header(&self, window: &Window, cx: &Context<'_, Self>) -> impl IntoElement {
         let theme = cx.theme();
-        // A narrow window has no room for every word beside its own
-        // buttons: Settings keeps its icon, a good connection its mark.
-        let narrow = window.viewport_size().width < window.rem_size() * NARROW_REMS;
-        let indicator = match self.connection {
-            Connection::Connected => Icon::new(IconName::CircleCheck)
-                .small()
-                .text_color(theme.success)
-                .into_any_element(),
-            Connection::Connecting => Spinner::new().small().into_any_element(),
-            Connection::AgentNotRunning | Connection::AccessDenied => Icon::new(IconName::CircleX)
-                .small()
-                .text_color(theme.danger)
-                .into_any_element(),
+        let tab = |id: &'static str, label: String, tab: WindowTab| {
+            crate::ui::choice(id, label, self.tab == tab).on_click(cx.listener(
+                move |this, _, window, cx| {
+                    if tab == WindowTab::Remote {
+                        // Where received transfers go may have changed in
+                        // Settings meanwhile.
+                        this.remote.update(cx, |r, cx| r.load_settings(window, cx));
+                    }
+                    this.tab = tab;
+                    // The table had the focus and is gone: the shortcuts go
+                    // on working.
+                    this.focus.focus(window, cx);
+                    cx.notify();
+                },
+            ))
+        };
+        // Something waits for you: say so from either tab.
+        let count = |name: &str, n: usize| match n {
+            0 => name.to_owned(),
+            n => format!("{name} ({n})"),
         };
         let bar = h_flex()
             .flex_1()
@@ -1567,87 +1922,31 @@ impl JobsView {
             .overflow_hidden()
             .gap_3()
             .pr_2()
-            // The app's mark and name, then the tabs.
             .child(
                 h_flex()
                     .gap_2()
                     .flex_none()
-                    .child(gpui_kit::img(app_icon()).size_5().flex_none())
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child("gannet"),
-                    ),
+                    .child(gpui_kit::img(app_icon()).size_4().flex_none())
+                    .child(div().text_sm().child("gannet")),
             )
-            // Local: copies on this PC; Remote: this PC on the network and
-            // the PCs nearby.
+            // Transfers of this PC; this PC on the network and the PCs
+            // nearby.
             .child(undraggable(
                 "window-tabs-area",
-                TabBar::new("window-tabs")
-                    .segmented()
-                    .small()
-                    .selected_index(self.tab as usize)
-                    .child(Tab::new().label(match self.filter_counts[2] {
-                        // Something waits for you: say so from either tab.
-                        0 => "Transfers".to_owned(),
-                        n => format!("Transfers ({n})"),
-                    }))
-                    .child(Tab::new().label({
-                        // Offers and pairing requests wait there: say so.
-                        match self.remote.read(cx).waiting_count() {
-                            0 => "Devices & Exports".to_owned(),
-                            n => format!("Devices & Exports ({n})"),
-                        }
-                    }))
-                    .on_click(cx.listener(|this, ix: &usize, window, cx| {
-                        this.tab = if *ix == 1 {
-                            // Where received transfers go may have changed
-                            // in Settings meanwhile.
-                            this.remote.update(cx, |r, cx| r.load_settings(window, cx));
-                            WindowTab::Remote
-                        } else {
-                            WindowTab::Local
-                        };
-                        cx.notify();
-                    })),
-            ))
-            .child(
                 h_flex()
-                    .id("connection")
-                    .flex_none()
-                    .gap_2()
-                    .text_sm()
-                    .child(indicator)
-                    .map(|this| {
-                        let label = self.connection.label();
-                        if narrow && self.connection == Connection::Connected {
-                            this.tooltip(move |window, cx| Tooltip::new(label).build(window, cx))
-                        } else {
-                            this.child(label)
-                        }
-                    }),
-            )
-            // The machine's name; version, listen address and exports on hover.
-            .child(
-                div()
-                    .id("agent-info")
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .truncate()
-                            .text_sm()
-                            .text_color(theme.muted_foreground)
-                            .child(match &self.host {
-                                Some(host) => host.clone(),
-                                None => SharedString::from(self.link.endpoint().to_string()),
-                            }),
-                    )
-                    .when_some(self.info.clone(), |this, info| {
-                        this.tooltip(move |window, cx| Tooltip::new(info.clone()).build(window, cx))
-                    }),
-            )
+                    .gap_1()
+                    .child(tab(
+                        "tab-transfers",
+                        count("Transfers", self.filter_counts[2]),
+                        WindowTab::Local,
+                    ))
+                    .child(tab(
+                        "tab-devices",
+                        count("Devices & Exports", self.remote.read(cx).waiting_count()),
+                        WindowTab::Remote,
+                    )),
+            ))
+            .child(div().flex_1())
             .child({
                 let panel = self.settings.clone();
                 undraggable(
@@ -1656,26 +1955,10 @@ impl JobsView {
                         .small()
                         .ghost()
                         .icon(IconName::Settings)
-                        .when(!narrow, |b| b.label("Settings…"))
+                        .label("Settings")
                         .tooltip(shortcut_hint("Settings", ","))
                         .disabled(self.connection != Connection::Connected)
                         .on_click(move |_, window, cx| settings_view::open(&panel, window, cx)),
-                )
-            })
-            .child({
-                // An ordinary command: the draft's Start copy is the commit.
-                undraggable(
-                    "new-copy-area",
-                    Button::new("new-copy")
-                        .small()
-                        .outline()
-                        .icon(IconName::Plus)
-                        .label("New transfer")
-                        .tooltip(shortcut_hint("New transfer", "N"))
-                        .disabled(self.connection != Connection::Connected)
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.new_draft(FormValues::default(), window, cx);
-                        })),
                 )
             })
             // Keep gannet above other windows while copies are watched.
@@ -1707,7 +1990,7 @@ impl JobsView {
             .child(bar)
     }
 
-    /// Open the side panel on the selected job (or the newest), or close it.
+    /// Open the pane on the selected row (or the first), or close it.
     pub fn toggle_panel(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.detail_open {
             self.close_detail(window, cx);
@@ -1718,7 +2001,6 @@ impl JobsView {
             .filter(|id| self.cards.iter().any(|c| c.row.id == *id))
             .or_else(|| self.cards.first().map(|c| c.row.id));
         if let Some(id) = id {
-            self.selected_id = Some(id);
             self.open_detail(id, window, cx);
         }
     }
@@ -1734,7 +2016,7 @@ impl JobsView {
                     .py_1()
                     .rounded_md()
                     .bg(cx.theme().muted)
-                    .font_family("monospace")
+                    .font_family(cx.theme().mono_font_family.clone())
                     .text_sm()
                     .child(command),
             )
@@ -1838,7 +2120,7 @@ impl JobsView {
             .child(drop_area)
     }
 
-    fn render_body(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn render_body(&self, window: &Window, cx: &Context<'_, Self>) -> impl IntoElement {
         let (hint, command) = if self.can_start_agent(cx) {
             (
                 "Nothing is lost: copies that weren't finished can go on once it runs.".to_owned(),
@@ -1872,6 +2154,7 @@ impl JobsView {
         v_flex()
             .flex_1()
             .min_h_0()
+            .child(self.render_toolbar(window, cx))
             .when_some(
                 self.problem.clone().or(self.error.clone()),
                 |this, error| {
@@ -1946,14 +2229,12 @@ impl JobsView {
                             |this| this.child(self.render_start_choices(cx)),
                         ),
                 ),
-                None => this.child(self.render_filters(cx)).child(
+                None => this.child(
                     div()
                         .flex_1()
                         .min_h_0()
-                        .flex()
-                        .flex_col()
                         .when(lost, |this| this.opacity(0.6))
-                        .child(self.render_cards(cx)),
+                        .child(self.render_transfers(window, cx)),
                 ),
             })
             .text_color(cx.theme().foreground)
@@ -1982,7 +2263,7 @@ impl Render for JobsView {
                 if this.detail_open {
                     this.close_detail(window, cx);
                 } else if this.selected_id.take().is_some() {
-                    cx.notify();
+                    this.show_selected(window, cx);
                 } else {
                     cx.propagate();
                 }
@@ -2025,6 +2306,7 @@ impl Render for JobsView {
             .size_full()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
+            .text_sm()
             // Figures of the same width, so live speeds and counts hold still.
             .font_features(gpui_kit::FontFeatures(std::sync::Arc::new(vec![(
                 "tnum".into(),
@@ -2068,7 +2350,7 @@ impl Render for JobsView {
                             {
                                 this.child(self.remote.clone())
                             } else {
-                                this.child(self.render_body(cx))
+                                this.child(self.render_body(window, cx))
                             }
                         })
                         .when(
@@ -2085,14 +2367,21 @@ impl Render for JobsView {
                         ),
                 ),
             )
+            .child(self.render_status_bar(cx))
     }
 }
 
-/// Below this width (in rem) the title bar leaves out words.
-const NARROW_REMS: f32 = 60.;
+/// Below this width (in rem) the toolbar leaves out words.
+const NARROW_REMS: f32 = 66.;
 
 /// What the title bar keeps for the window's own buttons and its start edge.
 const TITLE_BAR_KEPT: gpui_kit::Pixels = gpui_kit::px(120.);
+
+/// The pane's share of the window's height until it is dragged, and the least
+/// of each part.
+const PANE_SHARE: f32 = 0.57;
+const MIN_PANE: gpui_kit::Pixels = gpui_kit::px(190.);
+const MIN_TABLE: gpui_kit::Pixels = gpui_kit::px(110.);
 
 /// How long the window must rest before its place is saved.
 const SAVE_PLACE_AFTER: Duration = Duration::from_millis(500);

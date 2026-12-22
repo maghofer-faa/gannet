@@ -23,13 +23,10 @@ use gpui_kit::component::{
     alert::Alert,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
-    h_flex,
-    spinner::Spinner,
-    tab::{Tab, TabBar},
-    v_flex,
+    h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, ClipboardItem, Context, EventEmitter, InteractiveElement as _, IntoElement,
+    AnyElement, App, ClipboardItem, Context, EventEmitter, InteractiveElement as _, IntoElement,
     ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
     TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
@@ -37,7 +34,7 @@ use gpui_kit::{
 use crate::agent_link::AgentLink;
 use crate::model::{conflict_lines, detail_facts, is_running, source_location};
 
-/// The side panel's tabs.
+/// The tabs of the pane.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PanelTab {
     /// Where the job stands: progress, speed, decisions, counts.
@@ -57,12 +54,22 @@ pub enum PanelTab {
 impl PanelTab {
     /// Every tab, in order.
     pub const ALL: [Self; 5] = [
-        Self::Status,
         Self::Files,
-        Self::Log,
+        Self::Status,
         Self::Setup,
         Self::Options,
+        Self::Log,
     ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Status => "tab-details",
+            Self::Setup => "tab-setup",
+            Self::Options => "tab-options",
+            Self::Files => "tab-files",
+            Self::Log => "tab-log",
+        }
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -78,8 +85,8 @@ impl PanelTab {
 /// What the detail asks of the window around it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DetailEvent {
-    /// Its close button was pressed.
-    Close,
+    /// Job `from` runs again, as job `to`.
+    Moved { from: u64, to: u64 },
 }
 
 impl EventEmitter<DetailEvent> for JobDetail {}
@@ -173,6 +180,8 @@ pub struct JobDetail {
     resolve_error: Option<String>,
     /// The tab shown.
     tab: PanelTab,
+    /// The tab last chosen, kept from one job to the next.
+    chosen_tab: PanelTab,
     /// Resume was pressed and the agent has not answered yet.
     resuming: bool,
     resume_error: Option<String>,
@@ -203,7 +212,8 @@ impl JobDetail {
             resolving: false,
             resolve_error: None,
             resuming: false,
-            tab: PanelTab::Status,
+            tab: PanelTab::Files,
+            chosen_tab: PanelTab::Files,
             resume_error: None,
             report: Report::Hidden,
             report_copied: false,
@@ -224,6 +234,7 @@ impl JobDetail {
     /// Show tab `tab`.
     pub fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<'_, Self>) {
         self.tab = tab;
+        self.chosen_tab = tab;
         self.refresh_files(cx);
         cx.notify();
     }
@@ -354,11 +365,26 @@ impl JobDetail {
             self.report = Report::Hidden;
             self.report_copied = false;
             self.files = FileList::default();
-            self.tab = PanelTab::Status;
         }
         self.id = Some(id);
         self.job = job;
+        self.choose_tab();
+        self.refresh_files(cx);
         cx.notify();
+    }
+
+    /// Show the tab last chosen, or Details for a job that left something to
+    /// decide or to look at.
+    fn choose_tab(&mut self) {
+        let look = self.job.as_ref().is_some_and(|j| {
+            !is_running(j)
+                && !(j.conflicts.is_empty() && j.failed.is_empty() && j.flagged.is_empty())
+        });
+        self.tab = if look {
+            PanelTab::Status
+        } else {
+            self.chosen_tab
+        };
     }
 
     /// Take the agent's latest status of the job shown.
@@ -369,8 +395,12 @@ impl JobDetail {
         cx: &mut Context<'_, Self>,
     ) {
         if self.job.as_ref() != job || self.cancelling != cancelling {
+            let was_ended = self.job.as_ref().is_some_and(|j| !is_running(j));
             self.job = job.cloned();
             self.cancelling = cancelling;
+            if !was_ended {
+                self.choose_tab();
+            }
             if let Some(j) = &self.job {
                 self.selected.retain(|p| j.conflicts.contains(p));
             }
@@ -404,7 +434,7 @@ impl JobDetail {
             let _ = this.update(cx, |this, cx| {
                 this.resolving = false;
                 match result {
-                    Ok(new) => this.show(new, None, cx),
+                    Ok(new) => cx.emit(DetailEvent::Moved { from: id, to: new }),
                     Err(e) => this.resolve_error = Some(format!("Couldn't run the job again: {e}")),
                 }
                 cx.notify();
@@ -431,7 +461,7 @@ impl JobDetail {
             let _ = this.update(cx, |this, cx| {
                 this.resuming = false;
                 match result {
-                    Ok(new) => this.show(new, None, cx),
+                    Ok(new) => cx.emit(DetailEvent::Moved { from: id, to: new }),
                     Err(e) => this.resume_error = Some(format!("Couldn't resume: {e}")),
                 }
                 cx.notify();
@@ -562,12 +592,19 @@ impl JobDetail {
             .child(
                 h_flex()
                     .gap_2()
+                    .child(decide("resolve-rename", "Rename", ConflictPolicy::Rename))
+                    .child(decide("resolve-skip", "Skip", ConflictPolicy::Skip))
+                    .child(decide(
+                        "resolve-overwrite",
+                        "Replace",
+                        ConflictPolicy::Overwrite,
+                    ))
                     .child(
                         div()
                             .flex_1()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("These files exist at the target and differ."),
+                            .child(scope),
                     )
                     .child({
                         let all: Vec<String> = job.conflicts.clone();
@@ -585,6 +622,16 @@ impl JobDetail {
                                 cx.notify();
                             }))
                     }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(
+                        "These files exist at the target and differ. Rename keeps each \
+                         existing file as \"name (old).ext\". Nothing changes until you \
+                         choose.",
+                    ),
             )
             .children(job.conflicts.iter().take(LIST_MAX).map(|path| {
                 let p = path.clone();
@@ -635,33 +682,6 @@ impl JobDetail {
                     })
             }))
             .when(more > 0, |this| this.child(more_line(more, cx)))
-            .child(
-                h_flex()
-                    .pt_2()
-                    .gap_2()
-                    .child(decide("resolve-rename", "Rename", ConflictPolicy::Rename))
-                    .child(decide("resolve-skip", "Skip", ConflictPolicy::Skip))
-                    .child(decide(
-                        "resolve-overwrite",
-                        "Replace",
-                        ConflictPolicy::Overwrite,
-                    ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(scope),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "Rename keeps each existing file as \"name (old).ext\". Nothing \
-                             changes until you choose.",
-                    ),
-            )
             .when_some(self.resolve_error.clone(), |this, e| {
                 this.child(Alert::error("resolve-error", e).small())
             })
@@ -711,10 +731,9 @@ impl JobDetail {
             Report::Shown(r) => Some(
                 div()
                     .p_2()
-                    .rounded_md()
                     .bg(theme.muted)
                     .text_xs()
-                    .font_family("monospace")
+                    .font_family(theme.mono_font_family.clone())
                     .whitespace_normal()
                     .child(r.json.clone())
                     .into_any_element(),
@@ -792,10 +811,9 @@ impl JobDetail {
                     div()
                         .px_2()
                         .py_1()
-                        .rounded_md()
                         .bg(theme.muted)
                         .text_sm()
-                        .font_family("monospace")
+                        .font_family(theme.mono_font_family.clone())
                         .whitespace_normal()
                         // Break long paths after a separator, not inside a name.
                         .child(crate::model::breakable_path(&path)),
@@ -809,28 +827,24 @@ impl JobDetail {
 }
 
 impl JobDetail {
-    /// The Files tab: every file with its size and where it stands, or
-    /// only the ones that need a look.
-    fn render_file_list(&self, cx: &Context<'_, Self>) -> AnyElement {
-        let theme = cx.theme();
+    /// Which files the Files tab lists, and how many, at the right of the
+    /// tabs.
+    fn render_files_filter(&self, cx: &Context<'_, Self>) -> impl IntoElement {
         let list = &self.files;
-        let filter = TabBar::new("files-filter")
-            .segmented()
-            .xsmall()
-            .selected_index(usize::from(list.problems_only))
-            .child(Tab::new().label("All files"))
-            .child(Tab::new().label("Needs a look"))
-            .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                this.files.problems_only = *ix == 1;
-                this.files.for_key = None;
-                this.files.fetched = false;
-                this.files.scroll.set_offset(gpui_kit::Point::default());
-                this.refresh_files(cx);
-                cx.notify();
-            }));
+        let choice = |id: &'static str, label: &'static str, problems: bool| {
+            crate::ui::choice(id, label, list.problems_only == problems).on_click(cx.listener(
+                move |this, _, _, cx| {
+                    this.files.problems_only = problems;
+                    this.files.for_key = None;
+                    this.files.fetched = false;
+                    this.files.scroll.set_offset(gpui_kit::Point::default());
+                    this.refresh_files(cx);
+                    cx.notify();
+                },
+            ))
+        };
         // Not while it is only fetched again, or this would flicker.
-        let first_load = list.loading && !list.fetched;
-        let count = if first_load && list.files.is_empty() {
+        let count = if list.loading && !list.fetched && list.files.is_empty() {
             "Loading…".to_owned()
         } else if list.total as usize > list.files.len() {
             format!(
@@ -841,10 +855,29 @@ impl JobDetail {
         } else {
             crate::model::files_text(u64::from(list.total))
         };
+        h_flex()
+            .gap_1()
+            .child(
+                div()
+                    .id("files-count")
+                    .test_support()
+                    .pr_1()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(count),
+            )
+            .child(choice("files-all", "All files", false))
+            .child(choice("files-problems", "Needs a look", true))
+    }
+
+    /// The Files tab: every file with its size and where it stands, or
+    /// only the ones that need a look.
+    fn render_file_list(&self, cx: &Context<'_, Self>) -> AnyElement {
+        let theme = cx.theme();
+        let list = &self.files;
+        let first_load = list.loading && !list.fetched;
         let empty = (!first_load && list.files.is_empty() && list.error.is_none()).then(|| {
             div()
-                .py_6()
-                .text_sm()
+                .p_2()
                 .text_color(theme.muted_foreground)
                 .child(if list.problems_only {
                     "Nothing needs a look."
@@ -857,24 +890,7 @@ impl JobDetail {
             .id("detail-files")
             .flex_1()
             .min_h_0()
-            .child(
-                h_flex()
-                    .flex_none()
-                    .px_4()
-                    .pt_3()
-                    .pb_2()
-                    .gap_2()
-                    .child(filter)
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .id("files-count")
-                            .test_support()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(count),
-                    ),
-            )
+            .child(file_head(cx))
             .child(
                 v_flex()
                     .id("files-list")
@@ -882,16 +898,19 @@ impl JobDetail {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&list.scroll)
-                    .px_4()
-                    .pb_4()
                     .when_some(list.error.clone(), |this, e| {
                         this.child(Alert::error("files-error", e).small())
                     })
                     .children(empty)
-                    .children(list.files.iter().map(|f| file_row(f, cx)))
+                    .children(
+                        list.files
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, f)| file_row(ix, f, cx)),
+                    )
                     .when(more > 0, |this| {
                         this.child(
-                            div().pt_2().child(
+                            div().p_2().child(
                                 Button::new("files-more")
                                     .small()
                                     .ghost()
@@ -915,54 +934,78 @@ impl JobDetail {
     }
 }
 
-/// One file of the Files tab: its path, size and state (and why, when it
-/// needs a look).
-fn file_row(f: &gannet_api::v1::JobFile, cx: &Context<'_, JobDetail>) -> impl IntoElement {
+/// The columns of the Files tab beside the file's path.
+const FILE_MARK: gpui_kit::Pixels = px(26.);
+const FILE_SIZE: gpui_kit::Pixels = px(84.);
+const FILE_STATE: gpui_kit::Pixels = px(92.);
+const FILE_HASH: gpui_kit::Pixels = px(240.);
+const FILE_ROW: gpui_kit::Pixels = px(23.);
+
+/// The heading of the Files tab.
+fn file_head(cx: &App) -> impl IntoElement {
     let theme = cx.theme();
-    let done = crate::palette::semantic(cx).done;
+    h_flex()
+        .flex_none()
+        .h(FILE_ROW)
+        .pr_3()
+        .border_b_1()
+        .border_color(theme.border)
+        .text_color(theme.table_head_foreground)
+        .child(div().flex_none().w(FILE_MARK))
+        .child(div().flex_1().min_w_0().child("File"))
+        .child(div().flex_none().w(FILE_SIZE).text_right().child("Size"))
+        .child(div().flex_none().w(FILE_STATE).pl_4().child("Status"))
+        .child(div().flex_none().w(FILE_HASH).child("Checksum"))
+}
+
+/// One file of the Files tab: its path, size, state and checksum (and why,
+/// when it needs a look).
+fn file_row(
+    ix: usize,
+    f: &gannet_api::v1::JobFile,
+    cx: &Context<'_, JobDetail>,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let sem = crate::palette::semantic(cx);
     // In place under its final name, and it matched the sender's hash.
     let copied = f.state == "done";
     let copying = f.state == "copying";
+    let dim = theme.muted_foreground;
     let (label, color) = match f.state.as_str() {
-        "done" => ("Copied", done),
-        "verified" => ("Verified", theme.muted_foreground),
-        "copying" => ("Copying", theme.primary),
-        "pending" => ("Waiting", theme.muted_foreground),
-        "failed" => ("Failed", theme.danger),
-        "changed" => ("Changed", theme.warning),
-        "conflict" => ("Differs", theme.warning),
-        "kept" => ("Kept", theme.muted_foreground),
-        _ => ("", theme.muted_foreground),
+        "done" => ("Copied", sem.done),
+        "verified" => ("Verified", dim),
+        "copying" => ("Copying", theme.link),
+        "pending" => ("Waiting", dim),
+        "failed" => ("Failed", sem.failed),
+        "changed" => ("Changed", sem.attention),
+        "conflict" => ("Differs", sem.attention),
+        "kept" => ("Kept", dim),
+        _ => ("", dim),
     };
+    let mark = |id: &str, icon: IconName, color| {
+        div()
+            .id(SharedString::from(format!("{id}-{}", f.path)))
+            .test_support()
+            .child(Icon::new(icon).with_size(px(12.)).text_color(color))
+    };
+    let full = SharedString::from(format!("XXH3-128 {}", f.hash));
     v_flex()
-        .py_1()
-        .border_b_1()
-        .border_color(theme.border.opacity(0.5))
+        .flex_none()
+        .pr_3()
+        .when(ix % 2 == 1, |this| this.bg(theme.table_even))
         .child(
             h_flex()
-                .gap_3()
-                .text_sm()
+                .h(FILE_ROW)
                 .child(
-                    div()
+                    h_flex()
                         .flex_none()
-                        .w(px(16.))
+                        .w(FILE_MARK)
+                        .justify_center()
                         .when(copied, |this| {
-                            let id = format!("file-copied-{}", f.path);
-                            this.child(
-                                div()
-                                    .id(SharedString::from(id))
-                                    .test_support()
-                                    .child(Icon::new(IconName::Check).small().text_color(done)),
-                            )
+                            this.child(mark("file-copied", IconName::Check, sem.done))
                         })
                         .when(copying, |this| {
-                            let id = format!("file-copying-{}", f.path);
-                            this.child(
-                                div()
-                                    .id(SharedString::from(id))
-                                    .test_support()
-                                    .child(Spinner::new().small().color(theme.primary)),
-                            )
+                            this.child(mark("file-copying", IconName::Play, theme.link))
                         }),
                 )
                 .child(
@@ -970,52 +1013,53 @@ fn file_row(f: &gannet_api::v1::JobFile, cx: &Context<'_, JobDetail>) -> impl In
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .when(!copied && !copying, |this| {
-                            this.text_color(theme.muted_foreground)
-                        })
+                        .when(!copied && !copying, |this| this.text_color(dim))
                         .child(f.path.clone()),
                 )
-                .when(!f.hash.is_empty(), |this| {
-                    let full = SharedString::from(format!("XXH3-128 {}", f.hash));
-                    this.child(
-                        div()
-                            .id(SharedString::from(format!("file-hash-{}", f.path)))
-                            .test_support()
-                            .min_w_0()
-                            .truncate()
-                            .font_family(theme.mono_font_family.clone())
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(f.hash.clone())
-                            .tooltip(move |window, cx| {
-                                gpui_kit::component::tooltip::Tooltip::new(full.clone())
-                                    .build(window, cx)
-                            }),
-                    )
-                })
                 .child(
                     div()
                         .flex_none()
-                        .w(px(72.))
+                        .w(FILE_SIZE)
                         .text_right()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
                         .child(crate::model::human_bytes(f.size)),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .w(px(64.))
-                        .text_xs()
+                        .w(FILE_STATE)
+                        .pl_4()
                         .text_color(color)
                         .child(label),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .w(FILE_HASH)
+                        .when(!f.hash.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .id(SharedString::from(format!("file-hash-{}", f.path)))
+                                    .test_support()
+                                    .truncate()
+                                    .font_family(theme.mono_font_family.clone())
+                                    .text_size(theme.mono_font_size)
+                                    .text_color(dim)
+                                    .child(f.hash.clone())
+                                    .tooltip(move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(full.clone())
+                                            .build(window, cx)
+                                    }),
+                            )
+                        }),
                 ),
         )
         .when(!f.note.is_empty(), |this| {
             this.child(
                 div()
+                    .pl(FILE_MARK)
+                    .pb_1()
                     .text_xs()
-                    .text_color(theme.muted_foreground)
+                    .text_color(dim)
                     .child(f.note.clone()),
             )
         })
@@ -1078,8 +1122,8 @@ fn tab_body(id: &'static str) -> gpui_kit::Stateful<gpui_kit::Div> {
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p_4()
-        .gap_5()
+        .p_2()
+        .gap_3()
 }
 
 /// Label and value rows, labels in one column.
@@ -1134,24 +1178,15 @@ fn more_line(more: usize, cx: &Context<'_, JobDetail>) -> impl IntoElement {
 impl Render for JobDetail {
     fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let Some(job) = self.job.clone() else {
-            let title = match self.id {
-                Some(id) => format!("Job {id}"),
-                None => "Job details".to_owned(),
-            };
-            let _ = title;
             return v_flex()
                 .size_full()
-                .child(
-                    div()
-                        .p_4()
-                        .text_sm()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(if self.id.is_some() {
-                            "Waiting for the agent…"
-                        } else {
-                            "Select a job to see it here."
-                        }),
-                )
+                .child(div().p_2().text_color(cx.theme().muted_foreground).child(
+                    if self.id.is_some() {
+                        "Waiting for the agent…"
+                    } else {
+                        "Select a job to see it here."
+                    },
+                ))
                 .into_any_element();
         };
         let facts = detail_facts(&job);
@@ -1181,8 +1216,8 @@ impl Render for JobDetail {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p_4()
-            .gap_5()
+            .p_2()
+            .gap_3()
             .when(!job.error.is_empty(), |this| {
                 this.child(Alert::error("job-error", job.error.clone()).small())
             })
@@ -1219,20 +1254,25 @@ impl Render for JobDetail {
             PanelTab::Files => self.render_file_list(cx),
             PanelTab::Log => render_log(&job, cx),
         };
-        let selected = PanelTab::ALL.iter().position(|t| *t == self.tab);
         v_flex()
             .size_full()
             .child(
-                div().px_4().pt_1().child(
-                    TabBar::new("panel-tabs")
-                        .segmented()
-                        .small()
-                        .selected_index(selected.unwrap_or(0))
-                        .children(PanelTab::ALL.map(|t| Tab::new().label(t.label())))
-                        .on_click(cx.listener(|this, ix: &usize, _, cx| {
-                            this.set_tab(PanelTab::ALL[*ix], cx);
-                        })),
-                ),
+                h_flex()
+                    .id("panel-tabs")
+                    .flex_none()
+                    .px_2()
+                    .py_1()
+                    .gap_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .children(PanelTab::ALL.map(|t| {
+                        crate::ui::choice(t.id(), t.label(), t == self.tab)
+                            .on_click(cx.listener(move |this, _, _, cx| this.set_tab(t, cx)))
+                    }))
+                    .child(div().flex_1())
+                    .when(self.tab == PanelTab::Files, |this| {
+                        this.child(self.render_files_filter(cx))
+                    }),
             )
             .child(body)
             .into_any_element()

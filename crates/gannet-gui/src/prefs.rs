@@ -1,59 +1,22 @@
 //! The window's own preferences, kept on this PC next to the recent
-//! senders: light or dark, and where the window was. A missing or broken
-//! file only means the defaults.
+//! senders: where the window was, and the like. A missing or broken file
+//! only means the defaults.
 //!
 //! The file is a few `key = value` lines:
 //!
 //! ```text
-//! theme = system
 //! window = 120 80 1100 700
 //! maximized = false
 //! ```
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::component::{Theme, ThemeMode, ThemeRegistry};
-use gpui_kit::{App, Bounds, Global, Pixels, Window, point, px, size};
+use gpui_kit::{App, Bounds, Global, Pixels, point, px, size};
 
 /// The window's size when nothing is remembered.
 pub const DEFAULT_SIZE: (f32, f32) = (1100., 700.);
 /// The smallest window at which every sheet still shows its main action.
 pub const MIN_SIZE: (f32, f32) = (820., 480.);
-
-/// Light or dark.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum ThemeChoice {
-    /// Follow the system's setting, also when it changes.
-    #[default]
-    System,
-    /// Always light.
-    Light,
-    /// Always dark.
-    Dark,
-}
-
-impl ThemeChoice {
-    /// In the order the Settings sheet offers them.
-    pub const ALL: [Self; 3] = [Self::System, Self::Light, Self::Dark];
-
-    /// The word in the file.
-    fn key(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    /// The word in the Settings sheet.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::System => "Same as the system",
-            Self::Light => "Light",
-            Self::Dark => "Dark",
-        }
-    }
-}
 
 /// Where the window was, in screen coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,8 +35,6 @@ pub struct WindowPlace {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Prefs {
     path: Option<PathBuf>,
-    /// Light or dark.
-    pub theme: ThemeChoice,
     /// Where the window was when it last moved (its restored size when it
     /// was maximized).
     pub window: Option<WindowPlace>,
@@ -113,11 +74,6 @@ impl Prefs {
             };
             let value = value.trim();
             match key.trim() {
-                "theme" => {
-                    if let Some(t) = ThemeChoice::ALL.into_iter().find(|t| t.key() == value) {
-                        prefs.theme = t;
-                    }
-                }
                 "window" => {
                     let n: Vec<f32> = value
                         .split_whitespace()
@@ -144,7 +100,7 @@ impl Prefs {
     }
 
     fn text(&self) -> String {
-        let mut text = format!("theme = {}\n", self.theme.key());
+        let mut text = String::new();
         if let Some(w) = self.window {
             text += &format!(
                 "window = {} {} {} {}\nmaximized = {}\n",
@@ -211,41 +167,6 @@ pub fn default_path() -> Option<PathBuf> {
     crate::recent::default_path().map(|p| p.with_file_name("prefs.txt"))
 }
 
-/// gannet's own light and dark themes (stepped cool greys and one accent,
-/// Pelagic Cobalt), in gpui-kit's theme format.
-const GANNET_THEME: &str = include_str!("../assets/themes/gannet.json");
-
-/// Make gannet's themes the light and dark themes [`apply_theme`] switches
-/// between. Safe to call more than once.
-fn install_gannet_theme(cx: &mut App) {
-    if !cx.has_global::<ThemeRegistry>() || !cx.has_global::<Theme>() {
-        return;
-    }
-    let registry = ThemeRegistry::global_mut(cx);
-    if let Err(e) = registry.load_themes_from_str(GANNET_THEME) {
-        eprintln!("gannet theme not loaded: {e}");
-        return;
-    }
-    let light = registry.themes().get("gannet Light").cloned();
-    let dark = registry.themes().get("gannet Dark").cloned();
-    if let (Some(light), Some(dark)) = (light, dark) {
-        let theme = Theme::global_mut(cx);
-        theme.light_theme = light;
-        theme.dark_theme = dark;
-    }
-}
-
-/// Light or dark as `choice` says; for the system's choice, as the window
-/// shows it now.
-pub fn apply_theme(choice: ThemeChoice, window: &mut Window, cx: &mut App) {
-    install_gannet_theme(cx);
-    match choice {
-        ThemeChoice::System => Theme::sync_system_appearance(Some(window), cx),
-        ThemeChoice::Light => Theme::change(ThemeMode::Light, Some(window), cx),
-        ThemeChoice::Dark => Theme::change(ThemeMode::Dark, Some(window), cx),
-    }
-}
-
 /// The preferences, or the defaults when none were set up (tests).
 pub fn current(cx: &App) -> Prefs {
     cx.try_global::<Prefs>().cloned().unwrap_or_default()
@@ -266,7 +187,6 @@ mod tests {
     fn preferences_round_trip_and_ignore_what_they_do_not_know() {
         let prefs = Prefs {
             path: None,
-            theme: ThemeChoice::Dark,
             window: Some(WindowPlace {
                 x: 120.,
                 y: -8.,
@@ -288,15 +208,15 @@ mod tests {
             ..Prefs::default()
         };
         assert_eq!(Prefs::parse(&console.text()), console);
-        let odd = Prefs::parse("theme = purple\nwindow = 1 2 x 4\nzoom = 2\n");
+        let odd = Prefs::parse("theme = light\nwindow = 1 2 x 4\nzoom = 2\n");
         assert_eq!(odd, Prefs::default());
         let dir = std::env::temp_dir().join(format!("gannet-prefs-{}", std::process::id()));
         let path = dir.join("gui").join("prefs.txt");
         let mut on_disk = Prefs::load(Some(path.clone()));
-        assert_eq!(on_disk.theme, ThemeChoice::System);
-        on_disk.theme = ThemeChoice::Light;
+        assert_eq!(on_disk.cleared_before, None);
+        on_disk.cleared_before = Some(1);
         on_disk.save();
-        assert_eq!(Prefs::load(Some(path)).theme, ThemeChoice::Light);
+        assert_eq!(Prefs::load(Some(path)).cleared_before, Some(1));
         let _ = std::fs::remove_dir_all(dir);
     }
 

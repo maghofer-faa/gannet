@@ -1551,14 +1551,11 @@ impl RemoteView {
                         h_flex()
                             .gap_2()
                             .child(div().flex_none().size_2().rounded_full().bg(
-                                crate::palette::device(
-                                    if r.fingerprint.is_empty() {
-                                        &r.key
-                                    } else {
-                                        &r.fingerprint
-                                    },
-                                    cx,
-                                ),
+                                crate::palette::device(if r.fingerprint.is_empty() {
+                                    &r.key
+                                } else {
+                                    &r.fingerprint
+                                }),
                             ))
                             .child(
                                 div()

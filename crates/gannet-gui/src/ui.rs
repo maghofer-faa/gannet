@@ -1,7 +1,9 @@
 //! Small pieces every form uses, so they look and behave the same.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Sizable as _, h_flex,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
+    button::{Button, ButtonVariants as _},
+    h_flex,
     input::{InputState, Position},
 };
 use gpui_kit::{
@@ -39,4 +41,11 @@ pub fn set_path(input: &Entity<InputState>, text: &str, window: &mut Window, cx:
         i.set_value(text.to_owned(), window, cx);
         i.set_cursor_position(end, window, cx);
     });
+}
+
+/// One of a few views to choose from, as a flat button: the one shown has
+/// the color of a selected row.
+pub fn choice(id: &'static str, label: impl Into<SharedString>, on: bool) -> Button {
+    let button = Button::new(id).small().label(label).selected(on);
+    if on { button.primary() } else { button.ghost() }
 }
