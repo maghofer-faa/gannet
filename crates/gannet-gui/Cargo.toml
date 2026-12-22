@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 gannet-api.workspace = true
+gannet-update.workspace = true
 # Pinned exactly: gpui-kit 1.0.0 pins gpui 0.3.0.
 gpui-kit = "=1.0.0"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }

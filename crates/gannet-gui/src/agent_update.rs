@@ -10,6 +10,7 @@
 use std::sync::Arc;
 
 use gannet_api::busy::{self, Busy};
+use gannet_update::Version;
 
 use crate::model::Snapshot;
 
@@ -36,12 +37,7 @@ pub type AgentUpdater = Arc<dyn Fn(&str) -> Outcome + Send + Sync>;
 /// Whether version `agent` is older than `window` (both `1.2.3`). One that
 /// cannot be read is not, so nothing is replaced by mistake.
 pub fn is_older(agent: &str, window: &str) -> bool {
-    fn parts(v: &str) -> Option<[u64; 3]> {
-        let mut n = v.split('.').map(|p| p.parse().ok());
-        let v = [n.next()??, n.next()??, n.next()??];
-        n.next().is_none().then_some(v)
-    }
-    matches!((parts(agent), parts(window)), (Some(a), Some(w)) if a < w)
+    matches!((Version::parse(agent), Version::parse(window)), (Some(a), Some(w)) if a < w)
 }
 
 /// What replacing the agent now would cut off or lose, as the end of "It is

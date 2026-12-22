@@ -14,6 +14,7 @@ publish = false
 gannet-core = { path = "crates/gannet-core" }
 gannet-sys = { path = "crates/gannet-sys" }
 gannet-api = { path = "crates/gannet-api" }
+gannet-update = { path = "crates/gannet-update" }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

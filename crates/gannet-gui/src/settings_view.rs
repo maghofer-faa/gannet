@@ -1,9 +1,9 @@
 //! The Settings sheet: what new transfers start with, the accent color,
-//! where this PC listens (advanced), who may use the agent, and how the
+//! updates, where this PC listens (advanced), who may use the agent, and how the
 //! agent runs. This PC's name, exports and received files live in Devices &
 //! Exports.
 //!
-//! Transfer defaults and the accent apply at once and are kept on this PC.
+//! Transfer defaults, the accent and updates apply at once and are kept on this PC.
 //! The rest is the agent's settings file: the sheet reads it each time it
 //! opens and sends all of it with Save (what it does not show, as read).
 //! The agent checks it; a refused value shows its message under its own
@@ -34,6 +34,7 @@ use crate::agent_link::AgentLink;
 use crate::palette::Accent;
 use crate::prefs;
 use crate::settings_model::{SaveError, SettingsValues, restart_note, sentence, service_facts};
+use crate::updates::Updates;
 
 /// Why nothing came back from the link.
 const LINK_ENDED: &str = "the connection to the agent has ended";
@@ -47,6 +48,7 @@ struct UserInput {
 /// The sheet's state; lives as long as the window.
 pub struct SettingsPanel {
     link: AgentLink,
+    updates: Entity<Updates>,
     listen: Entity<InputState>,
     listen_empty: bool,
     /// The listen address field is shown (it is folded to a summary).
@@ -65,6 +67,7 @@ pub struct SettingsPanel {
     /// Bumped on every load, so a late answer to an earlier one is ignored.
     generation: u64,
     _listen: Subscription,
+    _updates: Subscription,
 }
 
 impl std::fmt::Debug for SettingsPanel {
@@ -79,10 +82,17 @@ impl std::fmt::Debug for SettingsPanel {
 
 impl SettingsPanel {
     /// An empty panel; [`open`] fills it from the agent.
-    pub fn new(link: AgentLink, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    pub fn new(
+        link: AgentLink,
+        updates: Entity<Updates>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let (listen, sub) = make_input("Not listening: this PC only receives", "", window, cx);
+        let watch_updates = cx.observe(&updates, |_, _, cx| cx.notify());
         Self {
             link,
+            updates,
             listen,
             listen_empty: true,
             network_open: false,
@@ -97,6 +107,7 @@ impl SettingsPanel {
             info: None,
             generation: 0,
             _listen: sub,
+            _updates: watch_updates,
         }
     }
 
@@ -497,6 +508,16 @@ impl Render for SettingsPanel {
             // Applies at once, and is what people come here for most.
             .child(render_defaults(cx))
             .child(render_accent(cx))
+            .child(
+                v_flex()
+                    .gap_2()
+                    .child(section_title(
+                        "Updates",
+                        "New versions of gannet are published on github.com.",
+                        cx,
+                    ))
+                    .child(self.updates.update(cx, |u, cx| u.render_settings(cx))),
+            )
             .child(self.render_network(cx))
             .child(self.render_users(cx))
             .child(self.render_agent(cx))

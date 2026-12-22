@@ -90,14 +90,22 @@ a name that does not resolve stops the agent with an error. A refused
 client says that this account is not allowed to use the agent and to ask an
 administrator to add it to `allowed_users`.
 
-In the window, **Settings** also holds what new transfers start with and the window's accent
-color; both apply at once and stay on this PC. The rest of it edits the same
+In the window, **Settings** also holds what new transfers start with, the window's accent
+color and whether it looks for new versions; these apply at once and stay on this PC. The rest of it edits the same
 file through the agent: the listen
 address (empty: receive only) and `allowed_users`. It also shows how the agent runs (service or console,
 account, state folder, settings file, log). Save asks the agent to check and
 save everything; a refused value shows its reason under its field, and a
 change that needs a restart says so, with the `gannet-agent service stop` /
 `start` commands when the agent is a service.
+
+While it is open, the window looks for a new version once a day: one request to
+`api.github.com` for the newest release, with nothing in it but the name
+"gannet". GitHub sees the address it comes from, as with any request. A newer
+version shows as a line below the title bar with a link to its page; closed, it
+stays away until there is another one. A failed look says nothing and is
+repeated half an hour later. **Settings** has the switch, and **Check now**, which also says
+why a look failed. `gannet` and the agent never look.
 
 Each agent makes a key on its first start (`identity.key` in its state
 directory; keep it, or the PC becomes a new device to the others). Its

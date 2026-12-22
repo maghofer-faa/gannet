@@ -7,6 +7,7 @@
 | `gannet-core` | lib | Scan, plan, protocol, journal, file lifecycle, transfer engines. No `unsafe`. |
 | `gannet-sys` | lib | All platform and `unsafe` code: aligned buffers, unbuffered I/O, IOCP / io_uring. |
 | `gannet-api` | lib | Local control API (gRPC over named pipe / Unix socket). |
+| `gannet-update` | lib | Finds newer releases on GitHub. No `unsafe`. |
 | `gannet-agent` | bin | Daemon / service; sender and/or receiver. |
 | `gannet-cli` | bin (`gannet`) | Thin client of the local API. |
 | `gannet-gui` | bin | GPUI + GPUI Kit client. |
@@ -49,6 +50,14 @@ the window says that it is older.
 To try the newest work on Windows, `scripts\try-latest.ps1 [-Pr N | -Branch NAME] [-MyAgent]`
 builds it from GitHub into `%USERPROFILE%\gannet-test\latest` and opens the window on a test agent
 (or, with `-MyAgent`, on the agent you normally run).
+
+## Updates
+
+The window asks GitHub's API for the newest release (`gannet-update`). To try it
+without publishing one, build the window with `GANNET_RELEASES_URL` set to
+another address, such as `http://127.0.0.1:8000/latest.json`, and serve a file
+there that looks like GitHub's answer; `{"tag_name": "v99.0.0"}` is enough. The
+address is fixed when building, so an installed gannet can't be pointed elsewhere.
 
 ## Release
 
