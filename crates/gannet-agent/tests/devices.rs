@@ -217,8 +217,29 @@ async fn a_copy_whose_sender_went_away_waits_and_tries_again() {
     let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = gone.local_addr().unwrap().to_string();
     drop(gone);
-    let discovery = Discovery::without_mdns(&"c".repeat(64), &state);
-    let svc = AgentService::builder(&state).discovery(discovery).build();
+    waits_and_tries_again(&tmp, &state, addr).await;
+}
+
+#[tokio::test]
+async fn a_copy_whose_connection_was_closed_waits_and_tries_again() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let state = tmp.path().join("state");
+    // Closes each connection at once, as an agent does that is stopped.
+    let closing = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = closing.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for conn in closing.incoming().flatten() {
+            let _ = conn.shutdown(std::net::Shutdown::Write);
+            // Read what came, so that closing does not reset instead.
+            let _ = std::io::copy(&mut &conn, &mut std::io::sink());
+        }
+    });
+    waits_and_tries_again(&tmp, &state, addr).await;
+}
+
+async fn waits_and_tries_again(tmp: &tempfile::TempDir, state: &std::path::Path, addr: String) {
+    let discovery = Discovery::without_mdns(&"c".repeat(64), state);
+    let svc = AgentService::builder(state).discovery(discovery).build();
     let mut client = serve(svc, &endpoint(tmp.path())).await;
     client
         .submit_job(gannet_api::v1::SubmitJobRequest {

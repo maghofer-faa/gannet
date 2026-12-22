@@ -22,6 +22,10 @@ pub enum Error {
     /// The network transfer could not continue.
     #[error("transfer error: {0}")]
     Network(String),
+    /// The sender could not be reached, or the connection to it broke or
+    /// went silent. Trying again later can help.
+    #[error("transfer error: {0}")]
+    ConnectionLost(String),
     /// Fetching data from the sender failed.
     #[error("source error for file {id}: {msg}")]
     Source {
