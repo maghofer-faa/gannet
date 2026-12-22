@@ -12,6 +12,7 @@ use std::process::ExitCode;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use gannet_api::Endpoint;
+use gannet_api::text::human_bytes;
 use gannet_api::tonic::transport::Channel;
 use gannet_api::v1::agent_client::AgentClient;
 use gannet_api::v1::{
@@ -186,21 +187,6 @@ fn format_listing(dir: &PeerDir) -> String {
         out += &format!("(only the first {} entries)\n", dir.entries.len());
     }
     out
-}
-
-fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut u = 0;
-    while v >= 1000.0 && u < UNITS.len() - 1 {
-        v /= 1000.0;
-        u += 1;
-    }
-    if u == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
 }
 
 fn progress_line(s: &JobStatus) -> String {

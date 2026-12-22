@@ -69,6 +69,31 @@ pub struct Progress {
     /// Apart from `activity`, whose lists can be long to copy: this one
     /// changes with every block.
     amounts: Mutex<HashMap<FileId, Amount>>,
+    /// When each file not yet in place was first received in this run.
+    starts: Mutex<HashMap<FileId, Instant>>,
+}
+
+/// A file that is in place now.
+#[derive(Debug, Clone, Copy)]
+pub struct FinishedFile<'a> {
+    /// Its path inside the job.
+    pub path: &'a str,
+    pub size: u64,
+    /// How much of it this run copied (the rest was there from an earlier
+    /// one).
+    pub bytes: u64,
+    /// From its first byte in this run until it was in place.
+    pub took: Duration,
+}
+
+/// Called for each file once it is in place, in that order.
+#[derive(Clone)]
+pub struct OnFinished(pub Arc<dyn Fn(&FinishedFile<'_>) + Send + Sync>);
+
+impl std::fmt::Debug for OnFinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnFinished")
+    }
 }
 
 /// How far one file is.
@@ -133,6 +158,8 @@ impl Progress {
     /// `file` is being received; `at` bytes of it were there before.
     fn began(&self, file: FileId, at: u64) {
         lock(&self.activity).receiving.push(file);
+        // One that went back to the queue takes from its first try on.
+        lock(&self.starts).entry(file).or_insert_with(Instant::now);
         self.received(file, at);
     }
 
@@ -157,12 +184,15 @@ impl Progress {
         a.arrived.push(file);
     }
 
-    /// `file` is in place, or failed.
-    fn ended(&self, file: FileId) {
+    /// `file` is in place, or failed; returns how long that took.
+    fn ended(&self, file: FileId) -> Duration {
         let mut a = lock(&self.activity);
         a.arrived.retain(|f| *f != file);
         a.ended.push(file);
         lock(&self.amounts).remove(&file);
+        lock(&self.starts)
+            .remove(&file)
+            .map_or(Duration::ZERO, |at| at.elapsed())
     }
 
     /// `file` goes back to the queue.
@@ -235,6 +265,8 @@ pub struct ReceiveConfig {
     /// Which sender to accept: a device picked by its fingerprint is
     /// checked on every stream.
     pub expect: crate::auth::Expect,
+    /// Told of each file once it is in place.
+    pub on_finished: Option<OnFinished>,
 }
 
 /// Metadata copied besides the modification time, which is always copied.
@@ -299,6 +331,7 @@ impl Default for ReceiveConfig {
             read_back: false,
             key: None,
             expect: crate::auth::Expect::Anyone,
+            on_finished: None,
         }
     }
 }
@@ -595,7 +628,17 @@ fn commit_written<J: Journal, F: DestFs, P: PartialSink>(
         .map(|w| (w.local, FileState::Committed, None))
         .collect();
     journal.set_states(&done)?;
-    good.iter().for_each(|w| progress.ended(w.local));
+    for w in &good {
+        let took = progress.ended(w.local);
+        if let Some(OnFinished(tell)) = &cfg.on_finished {
+            tell(&FinishedFile {
+                path: w.entry.final_path(),
+                size: w.entry.size,
+                bytes: w.entry.size.saturating_sub(w.resume_at),
+                took,
+            });
+        }
+    }
     report.verified += good.len() as u64;
     Progress::add(&progress.files_done, good.len() as u64);
     Ok(())

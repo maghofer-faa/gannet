@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use gannet_api::text::{duration, human_bytes, thousands};
 use gannet_api::v1::{
     AgentInfo, DeviceList, DropList, JobState, JobStatus, PairingList, TrustedList,
 };
@@ -1122,17 +1123,10 @@ pub fn short_path(path: &str) -> String {
     format!("…{sep}{}", parts[parts.len() - 2..].join(&sep.to_string()))
 }
 
-/// `30,000`: digits in groups of three.
-pub fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
+/// How long an ended copy took from its start; `None` while it goes on, and
+/// for one that never ran.
+pub fn took(job: &JobStatus) -> Option<String> {
+    (!is_running(job) && job.elapsed_ms >= 50).then(|| duration(job.elapsed_ms))
 }
 
 /// Bytes per second transferred by this run: the same formula as the CLI's
@@ -1435,18 +1429,6 @@ fn capitalize_first(s: &str) -> String {
         .unwrap_or_default()
 }
 
-/// `12.3 s`, `4 min 05 s`, `1 h 02 min`.
-pub fn duration(ms: u64) -> String {
-    let s = ms / 1000;
-    if s < 60 {
-        format!("{:.1} s", ms as f64 / 1000.0)
-    } else if s < 3600 {
-        format!("{} min {:02} s", s / 60, s % 60)
-    } else {
-        format!("{} h {:02} min", s / 3600, s / 60 % 60)
-    }
-}
-
 /// One line about the agent for the header: machine, version, exports.
 /// The uptime is left out so the line changes only when something does.
 pub fn info_line(info: &AgentInfo) -> String {
@@ -1465,22 +1447,6 @@ pub fn info_line(info: &AgentInfo) -> String {
         "{} · gannet {} · {listen} · {exports}",
         info.hostname, info.version
     )
-}
-
-/// Decimal units, one decimal, as the CLI prints them.
-pub fn human_bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut u = 0;
-    while v >= 1000.0 && u < UNITS.len() - 1 {
-        v /= 1000.0;
-        u += 1;
-    }
-    if u == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
 }
 
 /// What to do when the agent does not answer: a sentence, and the command
@@ -1671,6 +1637,10 @@ mod tests {
         assert_eq!(source_location(&j), "192.0.2.54:7700 · scans");
         assert_eq!(facts[2].1, "8.0 s");
         assert_eq!(duration(245_000), "4 min 05 s");
+        let run = |state, ms| took(&job(1, state, 0, ms));
+        assert_eq!(run(JobState::Done, 245_000).unwrap(), "4 min 05 s");
+        assert_eq!(run(JobState::Running, 245_000), None);
+        assert_eq!(run(JobState::Cancelled, 1), None, "it never ran");
         assert_eq!(duration(3_720_000), "1 h 02 min");
     }
 

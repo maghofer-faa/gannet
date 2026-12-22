@@ -2527,9 +2527,14 @@ fn finished_text(ended: &[JobStatus]) -> (String, bool) {
     };
     let mut parts = Vec::new();
     if done > 0 {
+        let took = match ended {
+            [one] => crate::model::took(one).map(|t| format!(" in {t}")),
+            _ => None,
+        };
         parts.push(format!(
-            "{} done ({}, {} verified)",
+            "{} done{} ({}, {} verified)",
             plural(done, "copy", "copies"),
+            took.unwrap_or_default(),
             plural(
                 usize::try_from(files).unwrap_or(usize::MAX),
                 "file",

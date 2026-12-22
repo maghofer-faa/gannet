@@ -33,7 +33,8 @@ enum Col {
     To,
     Progress,
     Speed,
-    Left,
+    /// What is left while it runs, then what it took.
+    Time,
     Files,
     Size,
 }
@@ -46,7 +47,7 @@ impl Col {
         Self::To,
         Self::Progress,
         Self::Speed,
-        Self::Left,
+        Self::Time,
         Self::Files,
         Self::Size,
     ];
@@ -59,7 +60,7 @@ impl Col {
             Self::To => "To",
             Self::Progress => "Progress",
             Self::Speed => "Speed",
-            Self::Left => "Left",
+            Self::Time => "Time",
             Self::Files => "Files",
             Self::Size => "Size",
         }
@@ -67,7 +68,7 @@ impl Col {
 
     /// Numbers stand at the right of their column.
     fn is_number(self) -> bool {
-        matches!(self, Self::Speed | Self::Left | Self::Files | Self::Size)
+        matches!(self, Self::Speed | Self::Time | Self::Files | Self::Size)
     }
 }
 
@@ -83,7 +84,7 @@ fn widths(width: f32) -> [f32; 9] {
     let narrow = width < 960.;
     let progress = if narrow { 150. } else { 180. };
     let files = if narrow { 100. } else { 128. };
-    let fixed = 30. + progress + 84. + 66. + files + 80.;
+    let fixed = 30. + progress + 84. + 82. + files + 80.;
     let rest = (width - EDGE - fixed).max(240.);
     [
         30.,
@@ -92,7 +93,7 @@ fn widths(width: f32) -> [f32; 9] {
         rest * 0.37,
         progress,
         84.,
-        66.,
+        82.,
         files,
         80.,
     ]
@@ -209,7 +210,7 @@ impl TableDelegate for Transfers {
             Col::Progress if card.row.progress.is_empty() => card.row.state.to_owned(),
             Col::Progress => card.row.progress.clone(),
             Col::Speed => card.row.speed.clone(),
-            Col::Left => left(card).unwrap_or_default(),
+            Col::Time => time(card).unwrap_or_default(),
             Col::Files => files(card),
             Col::Size => size(card),
         };
@@ -267,15 +268,19 @@ fn cell(card: &Card, col: Col, width: f32, cx: &App) -> AnyElement {
         Col::Progress => progress(card, cx),
         // Of an ended copy it is the average.
         Col::Speed => text(card.row.speed.clone(), (!card.row.running).then_some(dim)),
-        Col::Left => text(left(card).unwrap_or_default(), None),
+        Col::Time => text(time(card).unwrap_or_default(), None),
         Col::Files => text(files(card), None),
         Col::Size => text(size(card), None),
     }
 }
 
-fn left(card: &Card) -> Option<String> {
+/// "5 min left" while it runs, then how long the whole run took.
+fn time(card: &Card) -> Option<String> {
+    let job = card.job.as_ref()?;
     let speed = card.pace.as_ref().and_then(crate::model::Pace::speed);
-    time_left_with(card.job.as_ref()?, speed).map(time_left_brief)
+    time_left_with(job, speed)
+        .map(|secs| format!("{} left", time_left_brief(secs)))
+        .or_else(|| crate::model::took(job))
 }
 
 /// "11,474 / 18,240", or only the total once all are there.
