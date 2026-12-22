@@ -1886,9 +1886,9 @@ async fn at_the_smallest_size_progress_and_cancel_stay(cx: &mut TestAppContext) 
     );
 }
 
-/// The window has one look, and Settings asks nothing about it.
+/// The window is dark; Settings changes its accent color, at once.
 #[gpui_kit::test]
-async fn the_window_is_dark(cx: &mut TestAppContext) {
+async fn the_window_is_dark_in_the_accent_chosen(cx: &mut TestAppContext) {
     let (handle, view, _agent) = open(cx, "theme", RecentPeers::load(None)).await;
     cx.read(|cx| assert!(gpui_kit::component::Theme::global(cx).is_dark()));
     click(cx, handle, "settings");
@@ -1896,7 +1896,21 @@ async fn the_window_is_dark(cx: &mut TestAppContext) {
     wait_until(cx, "the settings to load", |cx| {
         cx.read(|cx| !panel.read(cx).is_loading())
     });
-    assert!(!shown(cx, handle, "settings-theme"));
+    let button = |cx: &mut TestAppContext| {
+        cx.read(|cx| gpui_kit::component::Theme::global(cx).button_primary)
+    };
+    let blue = button(cx);
+    click(cx, handle, "settings-accent-violet");
+    cx.read(|cx| {
+        use gannet_gui::{palette::Accent, prefs};
+        assert_eq!(prefs::current(cx).accent, Accent::Violet);
+        let theme = gpui_kit::component::Theme::global(cx);
+        assert_ne!(theme.button_primary, blue);
+        assert_eq!(theme.table_active, theme.button_primary);
+        assert!(theme.is_dark());
+    });
+    click(cx, handle, "settings-accent-blue");
+    assert_eq!(button(cx), blue);
 }
 
 #[gpui_kit::test]
