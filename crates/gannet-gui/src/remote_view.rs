@@ -47,6 +47,8 @@ const PAIR_VERSION: u32 = 7;
 pub enum RemoteEvent {
     /// Open New copy on this sender (`host:port`), browsing its exports.
     CopyFrom(String),
+    /// A new transfer to this device.
+    SendTo(crate::copy_form::SendTarget),
     /// Open Settings at Network.
     OpenSettings,
 }
@@ -438,6 +440,8 @@ pub struct RemoteView {
     switching: bool,
     switch_error: Option<String>,
     address: Entity<InputState>,
+    /// The field to add a device by address shows.
+    adding_open: bool,
     adding: bool,
     add_error: Option<String>,
     /// The agent's settings, for where received transfers go (loaded when
@@ -533,6 +537,7 @@ impl RemoteView {
             switching: false,
             switch_error: None,
             address,
+            adding_open: false,
             adding: false,
             add_error: None,
             settings: None,
@@ -1143,6 +1148,7 @@ impl RemoteView {
                 match result {
                     Ok(list) => {
                         this.devices = Some(list);
+                        this.adding_open = false;
                         this.address
                             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
                     }
@@ -1390,8 +1396,7 @@ impl RemoteView {
         let empty = if self.devices.is_none() {
             "This agent does not look for other PCs yet; update gannet-agent."
         } else {
-            "No other PCs found. PCs on this subnet appear here while they are visible; add \
-             others by address."
+            "No other PCs found. PCs on this subnet appear here while they are visible."
         };
         v_flex()
             .gap_2()
@@ -1416,7 +1421,7 @@ impl RemoteView {
             })
             .child(div().pt_2().child(section_title(
                 "Nearby devices",
-                "Send to one with New transfer, or drop files onto it here.",
+                "Files dropped onto one are sent to it at once.",
                 cx,
             )))
             .when(nearby.is_empty(), |this| {
@@ -1429,46 +1434,72 @@ impl RemoteView {
                 )
             })
             .children(nearby.into_iter().map(|r| self.render_row(r, visible, cx)))
-            .child(
-                v_flex()
-                    .gap_1()
-                    .pt_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("A PC on another subnet or over a VPN: add it by address."),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.address).id("add-address").small()),
-                            )
-                            .child(
-                                Button::new("add-device")
-                                    .small()
-                                    .outline()
-                                    .label("Add")
-                                    .loading(self.adding)
-                                    .disabled(self.adding)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.add_device(window, cx);
-                                    })),
-                            ),
-                    )
-                    .when_some(self.add_error.clone(), |this, e| {
-                        this.child(field_error("add-address-error", e, cx))
-                    }),
-            )
+            .child(h_flex().pt_1().child(if self.adding_open {
+                self.render_add_address(cx)
+            } else {
+                Button::new("add-device-open")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Plus)
+                    .label("Add by address…")
+                    .tooltip("For a PC on another subnet or over a VPN")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.adding_open = true;
+                        this.address.update(cx, |i, cx| i.focus(window, cx));
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }))
             .into_any_element()
     }
 }
 
 impl RemoteView {
+    /// The address field, while a device is being added by hand.
+    fn render_add_address(&self, cx: &Context<'_, Self>) -> AnyElement {
+        v_flex()
+            .w_full()
+            .gap_1()
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(Input::new(&self.address).id("add-address").small()),
+                    )
+                    .child(
+                        Button::new("add-device-cancel")
+                            .small()
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.adding_open = false;
+                                this.add_error = None;
+                                this.address
+                                    .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("add-device")
+                            .small()
+                            .outline()
+                            .label("Add")
+                            .loading(self.adding)
+                            .disabled(self.adding)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.add_device(window, cx);
+                            })),
+                    ),
+            )
+            .when_some(self.add_error.clone(), |this, e| {
+                this.child(field_error("add-address-error", e, cx))
+            })
+            .into_any_element()
+    }
+
     /// One PC: its name and how it is reached, Send…, Trust… and its menu.
     fn render_row(
         &self,
@@ -1478,15 +1509,13 @@ impl RemoteView {
     ) -> gpui_kit::AnyElement {
         let theme = cx.theme();
         let remove = r.added_address.clone();
-        let why_not = if !visible {
-            Some("Make this PC visible to send: the other PC copies from it")
-        } else {
-            r.cannot_send
-        };
+        // Send… works while this PC is hidden too: its card offers to make
+        // it visible. A drop sends at once, so it needs that first.
+        let can_drop = visible && r.cannot_send.is_none();
         let dropped = r.clone();
         h_flex()
             .id(SharedString::from(format!("device-{}", r.key)))
-            .when(why_not.is_none(), |row| {
+            .when(can_drop, |row| {
                 row.drag_over::<ExternalPaths>(|style, _, _, cx| {
                     style.border_color(cx.theme().primary).bg(cx.theme().accent)
                 })
@@ -1496,6 +1525,7 @@ impl RemoteView {
                     },
                 ))
             })
+            .flex_wrap()
             .gap_3()
             .px_3()
             .py_2()
@@ -1504,8 +1534,16 @@ impl RemoteView {
             .border_color(theme.border)
             .child(
                 v_flex()
+                    .id(SharedString::from(format!("device-name-{}", r.key)))
+                    .when(!r.addresses.is_empty(), |this| {
+                        let at = SharedString::from(r.addresses.clone());
+                        this.tooltip(move |window, cx| {
+                            gpui_kit::component::tooltip::Tooltip::new(at.clone()).build(window, cx)
+                        })
+                    })
                     .flex_1()
-                    .min_w_0()
+                    // In a small window the buttons go below the name.
+                    .min_w(gpui_kit::rems(9.))
                     .gap_0p5()
                     .child(
                         h_flex()
@@ -1527,9 +1565,6 @@ impl RemoteView {
                                     .truncate()
                                     .child(r.name.clone()),
                             )
-                            .when(r.trusted, |this| {
-                                this.child(Tag::success().small().child("Trusted"))
-                            })
                             .when(r.added, |this| {
                                 this.child(Tag::secondary().small().child("Added"))
                             }),
@@ -1545,47 +1580,44 @@ impl RemoteView {
                     }),
             )
             .child(
-                div()
+                h_flex()
                     .flex_none()
-                    .max_w_64()
-                    .truncate()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child(r.addresses.clone()),
+                    .gap_2()
+                    .when(r.can_pair, |this| {
+                        let row = r.clone();
+                        let busy = self.busy.contains(&format!("pair-{}", r.key))
+                            || self.pairings().iter().any(|p| {
+                                p.waiting && !p.incoming && p.fingerprint == r.fingerprint
+                            });
+                        this.child(
+                            Button::new(SharedString::from(format!("trust-{}", r.key)))
+                                .small()
+                                .outline()
+                                .label("Trust…")
+                                .disabled(busy)
+                                .tooltip("Pair with this PC: both show a code to check")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.pair(&row, window, cx);
+                                })),
+                        )
+                    })
+                    .when(r.trusted, |this| this.child(self.accept_control(&r, cx)))
+                    .child(self.copy_from_button(&r, cx))
+                    .child(self.send_button(&r, cx))
+                    .when(r.trusted, |this| this.child(self.row_menu(&r, cx)))
+                    .when_some(remove, |this, address| {
+                        this.child(
+                            Button::new(SharedString::from(format!("remove-device-{}", r.key)))
+                                .xsmall()
+                                .ghost()
+                                .icon(IconName::Close)
+                                .tooltip("Forget this device")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.remove_device(address.clone(), window, cx);
+                                })),
+                        )
+                    }),
             )
-            .when(r.can_pair, |this| {
-                let row = r.clone();
-                let busy = self.busy.contains(&format!("pair-{}", r.key))
-                    || self
-                        .pairings()
-                        .iter()
-                        .any(|p| p.waiting && !p.incoming && p.fingerprint == r.fingerprint);
-                this.child(
-                    Button::new(SharedString::from(format!("trust-{}", r.key)))
-                        .small()
-                        .outline()
-                        .label("Trust…")
-                        .disabled(busy)
-                        .tooltip("Pair with this PC: both show a code to check")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.pair(&row, window, cx);
-                        })),
-                )
-            })
-            .when(r.trusted, |this| this.child(self.accept_control(&r, cx)))
-            .child(self.row_menu(&r, cx))
-            .when_some(remove, |this, address| {
-                this.child(
-                    Button::new(SharedString::from(format!("remove-device-{}", r.key)))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::Close)
-                        .tooltip("Forget this device")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.remove_device(address.clone(), window, cx);
-                        })),
-                )
-            })
             .into_any_element()
     }
 }
@@ -1861,6 +1893,49 @@ impl RemoteView {
             .into_any_element()
     }
 
+    /// Send…: a new transfer with this device as its target.
+    fn send_button(&self, r: &DeviceRow, cx: &Context<'_, Self>) -> impl IntoElement + use<> {
+        let target = crate::copy_form::SendTarget {
+            name: r.name.clone(),
+            address: r.send_to.clone().unwrap_or_default(),
+            fingerprint: r.fingerprint.clone(),
+        };
+        let why_not = r
+            .cannot_send
+            .or(r.send_to.is_none().then_some("Not on the network now"));
+        Button::new(SharedString::from(format!("send-{}", r.key)))
+            .small()
+            .outline()
+            .label("Send…")
+            .disabled(why_not.is_some())
+            .tooltip(why_not.unwrap_or("Send files or folders to this device"))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(RemoteEvent::SendTo(target.clone()));
+            }))
+    }
+
+    /// Copy from…: a new transfer with this device as its source.
+    fn copy_from_button(&self, r: &DeviceRow, cx: &Context<'_, Self>) -> impl IntoElement + use<> {
+        let address = r.send_to.clone();
+        let why_not = match (&address, r.exports_state) {
+            (None, _) => Some("Not on the network now"),
+            (_, 1) if r.exports.is_empty() => Some("It shares no folder with this PC"),
+            _ => None,
+        };
+        Button::new(SharedString::from(format!("copy-from-{}", r.key)))
+            .small()
+            .outline()
+            .label("Copy from…")
+            .disabled(why_not.is_some())
+            .tooltip(why_not.unwrap_or("Copy a folder it shares to this PC"))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if let Some(a) = address.clone() {
+                    cx.emit(RemoteEvent::CopyFrom(a));
+                }
+            }))
+    }
+
+    /// A trusted device's other command.
     fn row_menu(&self, r: &DeviceRow, cx: &Context<'_, Self>) -> AnyElement {
         let view = cx.entity().downgrade();
         let row = r.clone();
@@ -1870,38 +1945,22 @@ impl RemoteView {
             .icon(IconName::Ellipsis)
             .tooltip("More")
             .dropdown_menu(move |menu, _, _| {
-                let (copy_view, untrust_view) = (view.clone(), view.clone());
-                let address = row.send_to.clone();
-                let menu = menu.item(
-                    PopupMenuItem::new("Copy from…")
-                        .disabled(address.is_none())
-                        .on_click(move |_, _, cx| {
-                            if let Some(a) = address.clone() {
-                                let _ = copy_view.update(cx, |_, cx| {
-                                    cx.emit(RemoteEvent::CopyFrom(a));
-                                });
-                            }
-                        }),
-                );
-                if !row.trusted {
-                    return menu;
-                }
+                let untrust_view = view.clone();
                 let (fp2, name2) = (row.fingerprint.clone(), row.name.clone());
-                menu.separator()
-                    .item(PopupMenuItem::new("Stop trusting").danger().on_click(
-                        move |_, window, cx| {
-                            let (fp, name) = (fp2.clone(), name2.clone());
-                            let _ = untrust_view.update(cx, |v, cx| {
-                                v.trust_command(
-                                    format!("untrust-{fp}"),
-                                    TrustCommand::Untrust(fp),
-                                    format!("stop trusting {name}"),
-                                    window,
-                                    cx,
-                                );
-                            });
-                        },
-                    ))
+                menu.item(PopupMenuItem::new("Stop trusting").danger().on_click(
+                    move |_, window, cx| {
+                        let (fp, name) = (fp2.clone(), name2.clone());
+                        let _ = untrust_view.update(cx, |v, cx| {
+                            v.trust_command(
+                                format!("untrust-{fp}"),
+                                TrustCommand::Untrust(fp),
+                                format!("stop trusting {name}"),
+                                window,
+                                cx,
+                            );
+                        });
+                    },
+                ))
             })
             .into_any_element()
     }

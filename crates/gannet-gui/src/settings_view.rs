@@ -539,6 +539,7 @@ fn render_defaults(cx: &Context<'_, SettingsPanel>) -> AnyElement {
             "settings-default-{key}"
         )))
         .label(text)
+        .tooltip(crate::copy_form::option_help(key))
         .checked(on)
         .on_click(move |checked: &bool, _, cx| {
             let on = *checked;
@@ -563,7 +564,7 @@ fn render_defaults(cx: &Context<'_, SettingsPanel>) -> AnyElement {
                         "settings-default-policy-{}",
                         p.name()
                     )))
-                    .label(if t == "Overwrite" { "Replace" } else { t })
+                    .label(t)
                 }))
                 .selected_index(selected)
                 .on_click(|ix, _, cx| {

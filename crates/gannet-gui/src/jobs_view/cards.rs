@@ -1112,7 +1112,7 @@ impl JobsView {
             )
             .child(decide("Rename", ConflictPolicy::Rename, false))
             .child(decide("Skip", ConflictPolicy::Skip, false))
-            .child(decide("Overwrite", ConflictPolicy::Overwrite, true))
+            .child(decide("Replace", ConflictPolicy::Overwrite, true))
             .child(self.expand_button(id, cx))
             .into_any_element()
     }
@@ -1645,6 +1645,20 @@ impl JobsView {
             .into_any_element()
     }
 
+    /// A new draft that starts with a device to pick: as the target
+    /// (`send`), or as the source.
+    pub fn new_device_draft(
+        &mut self,
+        send: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.new_draft(FormValues::default(), window, cx);
+        if let Some(id) = self.panel_draft {
+            self.set_tile_mode(id, send, true, window, cx);
+        }
+    }
+
     /// Make the device at `address` the source of draft `id`.
     pub(super) fn copy_from_device(
         &mut self,
@@ -2082,6 +2096,7 @@ impl JobsView {
                         "Lands in its receive folder, or its user picks one when \
                                  accepting.",
                     ))
+                    .children(self.reachability_banner(cx))
                     .child(
                         Button::new(("dest-other", id))
                             .xsmall()
@@ -2141,20 +2156,49 @@ impl JobsView {
                 )
                 .into_any_element()
         } else {
-            Button::new(SharedString::from(format!("dest-edit-{id}")))
-                .small()
-                .ghost()
-                .label(if dest.is_empty() {
-                    "Choose a folder…".to_owned()
-                } else {
-                    dest.clone()
-                })
-                .tooltip("Click to type or paste a path (Ctrl+V)")
-                .when(dest.is_empty(), |b| b.text_color(theme.primary))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.edit_dest(id, window, cx);
-                }))
+            // The folder itself opens the picker; the pencil is for typing.
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    Button::new(("dest-browse", id))
+                        .small()
+                        .outline()
+                        .icon(IconName::Folder)
+                        .min_w_0()
+                        .flex_shrink(1.)
+                        .overflow_hidden()
+                        .child(if dest.is_empty() {
+                            div().child("Choose a folder…").into_any_element()
+                        } else {
+                            path_line(&dest).into_any_element()
+                        })
+                        .tooltip(if dest.is_empty() {
+                            "Pick the folder to copy into, or drop one here".to_owned()
+                        } else {
+                            format!("{dest} · click to pick another folder")
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.browse_draft_dest(id, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("dest-edit-{id}")))
+                        .small()
+                        .ghost()
+                        .flex_none()
+                        .icon(gpui_kit::assets::IconName::Pencil)
+                        .tooltip(crate::jobs_view::shortcut_hint(
+                            "Type the path, or paste one",
+                            "V",
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.edit_dest(id, window, cx);
+                        })),
+                )
                 .into_any_element()
         };
         let space = self.space_line(&dest, cx);
@@ -2191,16 +2235,6 @@ impl JobsView {
             .child(
                 h_flex()
                     .gap_1()
-                    .child(
-                        Button::new(("dest-browse", id))
-                            .xsmall()
-                            .ghost()
-                            .label("Browse…")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.browse_draft_dest(id, window, cx);
-                            })),
-                    )
                     .child(recent_menu)
                     .child(div().flex_1())
                     .children(space),
@@ -2460,13 +2494,9 @@ impl JobsView {
             .rounded_md()
             .bg(theme.muted)
             .children(crate::copy_form::POLICIES.into_iter().map(|(p, t)| {
-                let short = match t {
-                    "Overwrite" => "Replace",
-                    other => other,
-                };
                 segment(
                     format!("opt-policy-{}-{id}", p.name()),
-                    short,
+                    t,
                     p == policy,
                     p == gannet_api::copy::ConflictPolicy::Overwrite,
                 )
@@ -2489,6 +2519,7 @@ impl JobsView {
                 "opt-{key}-{id}"
             )))
             .label(text)
+            .tooltip(crate::copy_form::option_help(key))
             .checked(on)
             .disabled(!enabled)
             .on_click(cx.listener(move |this, checked: &bool, window, cx| {
@@ -3044,6 +3075,25 @@ fn title_line(
         .child(badge_el(row.id, state, row.state, badge, cx))
 }
 
+/// A path on one line that keeps its last folder, the part that tells two
+/// apart: what does not fit is left out before it.
+fn path_line(path: &str) -> impl IntoElement + use<> {
+    let end = path.trim_end_matches(['/', '\\']);
+    let cut = end.rfind(['/', '\\']).unwrap_or(0);
+    let (head, tail) = path.split_at(cut);
+    h_flex()
+        .min_w_0()
+        .overflow_hidden()
+        .child(div().min_w_0().truncate().child(head.to_owned()))
+        .child(
+            div()
+                .flex_none()
+                .max_w_full()
+                .truncate()
+                .child(tail.to_owned()),
+        )
+}
+
 fn muted_line(text: String, cx: &App) -> impl IntoElement {
     div()
         .min_w_0()
@@ -3214,7 +3264,7 @@ fn card_menu(
         }),
     )
     .item(
-        PopupMenuItem::new("Open destination folder")
+        PopupMenuItem::new("Open target folder")
             .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest))),
     )
     .item(

@@ -24,6 +24,18 @@ pub struct Draft {
     pub values: FormValues,
 }
 
+impl Draft {
+    /// Whether it names a source or a target yet.
+    pub fn has_content(&self) -> bool {
+        let v = &self.values;
+        !v.local_sources.is_empty()
+            || v.send_to.is_some()
+            || [Field::Peer, Field::Export, Field::Dest]
+                .iter()
+                .any(|&f| !v.get(f).trim().is_empty())
+    }
+}
+
 /// The form as kept on disk.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -178,7 +190,7 @@ pub fn missing(v: &FormValues) -> Option<&'static str> {
         // Sent: the other PC decides where it lands.
         None
     } else if v.get(Field::Dest).trim().is_empty() {
-        Some("needs a destination")
+        Some("needs a target")
     } else if v.spec().is_err() {
         Some("needs a look")
     } else {
@@ -227,7 +239,7 @@ pub fn row(d: &Draft) -> JobRow {
         source,
         dest_short: match (&v.send_to, dest.is_empty()) {
             (Some(t), _) => t.name.clone(),
-            (None, true) => "No destination".to_owned(),
+            (None, true) => "No target".to_owned(),
             (None, false) => short_path(&dest),
         },
         dest,
@@ -271,8 +283,8 @@ mod tests {
         assert!(is_draft(id));
         let r = row(drafts.get(id).unwrap());
         assert_eq!(r.source, "reel1 +1 more");
-        assert_eq!(r.progress, "Draft · needs a destination");
-        assert_eq!(r.dest_short, "No destination");
+        assert_eq!(r.progress, "Draft · needs a target");
+        assert_eq!(r.dest_short, "No target");
         v.set(Field::Dest, if cfg!(windows) { r"D:\in" } else { "/in" });
         v.move_sources = true;
         drafts.set(id, &v);

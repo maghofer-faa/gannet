@@ -903,9 +903,9 @@ pub fn setup_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
         return vec![("Settings", "Not recorded by this agent".to_owned())];
     };
     let policy = match Api::try_from(r.on_conflict) {
-        Ok(Api::Overwrite) => "Overwrite",
-        Ok(Api::Skip) => "Skip existing",
-        Ok(Api::Rename) => "Rename the old file",
+        Ok(Api::Overwrite) => "Replace",
+        Ok(Api::Skip) => "Skip",
+        Ok(Api::Rename) => "Rename",
         Ok(Api::Ask) => "Ask",
         _ => "Skip identical",
     };
@@ -914,7 +914,7 @@ pub fn setup_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
             "Operation",
             if r.r#move { "Move" } else { "Copy" }.to_owned(),
         ),
-        ("Existing files", policy.to_owned()),
+        ("If files exist", policy.to_owned()),
     ];
     let f = r.filter.clone().unwrap_or_default();
     let mut filters = Vec::new();
@@ -964,7 +964,7 @@ pub fn option_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
             },
         ),
         ("Compare by contents", yes(r.compare_hash)),
-        ("Keep creation times", yes(r.keep_created)),
+        ("Keep created time", yes(r.keep_created)),
         ("Keep attributes", yes(r.keep_attributes)),
         (
             "Streams",
@@ -974,7 +974,7 @@ pub fn option_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
                 r.streams.to_string()
             },
         ),
-        ("Continue after restart", yes(r.auto_resume != Some(false))),
+        ("Auto-resume", yes(r.auto_resume != Some(false))),
     ]
 }
 
@@ -1643,7 +1643,7 @@ mod tests {
         });
         let setup = setup_facts(&j);
         assert_eq!(setup[0], ("Operation", "Move".to_owned()));
-        assert_eq!(setup[1].1, "Rename the old file");
+        assert_eq!(setup[1].1, "Rename");
         assert_eq!(setup[2].1, "not *.tmp · frames 1001–1200");
         let options = option_facts(&j);
         assert!(options[0].1.contains("read back"));
