@@ -316,6 +316,9 @@ fn report(s: &JobStatus) -> ExitCode {
         }
         _ => {
             println!("job failed: {}", s.error);
+            for f in &s.failed {
+                println!("FAILED {}: {}", f.path, f.reason);
+            }
             ExitCode::from(2)
         }
     };
