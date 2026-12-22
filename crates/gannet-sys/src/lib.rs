@@ -9,6 +9,8 @@
 pub mod access;
 pub mod aligned;
 pub mod direct;
+#[cfg(target_os = "linux")]
+pub mod inherited;
 #[cfg(windows)]
 mod lsa;
 pub mod meta;

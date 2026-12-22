@@ -135,7 +135,22 @@ fn parse_exports(list: &[String]) -> anyhow::Result<HashMap<String, PathBuf>> {
 
 mod service_cmd;
 
+/// Started from an AppImage's window, the agent runs from a copy outside,
+/// and must not keep the AppImage mounted for as long as it runs.
+#[cfg(target_os = "linux")]
+fn let_go_of_appimage() {
+    // `gannet.AppImage agent` runs the one inside, which needs it.
+    let inside = std::env::var_os("APPDIR")
+        .and_then(|dir| std::fs::canonicalize(dir).ok())
+        .is_some_and(|dir| std::env::current_exe().is_ok_and(|exe| exe.starts_with(dir)));
+    if !inside && let Err(e) = gannet_sys::inherited::close() {
+        eprintln!("gannet-agent: {e}");
+    }
+}
+
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "linux")]
+    let_go_of_appimage();
     let cli = Cli::parse();
     let result = match cli.cmd {
         None => run_console(cli.agent),

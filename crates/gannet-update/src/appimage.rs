@@ -1,8 +1,10 @@
 //! gannet as an AppImage: one file, which the update replaces.
 //!
 //! The running window keeps the old file, which Linux deletes once nobody
-//! uses it any more. Copies go on: the agent runs from a file of its own.
-//! The new window replaces that agent once it has nothing to do.
+//! uses it any more: when the window closes, as what was started from it does
+//! not hold on to it (`gannet_sys::inherited`). Copies go on: the agent runs
+//! from a file of its own. The new window replaces that agent once it has
+//! nothing to do.
 
 use std::ffi::OsString;
 use std::fs;
