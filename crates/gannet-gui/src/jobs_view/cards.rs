@@ -843,7 +843,7 @@ impl JobsView {
             self.drafts.set(id, &values);
         }
         let filter = match self.drafts.get(id).map(|d| d.values.filter_of()) {
-            Some(Ok(f)) => f.to_api(),
+            Some(Ok(f)) => f,
             Some(Err(errors)) => {
                 self.problem = Some(format!(
                     "Couldn't send to {}: {}",
@@ -853,19 +853,42 @@ impl JobsView {
                 cx.notify();
                 return;
             }
-            None => None,
+            None => gannet_api::copy::FilterSpec::default(),
         };
+        // Each with its own ticks; what has nothing ticked stays here.
+        let picks = self
+            .drafts
+            .get(id)
+            .map(|d| d.values.picks.clone())
+            .unwrap_or_default();
+        let sources: Vec<_> = sources
+            .into_iter()
+            .map(|path| {
+                let picks = picks.get(&path).cloned().unwrap_or_default();
+                (path, picks)
+            })
+            .filter(|(_, picks)| !picks.none_ticked())
+            .collect();
+        if sources.is_empty() {
+            self.problem = Some(format!(
+                "Couldn't send to {}: nothing is ticked in Files & Filters",
+                target.name
+            ));
+            cx.notify();
+            return;
+        }
         let answers: Vec<_> = sources
             .iter()
-            .map(|path| {
-                self.link.drop_command(crate::agent_link::DropCommand::Send(
-                    gannet_api::v1::SendDropRequest {
-                        path: path.clone(),
-                        address: target.address.clone(),
-                        fingerprint: target.fingerprint.clone(),
-                        filter: filter.clone(),
-                    },
-                ))
+            .map(|(path, picks)| {
+                self.link
+                    .drop_command(crate::agent_link::DropCommand::Send(Box::new(
+                        gannet_api::v1::SendDropRequest {
+                            path: path.clone(),
+                            address: target.address.clone(),
+                            fingerprint: target.fingerprint.clone(),
+                            filter: filter.with_picks(picks).to_api(),
+                        },
+                    )))
             })
             .collect();
         self.problem = None;
@@ -2907,10 +2930,7 @@ impl JobsView {
         let on_apply: crate::files_dialog::OnApply = std::rc::Rc::new(move |chosen, window, cx| {
             let _ = weak.update(cx, |this, cx| {
                 this.edit_draft(id, window, cx, move |v| {
-                    for f in Field::FILTERS {
-                        v.set(f, chosen.get(f).to_owned());
-                    }
-                    v.frames_keep_other = chosen.frames_keep_other;
+                    v.take_filters(&chosen);
                 });
             });
         });
@@ -2994,7 +3014,8 @@ impl JobsView {
                 continue;
             };
             let filter = filter.to_api();
-            let key = format!("{source:?}|{filter:?}");
+            let picks = v.source_picks();
+            let key = format!("{source:?}|{filter:?}|{picks:?}");
             let ask = match self.counts.get(&d.id) {
                 None => true,
                 Some(c) if c.key != key => true,
@@ -3005,12 +3026,12 @@ impl JobsView {
                 }
             };
             if ask {
-                wanted.push((d.id, key, source, filter));
+                wanted.push((d.id, key, source, filter, picks));
             }
         }
         let ids: std::collections::HashSet<u64> = self.drafts.list().iter().map(|d| d.id).collect();
         self.counts.retain(|id, _| ids.contains(id));
-        for (id, key, sources, filter) in wanted {
+        for (id, key, sources, filter, picks) in wanted {
             let changed = self.counts.get(&id).is_none_or(|c| c.key != key);
             let entry = self.counts.entry(id).or_insert_with(|| DraftCount {
                 key: key.clone(),
@@ -3023,7 +3044,7 @@ impl JobsView {
             }
             entry.asking = true;
             entry.asked = now;
-            let answer = self.link.preview(sources.request(filter, 0, 0, 1));
+            let answer = self.link.preview(sources.request(filter, &picks, 0, 0, 1));
             cx.spawn(async move |this, cx| {
                 let result = answer.await;
                 let _ = this.update(cx, |this, cx| {

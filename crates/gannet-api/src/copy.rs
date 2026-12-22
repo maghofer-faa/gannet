@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use gannet_core::conflict::ConflictPolicy;
-pub use gannet_core::filter::FrameRange;
 use gannet_core::filter::{self, Glob};
+pub use gannet_core::filter::{FrameRange, Picks};
 
-use crate::v1::{ConflictPolicy as ApiConflict, Filter, SubmitJobRequest};
+use crate::v1::{ConflictPolicy as ApiConflict, Filter, Pick, SubmitJobRequest};
 
 /// Everything a copy is started with.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -46,6 +46,9 @@ pub struct CopySpec {
     pub move_sources: bool,
     /// Which files to copy.
     pub filter: FilterSpec,
+    /// What is ticked in each of `local_sources`, in their order (none:
+    /// all of it). A source with nothing ticked is not copied at all.
+    pub source_picks: Vec<Picks>,
 }
 
 /// Which files to copy; the default copies all.
@@ -67,18 +70,25 @@ pub struct FilterSpec {
     pub newer_than: Option<i64>,
     /// Copy only files modified before this (ns since the Unix epoch).
     pub older_than: Option<i64>,
+    /// Files and folders ticked or unticked by hand.
+    pub picks: Picks,
 }
 
 impl CopySpec {
     /// The requests that start this copy: one for a copy from a sender,
-    /// one per source for a local copy.
+    /// one per source for a local copy (without those that have nothing
+    /// ticked).
     pub fn requests(&self) -> Vec<SubmitJobRequest> {
         if self.local_sources.is_empty() {
             return vec![self.request()];
         }
         self.local_sources
             .iter()
-            .map(|s| SubmitJobRequest {
+            .enumerate()
+            .map(|(ix, s)| (s, self.source_picks.get(ix).unwrap_or(&self.filter.picks)))
+            .filter(|(_, picks)| !picks.none_ticked())
+            .map(|(s, picks)| SubmitJobRequest {
+                filter: self.filter.with_picks(picks).to_api(),
                 from: String::new(),
                 root: String::new(),
                 sub_path: String::new(),
@@ -115,7 +125,31 @@ impl CopySpec {
     }
 }
 
+/// Picks as the API carries them.
+pub fn api_picks(picks: &Picks) -> Vec<Pick> {
+    picks
+        .iter()
+        .map(|(path, ticked)| Pick {
+            path: path.to_owned(),
+            ticked,
+        })
+        .collect()
+}
+
+/// The picks of an API message.
+pub fn picks_of(api: impl IntoIterator<Item = Pick>) -> Picks {
+    Picks::new(api.into_iter().map(|p| (p.path, p.ticked)))
+}
+
 impl FilterSpec {
+    /// This filter for a source with `picks`.
+    pub fn with_picks(&self, picks: &Picks) -> Self {
+        Self {
+            picks: picks.clone(),
+            ..self.clone()
+        }
+    }
+
     /// The API filter, or `None` when it keeps every file.
     pub fn to_api(&self) -> Option<Filter> {
         let f = Filter {
@@ -128,6 +162,7 @@ impl FilterSpec {
             max_size: self.max_size,
             newer_than: self.newer_than,
             older_than: self.older_than,
+            picks: api_picks(&self.picks),
         };
         (f != Filter::default()).then_some(f)
     }

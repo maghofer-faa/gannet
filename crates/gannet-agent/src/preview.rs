@@ -9,7 +9,9 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use gannet_api::v1::{ExtensionCount, PreviewFile, PreviewPage};
+use gannet_api::v1::{
+    ExtensionCount, PreviewFile, PreviewPage, TreeEntry, TreeFolder, TreeFolderPage,
+};
 use gannet_core::filter::{Filter, extension};
 use gannet_core::receiver::browse::BrowseConfig;
 
@@ -49,6 +51,20 @@ const KEPT: usize = 4;
 const MAX_FILES: usize = 2_000_000;
 /// Files per page at most.
 const MAX_PAGE: u32 = 500;
+/// Tree entries per page at most, over all its folders.
+const MAX_TREE: usize = 10_000;
+
+/// What a page shows besides the counts.
+#[derive(Debug, Clone, Default)]
+pub struct Ask {
+    /// Files listed: 0 all, 1 copied, 2 left out.
+    pub show: u32,
+    pub offset: u64,
+    pub limit: u32,
+    /// The sources and `folders` of them as a tree.
+    pub tree: bool,
+    pub folders: Vec<TreeFolder>,
+}
 
 /// The kept lists, newest last.
 #[derive(Debug, Default)]
@@ -62,11 +78,37 @@ pub struct Listing {
     sources: Vec<String>,
     source: Source,
     files: Mutex<Vec<Item>>,
-    /// Per source: shown before its files' paths ("" for none).
-    prefixes: Mutex<Vec<String>>,
+    /// The sources, once looked at.
+    roots: Mutex<Vec<Root>>,
     done: AtomicBool,
     stop: AtomicBool,
     error: Mutex<Option<String>>,
+}
+
+/// One source.
+#[derive(Debug, Clone)]
+struct Root {
+    /// Shown before its files' paths ("" for none).
+    prefix: String,
+    name: String,
+    dir: bool,
+}
+
+/// What a folder of the tree has directly in it, as found so far.
+#[derive(Default)]
+struct Children<'a> {
+    dirs: HashMap<&'a str, TreeEntry>,
+    files: Vec<(&'a str, &'a Item)>,
+}
+
+/// Count a file of `size` in `entry`.
+fn count(entry: &mut TreeEntry, size: u64, included: bool) {
+    entry.files += 1;
+    entry.bytes += size;
+    if included {
+        entry.included += 1;
+        entry.included_bytes += size;
+    }
 }
 
 #[derive(Debug)]
@@ -96,7 +138,7 @@ impl Previews {
             sources,
             source,
             files: Mutex::new(Vec::new()),
-            prefixes: Mutex::new(Vec::new()),
+            roots: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             error: Mutex::new(None),
@@ -139,7 +181,15 @@ impl Listing {
                 root,
                 path,
             } => {
-                lock(&self.prefixes).push(String::new());
+                let folder = path.as_deref().unwrap_or_default().trim_end_matches('/');
+                lock(&self.roots).push(Root {
+                    prefix: String::new(),
+                    name: match folder.rsplit('/').next() {
+                        Some(n) if !n.is_empty() => n.to_owned(),
+                        _ => root.clone(),
+                    },
+                    dir: true,
+                });
                 let result = gannet_core::receiver::browse::list_files(
                     *addr,
                     cfg,
@@ -170,13 +220,25 @@ impl Listing {
             }
         };
         let several = paths.len() > 1;
+        let roots: Vec<Root> = paths
+            .iter()
+            .map(|source| {
+                let path = Path::new(source);
+                let dir = path.is_dir();
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+                Root {
+                    prefix: match &name {
+                        Some(n) if dir && several => format!("{n}/"),
+                        _ => String::new(),
+                    },
+                    name: name.unwrap_or_else(|| source.clone()),
+                    dir,
+                }
+            })
+            .collect();
+        *lock(&self.roots) = roots;
         for (ix, source) in paths.iter().enumerate() {
             let path = Path::new(source);
-            let dir = path.is_dir();
-            lock(&self.prefixes).push(match path.file_name() {
-                Some(n) if dir && several => format!("{}/", n.to_string_lossy()),
-                _ => String::new(),
-            });
             let result = gannet_core::scan::scan_stream_stoppable(path, &self.stop, |e| {
                 let mut files = lock(&self.files);
                 if files.len() >= MAX_FILES {
@@ -204,21 +266,48 @@ impl Listing {
         self.done.store(true, Ordering::Relaxed);
     }
 
-    /// `filter` applied to what is listed so far, with a page of the files
-    /// `show` picks (0 all, 1 copied, 2 left out).
-    pub fn page(&self, filter: &Filter, show: u32, offset: u64, limit: u32) -> PreviewPage {
+    /// `filters` (one per source; the first for a source without its own)
+    /// applied to what is listed so far, with the files or folders `ask`
+    /// wants.
+    pub fn page(&self, filters: &[Filter], ask: &Ask) -> PreviewPage {
+        let everything = Filter::default();
+        let filter_of = |source: usize| {
+            filters
+                .get(source)
+                .or(filters.first())
+                .unwrap_or(&everything)
+        };
+        let (show, offset) = (ask.show, ask.offset);
         let complete = self.done.load(Ordering::Relaxed);
         let files = lock(&self.files);
-        let prefixes = lock(&self.prefixes).clone();
-        let limit = u64::from(limit.clamp(1, MAX_PAGE));
+        let roots = lock(&self.roots).clone();
+        let limit = u64::from(ask.limit.clamp(1, MAX_PAGE));
         let mut page = PreviewPage {
             complete,
             error: lock(&self.error).clone().unwrap_or_default(),
             ..Default::default()
         };
+        if ask.tree {
+            page.sources = roots
+                .iter()
+                .map(|r| TreeEntry {
+                    name: r.name.clone(),
+                    dir: r.dir,
+                    ..Default::default()
+                })
+                .collect();
+        }
+        let wanted: HashMap<(usize, &str), usize> = ask
+            .folders
+            .iter()
+            .enumerate()
+            .map(|(ix, f)| ((f.source as usize, f.path.as_str()), ix))
+            .collect();
+        let mut children: Vec<Children<'_>> = Vec::new();
+        children.resize_with(ask.folders.len(), Children::default);
         let mut by_ext: HashMap<String, (u64, u64)> = HashMap::new();
         for f in files.iter() {
-            let why = filter.left_out(&f.rel, f.size, f.mtime);
+            let why = filter_of(f.source).left_out(&f.rel, f.size, f.mtime);
             let included = why.is_none();
             page.files += 1;
             page.bytes += f.size;
@@ -231,19 +320,46 @@ impl Listing {
                 page.included_bytes += f.size;
                 ext.1 += 1;
             }
-            let wanted = match show {
+            if let Some(root) = page.sources.get_mut(f.source) {
+                count(root, f.size, included);
+                if !root.dir {
+                    root.why = why.as_ref().map(|w| w.to_string()).unwrap_or_default();
+                }
+            }
+            if !wanted.is_empty() {
+                // Each folder the file is in, from its source down.
+                let (mut folder, mut rest) = ("", f.rel.as_str());
+                loop {
+                    let (name, below) = match rest.split_once('/') {
+                        Some((name, below)) => (name, Some(below)),
+                        None => (rest, None),
+                    };
+                    if let Some(&ix) = wanted.get(&(f.source, folder)) {
+                        match below {
+                            Some(_) => {
+                                count(children[ix].dirs.entry(name).or_default(), f.size, included)
+                            }
+                            None => children[ix].files.push((name, f)),
+                        }
+                    }
+                    let Some(below) = below else { break };
+                    folder = &f.rel[..f.rel.len() - below.len() - 1];
+                    rest = below;
+                }
+            }
+            let shown = match show {
                 1 => included,
                 2 => !included,
                 _ => true,
             };
-            if !wanted {
+            if !shown {
                 continue;
             }
             if page.shown >= offset && page.shown < offset + limit {
                 page.entries.push(PreviewFile {
                     path: format!(
                         "{}{}",
-                        prefixes.get(f.source).map_or("", String::as_str),
+                        roots.get(f.source).map_or("", |r| r.prefix.as_str()),
                         f.rel
                     ),
                     size: f.size,
@@ -267,6 +383,43 @@ impl Listing {
                 .then_with(|| a.extension.cmp(&b.extension))
         });
         page.extensions = exts;
+        let mut room = MAX_TREE;
+        for (folder, found) in ask.folders.iter().zip(children) {
+            let limit = (folder.limit as usize).min(room);
+            let by_name = |a: &str, b: &str| {
+                a.to_lowercase()
+                    .cmp(&b.to_lowercase())
+                    .then_with(|| a.cmp(b))
+            };
+            let total = (found.dirs.len() + found.files.len()) as u64;
+            let mut dirs: Vec<_> = found.dirs.into_iter().collect();
+            dirs.sort_by(|a, b| by_name(a.0, b.0));
+            let mut files = found.files;
+            files.sort_by(|a, b| by_name(a.0, b.0));
+            let dirs = dirs.into_iter().map(|(name, e)| TreeEntry {
+                name: name.to_owned(),
+                dir: true,
+                ..e
+            });
+            let files = files.into_iter().map(|(name, f)| {
+                let why = filter_of(f.source).left_out(&f.rel, f.size, f.mtime);
+                let mut e = TreeEntry {
+                    name: name.to_owned(),
+                    why: why.as_ref().map(|w| w.to_string()).unwrap_or_default(),
+                    ..Default::default()
+                };
+                count(&mut e, f.size, why.is_none());
+                e
+            });
+            let entries: Vec<TreeEntry> = dirs.chain(files).take(limit).collect();
+            room -= entries.len();
+            page.folders.push(TreeFolderPage {
+                source: folder.source,
+                path: folder.path.clone(),
+                entries,
+                total,
+            });
+        }
         page
     }
 }
@@ -277,8 +430,12 @@ mod tests {
     use gannet_core::filter::{FrameRange, Glob};
 
     fn listed(dir: &Path) -> Arc<Listing> {
+        wait(Source::Local(vec![dir.to_string_lossy().into_owned()]))
+    }
+
+    fn wait(source: Source) -> Arc<Listing> {
         let previews = Previews::default();
-        let l = previews.listing(Source::Local(vec![dir.to_string_lossy().into_owned()]));
+        let l = previews.listing(source);
         for _ in 0..500 {
             if l.done.load(Ordering::Relaxed) {
                 break;
@@ -306,7 +463,12 @@ mod tests {
             frames: Some(FrameRange { first: 1, last: 2 }),
             ..Default::default()
         };
-        let p = l.page(&filter, 2, 0, 100);
+        let show = |show, limit| Ask {
+            show,
+            limit,
+            ..Default::default()
+        };
+        let p = l.page(std::slice::from_ref(&filter), &show(2, 100));
         assert!(p.complete);
         assert_eq!((p.files, p.included, p.shown), (5, 2, 3));
         let why: Vec<_> = p
@@ -326,6 +488,91 @@ mod tests {
         assert_eq!((p.extensions[0].files, p.extensions[0].included), (3, 2));
         // Keeping other files keeps the sound.
         filter.frames_keep_other = true;
-        assert_eq!(l.page(&filter, 0, 0, 1).included, 3);
+        assert_eq!(l.page(&[filter], &show(0, 1)).included, 3);
+    }
+
+    #[test]
+    fn the_tree_counts_each_folder_with_each_sources_own_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in [
+            "a/reel2/x_0001.dpx",
+            "a/reel10/x_0001.dpx",
+            "a/reel10/old/x_0002.dpx",
+            "a/Notes.txt",
+            "b/reel10/x_0001.dpx",
+            "c.mov",
+        ] {
+            let path = dir.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"xy").unwrap();
+        }
+        let source = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+        let l = wait(Source::Local(vec![
+            source("a"),
+            source("b"),
+            source("c.mov"),
+        ]));
+        let ticks = |p: &[(&str, bool)]| Filter {
+            picks: gannet_core::filter::Picks::new(p.iter().map(|(p, t)| ((*p).into(), *t))),
+            ..Default::default()
+        };
+        let filters = [
+            ticks(&[
+                ("reel10", false),
+                ("reel10/old", true),
+                ("Notes.txt", false),
+            ]),
+            ticks(&[]),
+            ticks(&[("", false)]),
+        ];
+        let folder = |source, path: &str, limit| TreeFolder {
+            source,
+            path: path.into(),
+            limit,
+        };
+        let p = l.page(
+            &filters,
+            &Ask {
+                tree: true,
+                folders: vec![folder(0, "", 100), folder(0, "reel10", 1), folder(1, "", 9)],
+                ..Default::default()
+            },
+        );
+        let short = |v: &[TreeEntry]| -> Vec<(String, bool, u64, u64, String)> {
+            v.iter()
+                .map(|e| (e.name.clone(), e.dir, e.files, e.included, e.why.clone()))
+                .collect()
+        };
+        let row = |n: &str, dir, files, included, why: &str| {
+            (n.to_owned(), dir, files, included, why.to_owned())
+        };
+        // The same folder name in b is not touched by a's ticks.
+        assert_eq!(
+            short(&p.sources),
+            [
+                row("a", true, 4, 2, ""),
+                row("b", true, 1, 1, ""),
+                row("c.mov", false, 1, 0, "not ticked"),
+            ]
+        );
+        assert_eq!(
+            short(&p.folders[0].entries),
+            [
+                row("reel10", true, 2, 1, ""),
+                row("reel2", true, 1, 1, ""),
+                row("Notes.txt", false, 1, 0, "not ticked"),
+            ]
+        );
+        assert_eq!(p.folders[0].entries[0].included_bytes, 2);
+        // At most what was asked for, and how many there are.
+        assert_eq!(short(&p.folders[1].entries), [row("old", true, 1, 1, "")]);
+        assert_eq!(p.folders[1].total, 2);
+        assert_eq!(
+            short(&p.folders[2].entries),
+            [row("reel10", true, 1, 1, "")]
+        );
+        assert_eq!((p.files, p.included), (6, 3));
+        // Not asked for, not sent.
+        assert!(l.page(&filters, &Ask::default()).sources.is_empty());
     }
 }

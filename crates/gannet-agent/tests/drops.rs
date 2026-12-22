@@ -598,6 +598,56 @@ async fn what_a_trusted_pc_sends_lands_without_asking_unless_told_to_ask() {
     assert_eq!(o.state, OfferState::OfferWaiting as i32);
 }
 
+/// Files unticked at the start and in the middle of the list stay here, and
+/// every other one arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unticked_files_are_not_sent_and_the_others_arrive() {
+    use gannet_api::v1::Pick;
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (a_dir, b_dir) = (tmp.path().join("a"), tmp.path().join("b"));
+    let (mut a, _) = agent(&a_dir).await;
+    let (mut b, b_addr) = agent(&b_dir).await;
+    let reel = a_dir.join("reel1");
+    std::fs::create_dir_all(reel.join("d")).unwrap();
+    for f in ["a", "b", "c", "d/one", "d/two", "e"] {
+        std::fs::write(reel.join(f), f).unwrap();
+    }
+    let pick = |path: &str, ticked| Pick {
+        path: path.into(),
+        ticked,
+    };
+    a.send_drop(SendDropRequest {
+        path: reel.display().to_string(),
+        address: b_addr,
+        filter: Some(Filter {
+            picks: vec![pick("a", false), pick("d", false), pick("d/two", true)],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let o = wait_offer(&mut b).await;
+    assert_eq!(o.files, 4);
+    let job = b
+        .accept_offer(AcceptOfferRequest {
+            id: o.id,
+            dest: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    wait_job(&mut b, job).await;
+    let got = b_dir.join("incoming").join(&o.name).join("reel1");
+    for f in ["b", "c", "d/two", "e"] {
+        assert_eq!(std::fs::read(got.join(f)).unwrap(), f.as_bytes(), "{f}");
+    }
+    for f in ["a", "d/one"] {
+        assert!(!got.join(f).exists(), "{f}");
+    }
+}
+
 /// A filter leaves files out of what is offered: the other PC is told the
 /// smaller count, and never learns of or copies the rest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

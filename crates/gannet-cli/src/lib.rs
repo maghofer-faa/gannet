@@ -141,6 +141,7 @@ impl CopyArgs {
             no_auto_resume: self.no_auto_resume,
             move_sources: self.r#move,
             filter: self.filter.spec(),
+            source_picks: Vec::new(),
         })
     }
 }
@@ -157,6 +158,7 @@ impl FilterArgs {
             max_size: self.max_size,
             newer_than: self.newer_than,
             older_than: self.older_than,
+            ..FilterSpec::default()
         }
     }
 }

@@ -1,7 +1,9 @@
 //! What the New copy form holds, checked with the same parsers as
 //! `gannet copy`. Pure data, no GPUI, so it is unit-tested directly.
 
-use gannet_api::copy::{self, ConflictPolicy, CopySpec, FilterSpec};
+use std::collections::BTreeMap;
+
+use gannet_api::copy::{self, ConflictPolicy, CopySpec, FilterSpec, Picks};
 
 /// The form's text fields, in the order they appear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -190,8 +192,13 @@ pub struct FormValues {
     pub local_sources: Vec<String>,
     /// Sent to another device instead of copied to a folder here.
     pub send_to: Option<SendTarget>,
-    /// The frame range applies to image-sequence files only.
-    pub frames_keep_other: bool,
+    /// The frame range also leaves out files that are not frames (sound,
+    /// ALE, CDL…).
+    pub frames_only: bool,
+    /// Files and folders ticked or unticked by hand, per source (as
+    /// [`FormValues::source_keys`] names them): what was picked in one
+    /// source never applies to another.
+    pub picks: BTreeMap<String, Picks>,
 }
 
 /// The options a new draft starts with: only what does not depend on the
@@ -290,12 +297,20 @@ impl FormValues {
             (None, Some(b)) => format!("-{b}"),
             (None, None) => String::new(),
         };
+        let frames_open = frames.is_empty();
         self.set(Field::Frames, frames);
-        self.frames_keep_other = f.frames_keep_other;
+        self.frames_only = !frames_open && !f.frames_keep_other;
+        let key = if r.local_source.is_empty() {
+            export_key(&r.root, &r.sub_path)
+        } else {
+            r.local_source.clone()
+        };
+        self.picks.clear();
+        self.set_picks(key, copy::picks_of(f.picks));
         let size = |v: Option<u64>| v.map(|b| b.to_string()).unwrap_or_default();
         self.set(Field::MinSize, size(f.min_size));
         self.set(Field::MaxSize, size(f.max_size));
-        let time = |v: Option<i64>| v.map(utc_minutes).unwrap_or_default();
+        let time = |v: Option<i64>| v.map(local_minutes).unwrap_or_default();
         self.set(Field::NewerThan, time(f.newer_than));
         self.set(Field::OlderThan, time(f.older_than));
     }
@@ -316,6 +331,46 @@ impl FormValues {
             .iter()
             .filter(|f| !self.get(**f).trim().is_empty())
             .count()
+            + usize::from(self.source_picks().iter().any(|p| !p.is_empty()))
+    }
+
+    /// What names each source in `picks`: its path on this PC, or the
+    /// other PC's export and folder.
+    pub fn source_keys(&self) -> Vec<String> {
+        if self.local {
+            self.local_sources.clone()
+        } else {
+            vec![export_key(
+                self.get(Field::Export).trim(),
+                self.get(Field::SubPath).trim(),
+            )]
+        }
+    }
+
+    /// What is ticked in each source, in their order.
+    pub fn source_picks(&self) -> Vec<Picks> {
+        self.source_keys()
+            .iter()
+            .map(|k| self.picks.get(k).cloned().unwrap_or_default())
+            .collect()
+    }
+
+    /// Set what is ticked in the source `key`.
+    pub fn set_picks(&mut self, key: String, picks: Picks) {
+        if picks.is_empty() {
+            self.picks.remove(&key);
+        } else {
+            self.picks.insert(key, picks);
+        }
+    }
+
+    /// Take the filters and ticks of `other`.
+    pub fn take_filters(&mut self, other: &Self) {
+        for f in Field::FILTERS {
+            self.set(f, other.get(f).to_owned());
+        }
+        self.frames_only = other.frames_only;
+        self.picks = other.picks.clone();
     }
 
     /// Only the filter the form describes, or what is wrong with each of
@@ -351,12 +406,12 @@ impl FormValues {
         let newer_than = check(
             &mut errors,
             Field::NewerThan,
-            copy::optional(opt(Field::NewerThan), copy::parse_time),
+            copy::optional(opt(Field::NewerThan), parse_local_time),
         );
         let older_than = check(
             &mut errors,
             Field::OlderThan,
-            copy::optional(opt(Field::OlderThan), copy::parse_time),
+            copy::optional(opt(Field::OlderThan), parse_local_time),
         );
         match (
             include, exclude, frames, min_size, max_size, newer_than, older_than,
@@ -372,14 +427,25 @@ impl FormValues {
             ) if errors.is_empty() => Ok(FilterSpec {
                 include,
                 exclude,
+                frames_keep_other: frames.is_some() && !self.frames_only,
                 frames,
-                frames_keep_other: self.frames_keep_other,
                 min_size,
                 max_size,
                 newer_than,
                 older_than,
+                picks: self.remote_picks(),
             }),
             _ => Err(errors),
+        }
+    }
+
+    /// What is ticked in the other PC's folder; the ticks of files on this
+    /// PC go with each source instead.
+    fn remote_picks(&self) -> Picks {
+        if self.local {
+            Picks::default()
+        } else {
+            self.source_picks().pop().unwrap_or_default()
         }
     }
 
@@ -412,7 +478,8 @@ impl FormValues {
         for f in Field::FILTERS {
             self.set(f, "");
         }
-        self.frames_keep_other = false;
+        self.frames_only = false;
+        self.picks.clear();
     }
 
     /// The copy the form describes, or what is wrong with each field.
@@ -421,6 +488,8 @@ impl FormValues {
         if self.local {
             if self.local_sources.is_empty() {
                 errors.push((Field::Sources, "add files or folders to copy".to_owned()));
+            } else if self.source_picks().iter().all(Picks::none_ticked) {
+                errors.push((Field::Sources, NOTHING_TICKED.to_owned()));
             }
             // Sender and export do not apply; the rest is checked as usual.
             let remote = FormValues {
@@ -444,6 +513,7 @@ impl FormValues {
                     from: String::new(),
                     src: String::new(),
                     move_sources: self.move_sources,
+                    source_picks: self.source_picks(),
                     ..spec
                 }),
                 (Ok(_), false) => Err(errors),
@@ -489,59 +559,13 @@ impl FormValues {
             Field::Streams,
             copy::parse_streams(self.get(Field::Streams)),
         );
-        let opt = |f: Field| self.get(f);
-        let include = check(
-            &mut errors,
-            Field::Include,
-            copy::parse_patterns(opt(Field::Include)),
-        );
-        let exclude = check(
-            &mut errors,
-            Field::Exclude,
-            copy::parse_patterns(opt(Field::Exclude)),
-        );
-        let frames = check(
-            &mut errors,
-            Field::Frames,
-            copy::optional(opt(Field::Frames), copy::parse_frames),
-        );
-        let min_size = check(
-            &mut errors,
-            Field::MinSize,
-            copy::optional(opt(Field::MinSize), copy::parse_size),
-        );
-        let max_size = check(
-            &mut errors,
-            Field::MaxSize,
-            copy::optional(opt(Field::MaxSize), copy::parse_size),
-        );
-        let newer_than = check(
-            &mut errors,
-            Field::NewerThan,
-            copy::optional(opt(Field::NewerThan), copy::parse_time),
-        );
-        let older_than = check(
-            &mut errors,
-            Field::OlderThan,
-            copy::optional(opt(Field::OlderThan), copy::parse_time),
-        );
-        match (
-            from, src, dest, streams, include, exclude, frames, min_size, max_size, newer_than,
-            older_than,
-        ) {
-            (
-                Some(from),
-                Some(src),
-                Some(dest),
-                Some(streams),
-                Some(include),
-                Some(exclude),
-                Some(frames),
-                Some(min_size),
-                Some(max_size),
-                Some(newer_than),
-                Some(older_than),
-            ) => Ok(CopySpec {
+        let filter = check_all(&mut errors, self.filter_of());
+        if filter.as_ref().is_some_and(|f| f.picks.none_ticked()) {
+            errors.push((Field::Sources, NOTHING_TICKED.to_owned()));
+            return Err(errors);
+        }
+        match (from, src, dest, streams, filter) {
+            (Some(from), Some(src), Some(dest), Some(streams), Some(filter)) => Ok(CopySpec {
                 local_sources: Vec::new(),
                 from,
                 src,
@@ -554,16 +578,8 @@ impl FormValues {
                 verify: self.verify,
                 no_auto_resume: self.no_auto_resume,
                 move_sources: false,
-                filter: FilterSpec {
-                    include,
-                    exclude,
-                    frames,
-                    frames_keep_other: self.frames_keep_other,
-                    min_size,
-                    max_size,
-                    newer_than,
-                    older_than,
-                },
+                filter,
+                source_picks: Vec::new(),
             }),
             _ => Err(errors),
         }
@@ -580,6 +596,29 @@ fn type_pattern(ext: &str) -> String {
     }
 }
 
+/// Why a transfer with nothing ticked can't start.
+const NOTHING_TICKED: &str = "nothing is ticked in Files & Filters";
+
+/// What names a folder of another PC's export in [`FormValues::picks`].
+fn export_key(root: &str, sub: &str) -> String {
+    let sub = sub.trim_matches(['/', '\\']).replace('\\', "/");
+    format!("export:{root}/{sub}")
+}
+
+/// `r`'s value, or `None` with its errors noted.
+fn check_all<T>(
+    errors: &mut Vec<(Field, String)>,
+    r: Result<T, Vec<(Field, String)>>,
+) -> Option<T> {
+    match r {
+        Ok(v) => Some(v),
+        Err(e) => {
+            errors.extend(e);
+            None
+        }
+    }
+}
+
 /// `r`'s value, or `None` with the error noted against `field`.
 fn check<T>(errors: &mut Vec<(Field, String)>, field: Field, r: Result<T, String>) -> Option<T> {
     match r {
@@ -591,26 +630,42 @@ fn check<T>(errors: &mut Vec<(Field, String)>, field: Field, r: Result<T, String
     }
 }
 
-/// Nanoseconds since the Unix epoch as `YYYY-MM-DDTHH:MM` (UTC), the form
-/// the time fields read back; seconds below a minute are dropped.
-fn utc_minutes(ns: i64) -> String {
-    let secs = ns.div_euclid(1_000_000_000);
-    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = yoe + era * 400 + i64::from(month <= 2);
-    let (h, m) = (rest / 3600, rest % 3600 / 60);
-    if h == 0 && m == 0 {
-        format!("{year:04}-{month:02}-{day:02}")
-    } else {
-        format!("{year:04}-{month:02}-{day:02}T{h:02}:{m:02}")
+/// A point in time as the form holds it: a date or date and time on this
+/// PC's clock (`2026-12-01`, `2026-12-01T14:30`), or an age (`7d`).
+pub fn parse_local_time(s: &str) -> Result<i64, String> {
+    let t = s.trim();
+    // Ages, and times that say they are UTC.
+    if t.ends_with(|c: char| c.is_ascii_alphabetic()) {
+        return copy::parse_time(t);
+    }
+    let wrong = || format!("{t:?}: expected 2026-12-01, 2026-12-01T14:30 or an age like 7d");
+    let at: jiff::civil::DateTime = t.parse().map_err(|_| wrong())?;
+    let at = at
+        .to_zoned_datetime(jiff::tz::TimeZone::system())
+        .map_err(|_| wrong())?;
+    i64::try_from(at.timestamp().as_nanosecond()).map_err(|_| wrong())
+}
+
+/// The day `text` (a time the form holds) starts, if it is a whole day.
+pub fn whole_day(text: &str) -> Option<jiff::civil::Date> {
+    text.trim()
+        .parse()
+        .ok()
+        .filter(|_| !text.contains(['T', ' ']))
+}
+
+/// Nanoseconds since the Unix epoch on this PC's clock, as
+/// [`parse_local_time`] reads it back: the date alone at midnight, else to
+/// the minute.
+fn local_minutes(ns: i64) -> String {
+    let Ok(at) = jiff::Timestamp::from_nanosecond(i128::from(ns)) else {
+        return String::new();
+    };
+    let at = at.to_zoned_datetime(jiff::tz::TimeZone::system());
+    let text = at.strftime("%Y-%m-%dT%H:%M").to_string();
+    match text.strip_suffix("T00:00") {
+        Some(date) => date.to_owned(),
+        None => text,
     }
 }
 
@@ -668,6 +723,88 @@ mod tests {
         assert_eq!(again.get(Field::NewerThan), "2026-12-01T14:30");
         assert_eq!(again.get(Field::OlderThan), "2026-12-20");
         assert_eq!(again.spec().unwrap().request(), request);
+    }
+
+    /// Ticks stay with their source: another one has its own, a source
+    /// with nothing ticked is not copied, and Copy again brings them back.
+    #[test]
+    fn each_source_goes_with_its_own_ticks() {
+        let mut v = FormValues {
+            local: true,
+            local_sources: vec!["/a/reel1".into(), "/a/reel2".into(), "/a/x.mov".into()],
+            ..Default::default()
+        };
+        v.set(Field::Dest, if cfg!(windows) { r"D:\in" } else { "/in" });
+        let ticks = |p: &[(&str, bool)]| Picks::new(p.iter().map(|(p, t)| ((*p).into(), *t)));
+        v.set_picks("/a/reel1".into(), ticks(&[("old", false)]));
+        v.set_picks("/a/x.mov".into(), ticks(&[("", false)]));
+        v.set_picks("/gone".into(), ticks(&[("b", false)]));
+        assert_eq!(v.filters_set(), 1);
+        let requests = v.spec().unwrap().requests();
+        let sources: Vec<_> = requests.iter().map(|r| r.local_source.as_str()).collect();
+        assert_eq!(sources, ["/a/reel1", "/a/reel2"]);
+        let picks = &requests[0].filter.as_ref().unwrap().picks;
+        assert_eq!((picks[0].path.as_str(), picks[0].ticked), ("old", false));
+        assert_eq!(requests[1].filter, None);
+
+        let mut again = FormValues {
+            local: true,
+            local_sources: vec!["/a/reel1".into()],
+            ..Default::default()
+        };
+        again.apply_options(&requests[0]);
+        assert_eq!(again.source_picks(), [ticks(&[("old", false)])]);
+
+        // Nothing ticked anywhere: nothing starts.
+        v.local_sources = vec!["/a/x.mov".into()];
+        assert_eq!(
+            v.spec().unwrap_err(),
+            [(Field::Sources, NOTHING_TICKED.to_owned())]
+        );
+    }
+
+    #[test]
+    fn ticks_in_a_devices_folder_belong_to_that_folder() {
+        let mut v = filled();
+        v.set(Field::SubPath, "/reel1/a/");
+        let key = v.source_keys().remove(0);
+        v.set_picks(key, Picks::new([("old".to_owned(), false)]));
+        let request = v.spec().unwrap().request();
+        assert_eq!(request.filter.as_ref().unwrap().picks.len(), 1);
+        let mut again = filled();
+        again.set(Field::SubPath, "reel1/a");
+        again.apply_options(&request);
+        assert_eq!(again.spec().unwrap().request(), request);
+        // Another folder starts with everything ticked.
+        v.set(Field::SubPath, "reel2");
+        assert_eq!(v.spec().unwrap().request().filter, None);
+    }
+
+    #[test]
+    fn dates_are_on_this_pcs_clock() {
+        let day = parse_local_time("2026-12-01").unwrap();
+        let local = jiff::civil::date(2026, 12, 1)
+            .to_zoned_datetime(jiff::tz::TimeZone::system())
+            .unwrap();
+        assert_eq!(i128::from(day), local.timestamp().as_nanosecond());
+        assert_eq!(local_minutes(day), "2026-12-01");
+        let at = parse_local_time("2026-12-01T14:30").unwrap();
+        assert_eq!(at - day, 870 * 60 * 1_000_000_000);
+        assert_eq!(local_minutes(at), "2026-12-01T14:30");
+        assert_eq!(
+            parse_local_time("1970-01-02T00:00Z"),
+            Ok(86_400_000_000_000)
+        );
+        assert!(parse_local_time("7d").is_ok());
+        assert!(parse_local_time("soon").is_err() && parse_local_time("2026-13-01").is_err());
+        assert_eq!(
+            whole_day("2026-12-01"),
+            Some(jiff::civil::date(2026, 12, 1))
+        );
+        assert_eq!(
+            (whole_day("7d"), whole_day("2026-12-01T14:30")),
+            (None, None)
+        );
     }
 
     fn filled() -> FormValues {
