@@ -1091,7 +1091,7 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
     })
     .unwrap();
     settle(cx);
-    // The target path: typed after a click on the Target tile.
+    // The target path: typed after a click on the pencil.
     click(cx, handle, &format!("dest-edit-{draft}"));
     type_into(cx, handle, field_id(Field::Dest), dest);
     // Files & Filters has its own test.
@@ -1173,6 +1173,13 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
         RecentPeers::load(Some(recent_file.clone())).peers(),
         ["scanner1:7700"]
     );
+
+    // The next one offers the folder just used, one click away.
+    click(cx, handle, "new-copy");
+    let next = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    cx.read(|cx| assert_eq!(form.read(cx).values().get(Field::Dest), ""));
+    click(cx, handle, &format!("dest-pick-{next}-0"));
+    cx.read(|cx| assert_eq!(form.read(cx).values().get(Field::Dest), dest));
     let _ = std::fs::remove_dir_all(recent_file.parent().unwrap());
 }
 

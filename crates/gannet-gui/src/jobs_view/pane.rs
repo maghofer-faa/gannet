@@ -30,8 +30,8 @@ use crate::model::{
 const GRAPH_HEIGHT: f32 = 56.;
 
 impl JobsView {
-    /// The pane for the selected transfer.
-    pub(super) fn render_pane(&self, cx: &Context<'_, Self>) -> AnyElement {
+    /// The pane for the selected transfer, `width` wide.
+    pub(super) fn render_pane(&self, width: f32, cx: &Context<'_, Self>) -> AnyElement {
         let body = match &self.shown {
             None => div()
                 .p_3()
@@ -45,7 +45,7 @@ impl JobsView {
             Some(card) if card.offer.is_some() => self.offer_pane(card, cx),
             Some(card) if card.sent.is_some() => self.sent_pane(card, cx),
             Some(card) if card.outbound.is_some() => self.outbound_pane(card, cx),
-            Some(card) if card.row.status == RowStatus::Draft => self.draft_pane(card, cx),
+            Some(card) if card.row.status == RowStatus::Draft => self.draft_pane(card, width, cx),
             Some(card) => self.job_pane(card, cx),
         };
         div()

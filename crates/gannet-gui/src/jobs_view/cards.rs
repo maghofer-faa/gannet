@@ -4,16 +4,16 @@
 
 use gannet_api::v1::{DropState, JobStatus, Outbound, SentDrop};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    menu::{DropdownMenu as _, PopupMenuItem},
+    radio::Radio,
     v_flex,
 };
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use super::JobsView;
@@ -420,12 +420,6 @@ impl JobsView {
         .detach();
     }
 
-    /// The window as a weak handle, for menus and buttons that outlive a
-    /// frame.
-    fn view(&self) -> WeakEntity<Self> {
-        self.weak.clone()
-    }
-
     /// Copy again what job `id` copied, to a folder picked now.
     pub fn change_target(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.copy_again(id, window, cx);
@@ -434,12 +428,12 @@ impl JobsView {
         }
     }
 
-    /// A draft, set up in the pane: Source and Target tiles, then the
-    /// options. What the agent or the last Start found wrong shows below.
-    pub(super) fn draft_pane(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
-        let theme = cx.theme();
-        let row = &card.row;
-        let id = row.id;
+    /// A draft, set up in the pane: where from and where to side by side,
+    /// the options below them, and at the bottom what is copied and Start.
+    pub(super) fn draft_pane(&self, card: &Card, width: f32, cx: &Context<'_, Self>) -> AnyElement {
+        // The characters that fit across one of the two boxes.
+        let room = ((width / 2. - 24.) / TILE_CHAR) as usize;
+        let id = card.row.id;
         // The draft the form holds: its fields are the form's.
         let bound = self.panel_draft == Some(id);
         let values = if bound {
@@ -447,133 +441,283 @@ impl JobsView {
         } else {
             card.draft.clone().unwrap_or_default()
         };
-        let missing = crate::drafts::missing(&values).or_else(|| {
+        let wrong = bound.then(|| self.new_copy.read(cx).problem()).flatten();
+        let side = |head: AnyElement, body: AnyElement| {
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .gap_1p5()
+                .child(head)
+                .child(body)
+        };
+        v_flex()
+            .id("draft-pane")
+            .size_full()
+            .child(
+                v_flex()
+                    .id("draft-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px_2()
+                    .py_1p5()
+                    .gap_2()
+                    .child(
+                        h_flex()
+                            .gap_3()
+                            .items_stretch()
+                            .child(side(
+                                self.source_head(id, &values, cx),
+                                self.source_tile(id, &values, room, cx),
+                            ))
+                            .child(side(
+                                self.dest_head(id, &values, cx),
+                                self.dest_tile(id, &values, bound, room, cx),
+                            )),
+                    )
+                    .child(self.draft_options(id, &values, cx))
+                    .when_some(wrong, |this, why| {
+                        this.child(
+                            gpui_kit::component::alert::Alert::error("submit-error", why).small(),
+                        )
+                    }),
+            )
+            .child(self.draft_foot(card, &values, bound, cx))
+            .into_any_element()
+    }
+
+    /// The bottom line of a draft: what it copies and whether that fits,
+    /// Files & Filters, what is still missing, and Start.
+    fn draft_foot(
+        &self,
+        card: &Card,
+        values: &FormValues,
+        bound: bool,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let id = card.row.id;
+        let missing = crate::drafts::missing(values).or_else(|| {
             matches!(
-                self.target_problem(id, &values),
+                self.target_problem(id, values),
                 Some(TargetProblem::Gone(_))
             )
             .then_some("target can't be reached")
         });
         let moving = values.local && values.move_sources;
-        let header = h_flex()
+        let filters = values.filters_set();
+        // One file has nothing to filter; no source, nothing to show.
+        let listable = crate::files_dialog::PreviewSource::of(values).is_some();
+        let single_file = !listable
+            || values.local
+                && matches!(values.local_sources.as_slice(),
+                    [one] if std::path::Path::new(one).is_file());
+        h_flex()
+            .flex_none()
             .gap_1p5()
-            .child(super::table::mark(card, cx))
-            .child(div().flex_1().min_w_0().truncate().child(card.name()))
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(theme.border)
+            .children(self.count_line(id))
+            .children(self.fits(id, values).map(|text| {
+                div()
+                    .flex_none()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("· {text}"))
+            }))
+            .child(
+                Button::new(SharedString::from(format!("chip-more-{id}")))
+                    .small()
+                    .label(if filters == 0 {
+                        "Files & Filters…".to_owned()
+                    } else {
+                        format!("Files & Filters… ({filters})")
+                    })
+                    .disabled(single_file)
+                    .tooltip(match (single_file, values.local) {
+                        (true, true) => "Add a folder or several files to choose among them",
+                        (true, false) => "Choose a device's folder first",
+                        _ => "See the files and choose which to copy",
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_files(id, window, cx);
+                    })),
+            )
+            .child(div().flex_1())
             .when_some(missing, |this, why| {
                 this.child(
                     div()
-                        .id(if bound {
-                            SharedString::from("draft-missing")
-                        } else {
-                            SharedString::from(format!("draft-missing-{id}"))
-                        })
+                        .id("draft-missing")
                         .test_support()
-                        .aria_label(row.progress.clone())
                         .flex_none()
-                        .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(capitalized(why)),
+                )
+            })
+            .when(values.send_to.is_none(), |this| {
+                this.child(
+                    Button::new(SharedString::from(format!("opt-default-{id}")))
+                        .small()
+                        .ghost()
+                        .label("Save as default")
+                        .tooltip(
+                            "New transfers start with these options and the exclude \
+                             patterns; never sources or target",
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(v) = this.drafts.get(id).map(|d| d.values.clone()) {
+                                crate::prefs::update(cx, |p| {
+                                    p.defaults = Some(crate::copy_form::Defaults::of(&v));
+                                });
+                            }
+                        })),
                 )
             })
             .child(
                 Button::new(("draft-delete", id))
                     .small()
-                    .ghost()
                     .label("Delete")
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
                         this.delete_draft(id, window, cx);
                     })),
             )
             .child(
-                // Bound to the form, Start shows what to fix when pressed
-                // too early.
-                Button::new(if bound {
-                    SharedString::from("new-copy-start")
-                } else {
-                    SharedString::from(format!("draft-start-{id}"))
-                })
-                .small()
-                .primary()
-                .label(if moving { "Start move" } else { "Start" })
-                .loading(bound && self.new_copy.read(cx).is_submitting())
-                .disabled(missing.is_some())
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.start_draft(id, window, cx);
-                })),
-            );
-        let wrong = bound.then(|| self.new_copy.read(cx).problem()).flatten();
-        v_flex()
-            .id("draft-pane")
-            .size_full()
-            .overflow_y_scroll()
-            .px_2()
-            .py_1p5()
-            .gap_2()
-            .child(header)
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_stretch()
-                    .child(self.source_tile(id, &values, bound, cx))
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .text_color(theme.muted_foreground)
-                            .child("→"),
-                    )
-                    .child(self.dest_tile(id, &values, bound, cx)),
+                Button::new("new-copy-start")
+                    .small()
+                    .primary()
+                    .label(match (values.send_to.is_some(), moving) {
+                        (true, _) => "Send",
+                        (_, true) => "Start move",
+                        _ => "Start",
+                    })
+                    .loading(bound && self.new_copy.read(cx).is_submitting())
+                    .disabled(missing.is_some())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.start_draft(id, window, cx);
+                    })),
             )
-            .child(self.option_chips(id, &values, cx))
-            .when_some(wrong, |this, why| {
-                this.child(gpui_kit::component::alert::Alert::error("submit-error", why).small())
-            })
-            .into_any_element()
     }
 
-    /// The This PC | Device switch at the top of a tile.
-    fn mode_switch(
+    /// "fits, 1.5 TB left after", once both sizes are known.
+    fn fits(&self, id: u64, values: &FormValues) -> Option<String> {
+        if values.send_to.is_some() {
+            return None;
+        }
+        let needs = self.counts.get(&id)?.page.as_ref()?.included_bytes;
+        let TargetSpace::There { free, .. } =
+            *self.disk_space.get(values.get(Field::Dest).trim())?
+        else {
+            return None;
+        };
+        let left = free.checked_sub(needs)?;
+        Some(format!("fits, {} left after", human_bytes(left)))
+    }
+
+    /// "From" or "To" with its This PC | Device switch.
+    fn side_head(
         &self,
         key: &'static str,
         id: u64,
         device: bool,
         device_blocked: Option<&'static str>,
         cx: &Context<'_, Self>,
-    ) -> impl IntoElement {
+    ) -> gpui_kit::Div {
         let target = key == "target";
         h_flex()
-            .flex_none()
-            .gap_0p5()
-            .p_0p5()
-            .rounded_md()
-            .bg(cx.theme().muted)
+            .gap_1()
             .child(
-                Button::new(SharedString::from(format!("{key}-here-{id}")))
-                    .xsmall()
-                    .ghost()
-                    .label("This PC")
-                    .selected(!device)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.set_tile_mode(id, target, false, window, cx);
-                    })),
+                div()
+                    .flex_none()
+                    .w(px(36.))
+                    .text_color(cx.theme().muted_foreground)
+                    .child(if target { "To" } else { "From" }),
             )
             .child(
-                Button::new(SharedString::from(format!("{key}-device-{id}")))
-                    .xsmall()
-                    .ghost()
-                    .label("Device")
-                    .selected(device)
-                    .disabled(device_blocked.is_some() && !device)
-                    .when_some(device_blocked.filter(|_| !device), |b, why| b.tooltip(why))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.set_tile_mode(id, target, true, window, cx);
-                    })),
+                crate::ui::choice(
+                    SharedString::from(format!("{key}-here-{id}")),
+                    "This PC",
+                    !device,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_tile_mode(id, target, false, window, cx);
+                })),
             )
+            .child(
+                crate::ui::choice(
+                    SharedString::from(format!("{key}-device-{id}")),
+                    "Device",
+                    device,
+                )
+                .disabled(device_blocked.is_some() && !device)
+                .when_some(device_blocked.filter(|_| !device), |b, why| b.tooltip(why))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_tile_mode(id, target, true, window, cx);
+                })),
+            )
+            .child(div().flex_1())
+    }
+
+    /// From: this PC or a device, and what adds files.
+    fn source_head(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
+        let (device, dst_device) = self.tile_devices(id, values);
+        let blocked = (dst_device && values.send_to.is_some())
+            .then_some("Clear the device on the right first: transfers always involve this PC");
+        let head = self.side_head("source", id, device, blocked, cx);
+        if device {
+            return head.into_any_element();
+        }
+        head.child(
+            Button::new(("draft-add-folder", id))
+                .small()
+                .label("Add folder…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.add_to_draft(id, true, window, cx);
+                })),
+        )
+        .child(
+            Button::new(("draft-add", id))
+                .small()
+                .label("Add files…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.add_to_draft(id, false, window, cx);
+                })),
+        )
+        .into_any_element()
+    }
+
+    /// To: this PC or a device, and what picks a folder.
+    fn dest_head(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
+        let (src_device, device) = self.tile_devices(id, values);
+        let peer_picked = src_device && !values.get(Field::Peer).trim().is_empty();
+        let blocked = peer_picked
+            .then_some("Clear the device on the left first: transfers always involve this PC");
+        let head = self.side_head("target", id, device, blocked, cx);
+        if device {
+            return head.into_any_element();
+        }
+        head.child(
+            Button::new(SharedString::from(format!("dest-edit-{id}")))
+                .small()
+                .ghost()
+                .icon(gpui_kit::assets::IconName::Pencil)
+                .tooltip(crate::jobs_view::shortcut_hint(
+                    "Type the path, or paste one",
+                    "V",
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.edit_dest(id, window, cx);
+                })),
+        )
+        .child(
+            Button::new(("dest-browse", id))
+                .small()
+                .label("Browse…")
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.browse_draft_dest(id, window, cx);
+                })),
+        )
+        .into_any_element()
     }
 
     /// Switch a tile of draft `id` between this PC and a device. A
@@ -814,7 +958,6 @@ impl JobsView {
                     .gap_2()
                     .px_2()
                     .py_1()
-                    .rounded_md()
                     .when(why.is_none(), |this| {
                         this.cursor_pointer()
                             .hover(|s| s.bg(theme.list_hover))
@@ -826,16 +969,19 @@ impl JobsView {
                     .when(why.is_some(), |this| this.opacity(0.5))
                     .child(device_dot(&key_color))
                     .child(
-                        v_flex()
+                        div()
+                            .flex_none()
+                            .max_w_1_2()
+                            .truncate()
+                            .child(d.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(d.name.clone()))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .truncate()
-                                    .child(why.map_or(d.detail.clone(), str::to_owned)),
-                            ),
+                            .truncate()
+                            .text_color(theme.muted_foreground)
+                            .child(why.map_or(d.detail.clone(), str::to_owned)),
                     )
             }))
             .into_any_element()
@@ -922,32 +1068,22 @@ impl JobsView {
         });
     }
 
-    /// The SOURCE tile: files and folders on this PC (added, dropped, taken
+    /// What is copied: files and folders on this PC (added, dropped, taken
     /// out), or an export of a device.
     fn source_tile(
         &self,
         id: u64,
         values: &FormValues,
-        bound: bool,
+        room: usize,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let (src_device, dst_device) = self.tile_devices(id, values);
-        let blocked = (dst_device && values.send_to.is_some())
-            .then_some("Clear the device on Target first: transfers always involve this PC");
-        let head = h_flex()
-            .gap_2()
-            .child(div().flex_1().child(tile_label("Source", cx)))
-            .child(self.mode_switch("source", id, src_device, blocked, cx));
-        let tile = tile_frame(("from-tile", id), cx)
-            .when(src_device, |t| {
-                t.border_color(crate::palette::semantic(cx).inbound.opacity(0.5))
-                    .bg(crate::palette::semantic(cx).inbound.opacity(0.04))
-            })
-            .child(head);
+        let (src_device, _) = self.tile_devices(id, values);
+        let tile = tile_frame(("from-tile", id), cx).when(src_device, |t| {
+            t.border_color(crate::palette::semantic(cx).inbound.opacity(0.5))
+        });
         if !src_device {
             let sources = values.local_sources.clone();
-            let total = sources.len();
             return tile
                 // Files and folders dropped here are added.
                 .drag_over::<gpui_kit::ExternalPaths>(|style, _, _, cx| {
@@ -975,64 +1111,48 @@ impl JobsView {
                         });
                     }),
                 )
-                .child(
+                .children(sources.into_iter().enumerate().map(|(ix, path)| {
+                    let whole = std::path::Path::new(&path);
+                    let name = whole
+                        .file_name()
+                        .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
+                    let parent = whole
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    // Beside the name and the button.
+                    let left = room.saturating_sub(name.chars().count() + 8);
+                    let gone = path.clone();
                     h_flex()
-                        .gap_1()
-                        .flex_wrap()
-                        .children(sources.into_iter().enumerate().map(|(ix, path)| {
-                            let name = std::path::Path::new(&path)
-                                .file_name()
-                                .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
-                            let gone = path.clone();
+                        .h(TILE_ROW)
+                        .flex_none()
+                        .pl_2()
+                        .pr_1()
+                        .gap_2()
+                        .child(div().flex_none().max_w_1_2().truncate().child(name))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(theme.muted_foreground)
+                                .child(crate::model::fit_path(&parent, left)),
+                        )
+                        .child(
                             Button::new(SharedString::from(format!("draft-{id}-source-{ix}")))
                                 .xsmall()
-                                .outline()
-                                .label(name)
+                                .ghost()
                                 .icon(IconName::Close)
-                                .tooltip(format!("{path} · click to take it out"))
+                                .tooltip("Take it out")
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
                                     let gone = gone.clone();
                                     this.edit_draft(id, window, cx, move |v| {
                                         v.local_sources.retain(|p| *p != gone);
                                     });
-                                }))
-                        }))
-                        .when(total == 0, |this| {
-                            this.child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Drop files or folders here"),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            Button::new(("draft-add", id))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Plus)
-                                .label("Files")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.add_to_draft(id, false, window, cx);
                                 })),
                         )
-                        .child(
-                            Button::new(("draft-add-folder", id))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Plus)
-                                .label("Folder")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.add_to_draft(id, true, window, cx);
-                                })),
-                        ),
-                )
+                }))
+                .child(tile_hint("Drop files or folders here", cx))
                 .into_any_element();
         }
         // A device's export: picked and browsed right here.
@@ -1054,7 +1174,6 @@ impl JobsView {
                 }))
                 .into_any_element();
         }
-        let _ = bound;
         let choice = self
             .device_choices(false, cx)
             .into_iter()
@@ -1109,7 +1228,6 @@ impl JobsView {
                                 .gap_2()
                                 .px_2()
                                 .py_1()
-                                .rounded_md()
                                 .cursor_pointer()
                                 .hover(|s| s.bg(theme.list_hover))
                                 .child(Icon::new(IconName::Folder).small())
@@ -1206,7 +1324,6 @@ impl JobsView {
                             .gap_2()
                             .px_2()
                             .py_0p5()
-                            .rounded_md()
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.list_hover))
                             .child(Icon::new(IconName::Folder).small())
@@ -1242,30 +1359,21 @@ impl JobsView {
             .into_any_element()
     }
 
-    /// The TARGET tile: a folder on this PC (browsed, recent, pasted with
-    /// Ctrl+V, dropped, or typed after a click), or a device to send to.
+    /// Where it goes: a folder on this PC (one used lately, browsed, pasted
+    /// with Ctrl+V, dropped, or typed), or a device to send to.
     fn dest_tile(
         &self,
         id: u64,
         values: &FormValues,
         bound: bool,
+        room: usize,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let (src_device, dst_device) = self.tile_devices(id, values);
-        let peer_picked = src_device && !values.get(Field::Peer).trim().is_empty();
-        let blocked = peer_picked
-            .then_some("Clear the device on Source first: transfers always involve this PC");
-        let head = h_flex()
-            .gap_2()
-            .child(div().flex_1().child(tile_label("Target", cx)))
-            .child(self.mode_switch("target", id, dst_device, blocked, cx));
-        let tile = tile_frame(("to-tile", id), cx)
-            .when(dst_device, |t| {
-                t.border_color(crate::palette::semantic(cx).outbound.opacity(0.5))
-                    .bg(crate::palette::semantic(cx).outbound.opacity(0.04))
-            })
-            .child(head);
+        let (_, dst_device) = self.tile_devices(id, values);
+        let tile = tile_frame(("to-tile", id), cx).when(dst_device, |t| {
+            t.border_color(crate::palette::semantic(cx).outbound.opacity(0.5))
+        });
         if dst_device {
             return match &values.send_to {
                 Some(target) => tile
@@ -1314,87 +1422,38 @@ impl JobsView {
             };
         }
         let dest = values.get(Field::Dest).trim().to_owned();
-        let recent = self.new_copy.read(cx).recent_destinations();
-        let view = self.view();
-        let recent_menu = Button::new(("dest-recent", id))
-            .xsmall()
-            .ghost()
-            .label("Recent")
-            .dropdown_caret(true)
-            .disabled(recent.is_empty())
-            .dropdown_menu(move |menu, _, _| {
-                let mut menu = menu;
-                for place in &recent {
-                    let (view, place) = (view.clone(), place.clone());
-                    menu = menu.item(PopupMenuItem::new(place.clone()).on_click(
-                        move |_, window, cx| {
-                            let place = place.clone();
-                            let _ = view.update(cx, |v, cx| {
-                                v.edit_draft(id, window, cx, move |d| d.set(Field::Dest, place));
-                            });
-                        },
-                    ));
-                }
-                menu
-            });
+        // The ones used lately, in their order; another one above them.
+        let mut places = self.new_copy.read(cx).recent_destinations();
+        if !dest.is_empty() && !places.contains(&dest) {
+            places.insert(0, dest.clone());
+        }
         let editing = bound && self.editing_dest == Some(id);
-        let field = if editing {
-            div()
-                .child(
-                    gpui_kit::component::input::Input::new(
-                        self.new_copy.read(cx).input(Field::Dest),
-                    )
-                    .id(crate::new_copy::field_id(Field::Dest))
-                    .small(),
-                )
-                .into_any_element()
-        } else {
-            // The folder itself opens the picker; the pencil is for typing.
+        let hint = places.is_empty().then(|| {
+            tile_hint(
+                "Choose a folder with Browse…, drop one here, or paste its path",
+                cx,
+            )
+        });
+        let rows = places.into_iter().enumerate().map(|(ix, place)| {
+            let to = place.clone();
             h_flex()
-                .w_full()
-                .min_w_0()
-                .gap_1()
+                .h(TILE_ROW)
+                .flex_none()
+                .px_2()
+                .gap_2()
                 .child(
-                    Button::new(("dest-browse", id))
-                        .small()
-                        .outline()
-                        .icon(IconName::Folder)
-                        .min_w_0()
-                        .flex_shrink(1.)
-                        .overflow_hidden()
-                        .child(if dest.is_empty() {
-                            div().child("Choose a folder…").into_any_element()
-                        } else {
-                            path_line(&dest).into_any_element()
-                        })
-                        .tooltip(if dest.is_empty() {
-                            "Pick the folder to copy into, or drop one here".to_owned()
-                        } else {
-                            format!("{dest} · click to pick another folder")
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.browse_draft_dest(id, window, cx);
-                        })),
+                    div().flex_1().min_w_0().truncate().child(
+                        Radio::new(SharedString::from(format!("dest-pick-{id}-{ix}")))
+                            .label(crate::model::fit_path(&place, room.saturating_sub(20)))
+                            .tooltip(place.clone())
+                            .checked(place == dest)
+                            .on_click(cx.listener(move |this, _: &bool, window, cx| {
+                                this.set_target_folder(id, to.clone(), window, cx);
+                            })),
+                    ),
                 )
-                .child(
-                    Button::new(SharedString::from(format!("dest-edit-{id}")))
-                        .small()
-                        .ghost()
-                        .flex_none()
-                        .icon(gpui_kit::assets::IconName::Pencil)
-                        .tooltip(crate::jobs_view::shortcut_hint(
-                            "Type the path, or paste one",
-                            "V",
-                        ))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.edit_dest(id, window, cx);
-                        })),
-                )
-                .into_any_element()
-        };
-        let space = self.space_line(&dest, cx);
+                .children(self.space_line(&place, cx))
+        });
         let check = self.target_line(id, values, cx);
         tile
             // One folder dropped here is the target.
@@ -1425,14 +1484,19 @@ impl JobsView {
                     }
                 }),
             )
-            .child(field)
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(recent_menu)
-                    .child(div().flex_1())
-                    .children(space),
-            )
+            .when(editing, |this| {
+                this.child(
+                    div().px_1().pb_1().child(
+                        gpui_kit::component::input::Input::new(
+                            self.new_copy.read(cx).input(Field::Dest),
+                        )
+                        .id(crate::new_copy::field_id(Field::Dest))
+                        .small(),
+                    ),
+                )
+            })
+            .children(rows)
+            .children(hint)
             .children(check)
             .into_any_element()
     }
@@ -1479,7 +1543,6 @@ impl JobsView {
                 .flex_wrap()
                 .gap_2()
                 .p_2()
-                .rounded_md()
                 .bg(attention.opacity(0.1))
                 .child(
                     // Next to the button where both fit, above it where not.
@@ -1497,20 +1560,22 @@ impl JobsView {
 
     /// Free space where `dest` is, once the agent told.
     fn space_line(&self, dest: &str, cx: &Context<'_, Self>) -> Option<impl IntoElement + use<>> {
-        let TargetSpace::There { free, total, .. } = *self.disk_space.get(dest)? else {
-            return None;
+        let (text, low) = match *self.disk_space.get(dest)? {
+            TargetSpace::There { free, total, .. } => (
+                format!("{} free", human_bytes(free)),
+                total > 0 && free < total / 20,
+            ),
+            TargetSpace::Gone => ("not connected".to_owned(), false),
         };
-        let low = total > 0 && free < total / 20;
         Some(
             div()
                 .flex_none()
-                .text_xs()
                 .text_color(if low {
                     crate::palette::semantic(cx).attention
                 } else {
                     cx.theme().muted_foreground
                 })
-                .child(format!("{} free", human_bytes(free))),
+                .child(text),
         )
     }
 
@@ -1562,6 +1627,8 @@ impl JobsView {
                     .id(SharedString::from(format!("target-problem-{id}")))
                     .test_support()
                     .aria_label(text.clone())
+                    .mt_auto()
+                    .px_2()
                     .gap_1p5()
                     .items_start()
                     .text_xs()
@@ -1583,6 +1650,8 @@ impl JobsView {
             div()
                 .id(SharedString::from(format!("target-landing-{id}")))
                 .test_support()
+                .mt_auto()
+                .px_2()
                 .truncate()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
@@ -1632,133 +1701,49 @@ impl JobsView {
         cx.notify();
     }
 
-    /// The options laid out: Copy or Move, what to do with
-    /// files already there, the checks and what to keep; folded to one
-    /// line on request.
-    fn option_chips(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
-        let theme = cx.theme();
-        let policy = values.on_conflict;
-        let filters = values.filters_set();
-        // One file has nothing to filter; no source, nothing to show.
-        let listable = crate::files_dialog::PreviewSource::of(values).is_some();
-        let single_file = !listable
-            || values.local
-                && matches!(values.local_sources.as_slice(),
-                    [one] if std::path::Path::new(one).is_file());
-        let files_button = Button::new(SharedString::from(format!("chip-more-{id}")))
-            .xsmall()
-            .outline()
-            .label(if filters == 0 {
-                "Files & Filters".to_owned()
-            } else {
-                format!("Files & Filters · {filters}")
-            })
-            .disabled(single_file)
-            .tooltip(match (single_file, values.local) {
-                (true, true) => "Add a folder or several files to choose among them",
-                (true, false) => "Choose a device's folder first",
-                _ => "See the files and choose which to copy",
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.open_files(id, window, cx);
-            }));
-        let files_button = h_flex()
-            .gap_2()
-            .children(self.count_line(id, cx))
-            .child(files_button);
+    /// The options, a line each: Copy or Move, what to do with files already
+    /// there, the checks and what to keep.
+    fn draft_options(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
+        let dim = cx.theme().muted_foreground;
         if values.send_to.is_some() {
-            return h_flex()
-                .gap_4()
+            return div()
+                .text_color(dim)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(
-                            "The other PC copies it with its own settings and checks every \
-                             file against this PC's hash.",
-                        ),
+                    "The other PC copies it with its own settings and checks every file \
+                     against this PC's hash.",
                 )
-                .child(files_button.flex_none())
                 .into_any_element();
         }
-        if self.options_folded.contains(&id) {
-            let title = crate::copy_form::POLICIES
-                .iter()
-                .find(|(p, _)| *p == policy)
-                .map_or("Skip identical", |(_, t)| t);
-            let mut parts = vec![
-                if values.move_sources { "Move" } else { "Copy" }.to_owned(),
-                title.to_owned(),
-            ];
-            if values.verify {
-                parts.push("read back".into());
-            }
-            if values.compare_hash {
-                parts.push("compare by contents".into());
-            }
-            return h_flex()
-                .gap_2()
-                .child(
-                    Button::new(SharedString::from(format!("options-unfold-{id}")))
-                        .xsmall()
-                        .ghost()
-                        .icon(IconName::ChevronRight)
-                        .label(parts.join(" · "))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.options_folded.remove(&id);
-                            cx.notify();
-                        })),
-                )
-                .child(div().flex_1())
-                .child(files_button)
-                .into_any_element();
-        }
-        let label = |text: &'static str| {
-            div()
-                .flex_none()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(text)
-        };
-        let segment = |key: String, text: &'static str, on: bool, danger: bool| {
-            Button::new(SharedString::from(key))
-                .xsmall()
-                .ghost()
-                .label(text)
-                .selected(on)
-                .when(danger, |b| {
-                    b.text_color(crate::palette::semantic(cx).failed)
-                })
+        let line = |label: &'static str| {
+            h_flex()
+                .min_h(px(24.))
+                .gap_x_4()
+                .gap_y_1()
+                .flex_wrap()
+                .child(div().flex_none().w(px(84.)).text_color(dim).child(label))
         };
         let local = values.local;
         let moving = values.move_sources;
-        let kind = h_flex()
-            .gap_0p5()
-            .p_0p5()
-            .rounded_md()
-            .bg(theme.muted)
+        let kind = line("Files")
             .child(
-                segment(format!("opt-copy-{id}"), "Copy", !moving, false).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        cx.stop_propagation();
+                Radio::new(SharedString::from(format!("opt-copy-{id}")))
+                    .label("Copy")
+                    .checked(!moving)
+                    .on_click(cx.listener(move |this, _: &bool, window, cx| {
                         this.edit_draft(id, window, cx, |d| d.move_sources = false);
-                    },
-                )),
+                    })),
             )
             .child(
-                segment(format!("opt-move-{id}"), "Move", moving, false)
+                Radio::new(SharedString::from(format!("opt-move-{id}")))
+                    .label("Move")
+                    .checked(moving)
                     .disabled(!local)
                     .tooltip(if local {
                         "Delete each original once its copy is verified"
                     } else {
                         "Move works for files on this PC"
                     })
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
+                    .on_click(cx.listener(move |this, _: &bool, window, cx| {
                         // Moving deletes originals: read every copy back first.
                         this.edit_draft(id, window, cx, |d| {
                             d.move_sources = true;
@@ -1766,24 +1751,25 @@ impl JobsView {
                         });
                     })),
             );
-        let policies = h_flex()
-            .gap_0p5()
-            .p_0p5()
-            .rounded_md()
-            .bg(theme.muted)
-            .children(crate::copy_form::POLICIES.into_iter().map(|(p, t)| {
-                segment(
-                    format!("opt-policy-{}-{id}", p.name()),
-                    t,
-                    p == policy,
-                    p == gannet_api::copy::ConflictPolicy::Overwrite,
-                )
-                .tooltip(crate::copy_form::policy_help(p))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    cx.stop_propagation();
-                    this.edit_draft(id, window, cx, move |d| d.on_conflict = p);
-                }))
-            }));
+        let policy = values.on_conflict;
+        let policies = line("If files exist").children(crate::copy_form::POLICIES.into_iter().map(
+            |(p, t)| {
+                let radio = Radio::new(SharedString::from(format!("opt-policy-{}-{id}", p.name())))
+                    .label(t)
+                    .checked(p == policy)
+                    .tooltip(crate::copy_form::policy_help(p))
+                    .on_click(cx.listener(move |this, _: &bool, window, cx| {
+                        this.edit_draft(id, window, cx, move |d| d.on_conflict = p);
+                    }));
+                // It replaces what is there: said in color once chosen.
+                let replaces = p == gannet_api::copy::ConflictPolicy::Overwrite && p == policy;
+                div()
+                    .when(replaces, |this| {
+                        this.text_color(crate::palette::semantic(cx).failed)
+                    })
+                    .child(radio)
+            },
+        ));
         let hash_matters = !matches!(
             policy,
             gannet_api::copy::ConflictPolicy::Overwrite | gannet_api::copy::ConflictPolicy::Skip
@@ -1805,95 +1791,48 @@ impl JobsView {
                 this.edit_draft(id, window, cx, move |d| set(d, on));
             }))
         };
+        let checks = line("Options")
+            .child(check(
+                "verify",
+                "Read back",
+                values.verify,
+                true,
+                |d, on| {
+                    d.verify = on;
+                },
+            ))
+            .child(check(
+                "hash",
+                "Compare by contents",
+                values.compare_hash,
+                hash_matters,
+                |d, on| d.compare_hash = on,
+            ))
+            .child(check(
+                "created",
+                "Keep created time",
+                values.keep_created,
+                true,
+                |d, on| d.keep_created = on,
+            ))
+            .child(check(
+                "attributes",
+                "Keep attributes",
+                values.keep_attributes,
+                true,
+                |d, on| d.keep_attributes = on,
+            ))
+            .child(check(
+                "resume",
+                "Auto-resume",
+                !values.no_auto_resume,
+                true,
+                |d, on| d.no_auto_resume = !on,
+            ));
         v_flex()
-            .gap_2()
-            .px_3()
-            .py_2()
-            .rounded_lg()
-            .bg(theme.muted.opacity(0.5))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(label("Mode"))
-                    .child(kind)
-                    .child(label("If files exist"))
-                    .child(policies)
-                    .child(div().flex_1())
-                    .child(files_button),
-            )
-            .child(
-                h_flex()
-                    .gap_4()
-                    .flex_wrap()
-                    .text_sm()
-                    .child(check(
-                        "verify",
-                        "Read back",
-                        values.verify,
-                        true,
-                        |d, on| d.verify = on,
-                    ))
-                    .child(check(
-                        "hash",
-                        "Compare by contents",
-                        values.compare_hash,
-                        hash_matters,
-                        |d, on| d.compare_hash = on,
-                    ))
-                    .child(check(
-                        "created",
-                        "Keep created time",
-                        values.keep_created,
-                        true,
-                        |d, on| d.keep_created = on,
-                    ))
-                    .child(check(
-                        "attributes",
-                        "Keep attributes",
-                        values.keep_attributes,
-                        true,
-                        |d, on| d.keep_attributes = on,
-                    ))
-                    .child(check(
-                        "resume",
-                        "Auto-resume",
-                        !values.no_auto_resume,
-                        true,
-                        |d, on| d.no_auto_resume = !on,
-                    ))
-                    .child(div().flex_1())
-                    .child(
-                        Button::new(SharedString::from(format!("opt-default-{id}")))
-                            .xsmall()
-                            .ghost()
-                            .label("Save as default")
-                            .tooltip(
-                                "New transfers start with these options and the exclude \
-                                 patterns; never sources or target",
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let Some(v) = this.drafts.get(id).map(|d| d.values.clone()) {
-                                    crate::prefs::update(cx, |p| {
-                                        p.defaults = Some(crate::copy_form::Defaults::of(&v));
-                                    });
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("options-fold-{id}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::ChevronUp)
-                            .tooltip("Fold the options to one line")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.options_folded.insert(id);
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .child(kind)
+            .child(policies)
+            .child(checks)
             .into_any_element()
     }
 
@@ -1927,7 +1866,7 @@ impl JobsView {
 
     /// What draft `id` copies, as counted so far: "1,240 files · 5.2 GB",
     /// or "1,240 → 980 files" with filters.
-    fn count_line(&self, id: u64, cx: &Context<'_, Self>) -> Option<AnyElement> {
+    fn count_line(&self, id: u64) -> Option<AnyElement> {
         let page = self.counts.get(&id)?.page.as_ref()?;
         let more = if page.complete { "" } else { "+" };
         let text = if page.included == page.files {
@@ -1951,8 +1890,7 @@ impl JobsView {
             div()
                 .id(SharedString::from(format!("draft-count-{id}")))
                 .test_support()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
+                .flex_none()
                 .child(text)
                 .into_any_element(),
         )
@@ -2164,25 +2102,6 @@ fn device_dot(key: &str) -> impl IntoElement + use<> {
         .bg(crate::palette::device(key))
 }
 
-/// A path on one line that keeps its last folder, the part that tells two
-/// apart: what does not fit is left out before it.
-pub(super) fn path_line(path: &str) -> impl IntoElement + use<> {
-    let end = path.trim_end_matches(['/', '\\']);
-    let cut = end.rfind(['/', '\\']).unwrap_or(0);
-    let (head, tail) = path.split_at(cut);
-    h_flex()
-        .min_w_0()
-        .overflow_hidden()
-        .child(div().min_w_0().truncate().child(head.to_owned()))
-        .child(
-            div()
-                .flex_none()
-                .max_w_full()
-                .truncate()
-                .child(tail.to_owned()),
-        )
-}
-
 /// When a finished card ended, at the right of its line.
 pub(super) fn ended_time(card: &Card, cx: &App) -> Option<impl IntoElement + use<>> {
     let secs = i64::try_from(card.when?).ok()?;
@@ -2230,7 +2149,13 @@ fn capitalized(s: &str) -> String {
         .unwrap_or_default()
 }
 
-/// The frame of a From or To tile.
+/// The height of a row in a From or To box.
+const TILE_ROW: gpui_kit::Pixels = px(24.);
+
+/// The width of a character there, on the generous side.
+const TILE_CHAR: f32 = 7.4;
+
+/// The box below From or To.
 fn tile_frame(
     id: (&'static str, u64),
     cx: &App,
@@ -2239,24 +2164,25 @@ fn tile_frame(
 + gpui_kit::ParentElement
 + gpui_kit::Styled
 + use<> {
-    let theme = cx.theme();
     v_flex()
         .id(id)
         .test_support()
         .flex_1()
         .min_w_0()
-        .gap_1p5()
-        .p_3()
-        .rounded_lg()
+        .min_h(px(118.))
+        .max_h(px(220.))
+        .overflow_y_scroll()
+        .py_1()
         .border_1()
-        .border_color(theme.border)
-        .bg(theme.background)
+        .border_color(cx.theme().border)
+        .bg(crate::palette::semantic(cx).track)
 }
 
-/// A tile's small heading: FROM · THIS PC.
-fn tile_label(text: &str, cx: &App) -> impl IntoElement {
+/// What can be done in a From or To box.
+fn tile_hint(text: &'static str, cx: &App) -> impl IntoElement {
     div()
-        .text_xs()
+        .px_2()
+        .py_1()
         .text_color(cx.theme().muted_foreground)
-        .child(text.to_uppercase())
+        .child(text)
 }
