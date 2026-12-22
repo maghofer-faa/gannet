@@ -966,6 +966,7 @@ impl RemoteView {
                 path: path.display().to_string(),
                 address: address.clone(),
                 fingerprint: row.fingerprint.clone(),
+                filter: None,
             }));
             let to = row.name.clone();
             cx.spawn_in(window, async move |this, cx| {

@@ -62,11 +62,8 @@ pub struct PreviewSource {
 }
 
 impl PreviewSource {
-    /// What draft values `v` copy, once there is something to list.
+    /// What draft values `v` copy or send, once there is something to list.
     pub fn of(v: &FormValues) -> Option<Self> {
-        if v.send_to.is_some() {
-            return None;
-        }
         if v.local {
             return (!v.local_sources.is_empty()).then(|| Self {
                 sources: v.local_sources.clone(),

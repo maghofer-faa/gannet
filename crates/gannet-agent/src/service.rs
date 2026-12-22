@@ -513,6 +513,31 @@ enum Outcome {
     Paused,
 }
 
+impl Outcome {
+    /// Why the job counts as failed, if it does: it broke off, or it ran to
+    /// its end without delivering a single file. (One that delivered some
+    /// is done, and names the files that failed.)
+    fn failure(&self) -> Option<String> {
+        match self {
+            Outcome::Failed(why) => Some(why.clone()),
+            Outcome::Done(r) => nothing_delivered(r),
+            Outcome::Cancelled | Outcome::Paused => None,
+        }
+    }
+}
+
+fn nothing_delivered(r: &ReceiveReport) -> Option<String> {
+    let (path, why) = r.failed.first()?;
+    let there = r.verified + r.skipped + (r.kept.len() + r.conflicts.len()) as u64;
+    if there > 0 {
+        return None;
+    }
+    Some(match r.failed.len() + r.flagged.len() {
+        1 => format!("{path} could not be copied: {why}"),
+        n => format!("none of the {n} files could be copied; the first, {path}: {why}"),
+    })
+}
+
 /// Most log lines kept for one job (the first ones and the end).
 const LOG_MAX: usize = 200;
 
@@ -625,6 +650,10 @@ impl Job {
             None => {}
             Some(Outcome::Done(r)) => {
                 s.state = JobState::Done as i32;
+                if let Some(why) = nothing_delivered(&r) {
+                    s.state = JobState::Failed as i32;
+                    s.error = why;
+                }
                 s.verified = r.verified;
                 s.skipped = r.skipped;
                 s.sender_skipped = r.sender_skipped;
@@ -732,6 +761,10 @@ impl Job {
         };
         match outcome {
             Outcome::Done(d) => {
+                if let Some(why) = nothing_delivered(d) {
+                    r.state = "failed";
+                    r.error = why;
+                }
                 r.verified = d.verified;
                 r.skipped = d.skipped;
                 r.bytes = d.bytes;
@@ -1100,6 +1133,8 @@ impl AgentService {
             dest: dest.display().to_string(),
             expect_fingerprint: gannet_api::identity::fingerprint_hex(&o.peer),
             auto_resume: Some(true),
+            sent_item: o.offer.item.clone(),
+            sent_by: o.name.clone(),
             ..Default::default()
         })?;
         drops.accepted(id, job, dest);
@@ -1402,6 +1437,8 @@ impl AgentService {
             (
                 gannet_core::sender::DropExport {
                     path: source.to_path_buf(),
+                    // The copying side filters, to count what is left out.
+                    filter: Filter::default(),
                     peer: fp,
                     until: SystemTime::now() + Duration::from_secs(100 * 365 * 24 * 3600),
                 },
@@ -1610,7 +1647,8 @@ impl AgentService {
                 *lock(&job.moved) = Some(moved);
             }
             let elapsed = job.elapsed_ms();
-            if let Outcome::Failed(why) = &outcome {
+            let failure = outcome.failure();
+            if let Some(why) = &failure {
                 inner.on_error.report(&format!(
                     "gannet job {} ({} -> {}) failed: {why}",
                     job.id, job.source, job.dest
@@ -1627,8 +1665,8 @@ impl AgentService {
                 *lock(&job.report_path) = Some(report_path.display().to_string());
             }
             // A drop that failed to copy can be accepted again.
-            if let (Outcome::Failed(why), Some(token), Some(drops)) = (
-                &outcome,
+            if let (Some(why), Some(token), Some(drops)) = (
+                &failure,
                 gannet_core::proto::drop_token(&job.request.root),
                 &inner.drops,
             ) {
@@ -2602,7 +2640,14 @@ impl Agent for AgentService {
             })
             .unwrap_or_else(|| r.address.trim().to_owned());
         let sent = drops
-            .send(&path, addr, expect, &peer_name, port)
+            .send(
+                &path,
+                addr,
+                expect,
+                &peer_name,
+                port,
+                r.filter.unwrap_or_default(),
+            )
             .map_err(Status::invalid_argument)?;
         Ok(Response::new(to_api_sent(sent)))
     }
@@ -2864,6 +2909,7 @@ fn to_api_pairing(p: crate::trust::Pairing) -> ApiPairing {
 }
 
 fn to_api_sent(d: crate::drops::Sent) -> SentDrop {
+    let filter = (d.filter != gannet_api::v1::Filter::default()).then_some(d.filter);
     let (state, detail) = match d.state {
         SentState::Preparing => (DropState::DropPreparing, String::new()),
         SentState::Offered => (DropState::DropOffered, String::new()),
@@ -2889,6 +2935,7 @@ fn to_api_sent(d: crate::drops::Sent) -> SentDrop {
         address: d.address,
         state: state as i32,
         detail,
+        filter,
         created_unix: d.created_unix,
     }
 }
@@ -2963,7 +3010,7 @@ fn hostname() -> String {
 
 /// The core filter for an API one; patterns are checked here so that a
 /// bad one is refused before the job starts.
-fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
+pub(crate) fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
     let globs = |v: Vec<String>| -> Result<Vec<Glob>, String> {
         v.iter()
             .map(|p| Glob::new(p).map_err(|e| e.to_string()))

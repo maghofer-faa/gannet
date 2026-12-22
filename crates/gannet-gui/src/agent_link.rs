@@ -190,6 +190,11 @@ impl AgentLink {
         s.revision += 1;
     }
 
+    /// The error shown was read.
+    pub fn clear_error(&self) {
+        lock(&self.snapshot).error = None;
+    }
+
     /// Ask the agent to pause `id`. Returns at once; the result shows in
     /// the snapshot.
     pub fn pause(&self, id: u64) {
@@ -665,9 +670,24 @@ async fn serve(
                     let answer: Result<Result<u64, gannet_api::tonic::Status>, _> =
                         match command {
                             DropCommand::Send(r) => {
-                                tokio::time::timeout(CALL_TIMEOUT, c.send_drop(r))
-                                    .await
-                                    .map(|a| a.map(|_| 0))
+                                let filter = r.filter.clone();
+                                match tokio::time::timeout(CALL_TIMEOUT, c.send_drop(r)).await {
+                                    // An older agent would offer every file.
+                                    Ok(Ok(sent)) if sent.get_ref().filter != filter => {
+                                        let token = sent.into_inner().token;
+                                        let _ = tokio::time::timeout(
+                                            CALL_TIMEOUT,
+                                            c.cancel_drop(DropRef { token }),
+                                        )
+                                        .await;
+                                        Ok(Err(gannet_api::tonic::Status::failed_precondition(
+                                            "the agent is an older version that can't leave \
+                                             files out when sending; restart it, or clear \
+                                             Files & Filters",
+                                        )))
+                                    }
+                                    a => a.map(|a| a.map(|_| 0)),
+                                }
                             }
                             DropCommand::Accept(id, dest) => tokio::time::timeout(
                                 SUBMIT_TIMEOUT,

@@ -218,6 +218,20 @@ impl Snapshot {
             }
             return;
         }
+        // The agent keeps both names with the job; an older one only while
+        // it lists the offer.
+        if let Some(r) = self
+            .jobs
+            .get(&row.id)
+            .and_then(|j| j.request.as_ref())
+            .filter(|r| !r.sent_item.is_empty())
+        {
+            row.source = r.sent_item.clone();
+            if !r.sent_by.is_empty() {
+                row.from = r.sent_by.clone();
+            }
+            return;
+        }
         let offer = self
             .drops
             .as_ref()
@@ -225,9 +239,11 @@ impl Snapshot {
         match offer {
             Some(o) => {
                 row.from = o.name.clone();
-                row.source = format!("{} (sent)", o.item);
+                row.source = o.item.clone();
             }
-            None => row.source = "sent to this PC".to_owned(),
+            // Where it went says most: a folder goes into one of its own
+            // name.
+            None => row.source = last_part(&row.dest),
         }
     }
 }
@@ -972,7 +988,10 @@ pub fn detail_title(job: &JobStatus) -> (String, String) {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| job.source.clone())
     } else if job.source.starts_with("drop/") {
-        "Sent to this PC".to_owned()
+        match job.request.as_ref().map(|r| r.sent_item.as_str()) {
+            Some(item) if !item.is_empty() => item.to_owned(),
+            _ => last_part(&job.dest),
+        }
     } else {
         job.source
             .rsplit('/')
@@ -981,7 +1000,11 @@ pub fn detail_title(job: &JobStatus) -> (String, String) {
             .to_owned()
     };
     let kind = if is_move(job) { "Move" } else { "Copy" };
-    let from = if local { "This PC" } else { job.from.as_str() };
+    let from = match job.request.as_ref().map(|r| r.sent_by.as_str()) {
+        _ if local => "This PC",
+        Some(by) if !by.is_empty() => by,
+        _ => job.from.as_str(),
+    };
     (name, format!("{kind} · from {from} · job {}", job.id))
 }
 
@@ -989,10 +1012,28 @@ pub fn detail_title(job: &JobStatus) -> (String, String) {
 /// export path on it.
 pub fn source_location(job: &JobStatus) -> String {
     if job.from == "local" {
-        job.source.clone()
-    } else {
-        format!("{} · {}", job.from, job.source)
+        return job.source.clone();
     }
+    // Something sent: its token says nothing, its name and sender do.
+    match &job.request {
+        Some(r) if !r.sent_item.is_empty() => {
+            format!("{} ({}) · {}", r.sent_by, job.from, r.sent_item)
+        }
+        _ => format!("{} · {}", job.from, job.source),
+    }
+}
+
+/// The last folder (or file) name of `path`, Windows or Unix.
+fn last_part(path: &str) -> String {
+    path.rsplit(['/', '\\'])
+        .find(|p| !p.is_empty())
+        .unwrap_or(path)
+        .to_owned()
+}
+
+/// "1 file", "1,240 files".
+pub fn files_text(n: u64) -> String {
+    format!("{} file{}", thousands(n), if n == 1 { "" } else { "s" })
 }
 
 /// How the two sides of a conflict differ, in two words, and each side in
@@ -1262,7 +1303,8 @@ mod tests {
         let mut j = job(4, JobState::Running, 0, 0);
         j.source = "drop/abc".into();
         s.apply_list(vec![j]);
-        assert_eq!(s.rows()[0].source, "sent to this PC");
+        // An older agent that forgot the offer: where it went.
+        assert_eq!(s.rows()[0].source, last_part(&s.rows()[0].dest));
         s.set_drops(DropList {
             offers: vec![gannet_api::v1::IncomingOffer {
                 name: "Edit bay".into(),
@@ -1275,7 +1317,25 @@ mod tests {
         let row = &s.rows()[0];
         assert_eq!(
             (row.from.as_str(), row.source.as_str()),
-            ("Edit bay", "reel1 (sent)")
+            ("Edit bay", "reel1")
+        );
+        // The agent keeps both with the job, also when the offer is gone.
+        let mut j = job(5, JobState::Done, 0, 0);
+        j.source = "drop/def".into();
+        j.request = Some(SubmitJobRequest {
+            sent_item: "reel2".into(),
+            sent_by: "Scanner room".into(),
+            ..Default::default()
+        });
+        assert_eq!(detail_title(&j).0, "reel2");
+        assert!(detail_title(&j).1.contains("from Scanner room"));
+        assert!(source_location(&j).starts_with("Scanner room ("));
+        assert!(!source_location(&j).contains("drop/"));
+        s.apply_list(vec![j]);
+        let row = &s.rows()[0];
+        assert_eq!(
+            (row.from.as_str(), row.source.as_str()),
+            ("Scanner room", "reel2")
         );
     }
 

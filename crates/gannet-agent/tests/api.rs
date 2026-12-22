@@ -96,6 +96,8 @@ async fn submit_watch_list_and_resume() {
         expect_fingerprint: String::new(),
         local_source: String::new(),
         r#move: false,
+        sent_item: String::new(),
+        sent_by: String::new(),
     };
     // First only frames 0-5: the rest is left alone and counted.
     let filtered = SubmitJobRequest {
@@ -271,6 +273,8 @@ async fn submit_watch_list_and_resume() {
         expect_fingerprint: String::new(),
         local_source: String::new(),
         r#move: false,
+        sent_item: String::new(),
+        sent_by: String::new(),
         ..req.clone()
     };
     let id6 = client.submit_job(hashing).await.unwrap().into_inner().id;
@@ -307,6 +311,8 @@ async fn submit_watch_list_and_resume() {
         expect_fingerprint: String::new(),
         local_source: String::new(),
         r#move: false,
+        sent_item: String::new(),
+        sent_by: String::new(),
     };
     let err = client.submit_job(bad).await.unwrap_err();
     assert_eq!(err.code(), gannet_api::tonic::Code::InvalidArgument);
@@ -341,6 +347,8 @@ async fn submit_watch_list_and_resume() {
             expect_fingerprint: String::new(),
             local_source: String::new(),
             r#move: false,
+            sent_item: String::new(),
+            sent_by: String::new(),
         })
         .await
         .unwrap()

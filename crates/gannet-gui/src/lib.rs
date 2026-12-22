@@ -22,7 +22,6 @@ pub mod recent;
 pub mod remote_view;
 pub mod settings_model;
 pub mod settings_view;
-pub mod source_browser;
 pub mod ui;
 
 /// Width of every sheet, in rem so it scales with the interface.

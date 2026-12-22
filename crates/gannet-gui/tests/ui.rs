@@ -51,6 +51,8 @@ struct FakeAgent {
     stops: Arc<Mutex<Vec<u64>>>,
     /// Files & Filters previews asked for.
     previews: Arc<Mutex<Vec<gannet_api::v1::PreviewRequest>>>,
+    /// An agent from before drops had filters.
+    old: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What the fake agent says about a second export.
@@ -441,6 +443,9 @@ impl Agent for FakeAgent {
         self.sends.lock().unwrap().push(r.clone());
         Ok(Response::new(gannet_api::v1::SentDrop {
             path: r.path,
+            filter: r
+                .filter
+                .filter(|_| !self.old.load(std::sync::atomic::Ordering::Relaxed)),
             ..Default::default()
         }))
     }
@@ -916,8 +921,6 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
     let form = cx.read(|cx| view.read(cx).new_copy_form().clone());
     cx.read(|cx| assert!(form.read(cx).values().local, "this PC comes first"));
     cx.update(|cx| form.update(cx, |f, cx| f.set_local(false, cx)));
-    // The sender and its export are in the open card.
-    press(cx, handle, PANEL_KEY);
     let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
     // Start waits, saying what is missing.
     assert!(shown(cx, handle, "draft-missing"));
@@ -940,16 +943,19 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
     // The target path: typed after a click on the Target tile.
     click(cx, handle, &format!("dest-edit-{draft}"));
     type_into(cx, handle, field_id(Field::Dest), dest);
-    click(cx, handle, "toggle-filters");
-    for (f, text) in [
-        (Field::Include, "*.dpx; *.wav"),
-        (Field::Exclude, "*_old*"),
-        (Field::Frames, "1000-1999"),
-        (Field::MinSize, "1M"),
-        (Field::OlderThan, "2026-12-01"),
-    ] {
-        type_into(cx, handle, field_id(f), text);
-    }
+    // Files & Filters has its own test.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_draft(draft, window, cx, |d| {
+                d.set(Field::Include, "*.dpx; *.wav");
+                d.set(Field::Exclude, "*_old*");
+                d.set(Field::Frames, "1000-1999");
+                d.set(Field::MinSize, "1M");
+                d.set(Field::OlderThan, "2026-12-01");
+            });
+        });
+    })
+    .unwrap();
     // The options are on the card; each changes its own setting only.
     click(cx, handle, &format!("opt-created-{draft}"));
     click(cx, handle, &format!("opt-verify-{draft}"));
@@ -1989,11 +1995,13 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
-    // Opening and closing its card keeps the draft.
+    // Its card is its whole setup: there is nothing to open.
+    assert!(!shown(cx, handle, &format!("expand-{draft}")));
     press(cx, handle, PANEL_KEY);
-    cx.read(|cx| assert!(view.read(cx).is_detail_open()));
-    press(cx, handle, PANEL_KEY);
-    cx.read(|cx| assert_eq!(view.read(cx).drafts().len(), 1));
+    cx.read(|cx| {
+        assert!(!view.read(cx).is_detail_open());
+        assert_eq!(view.read(cx).drafts().len(), 1);
+    });
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| v.bind_draft(draft, window, cx));
     })
@@ -2019,7 +2027,7 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn the_files_and_log_tabs_show_the_jobs_files_and_events(cx: &mut TestAppContext) {
     use gannet_gui::job_detail::PanelTab;
-    let (handle, view, _agent) = open(cx, "files", RecentPeers::load(None)).await;
+    let (handle, view, _agent) = open(cx, "filestab", RecentPeers::load(None)).await;
     pump(cx, &view, |v| v.has_jobs());
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| v.open_detail(5, window, cx));
@@ -2179,15 +2187,47 @@ async fn a_transfer_to_a_device_is_sent(cx: &mut TestAppContext) {
                     address: "10.0.0.5:7700".into(),
                     fingerprint: "abc".into(),
                 });
+                d.set(Field::Exclude, "*.txt");
             });
         });
     })
     .unwrap();
     settle(cx);
-    // Nothing else is needed: the other PC decides where it lands.
+    // Nothing else is needed: the other PC decides where it lands. What
+    // goes can still be chosen here.
     assert!(!shown(cx, handle, "draft-missing"));
+    click(cx, handle, &format!("chip-more-{draft}"));
+    settle(cx);
+    cx.read(|cx| assert!(view.read(cx).files_dialog().is_some()));
+    press(cx, handle, "escape");
+    settle(cx);
+
+    // An agent that does not know filters would send everything: the drop
+    // is taken back, and the draft stays.
+    agent.old.store(true, std::sync::atomic::Ordering::Relaxed);
+    click(cx, handle, "new-copy-start");
+    wait_until(cx, "the drops taken back", |_| {
+        agent.unsent.lock().unwrap().len() == 2
+    });
+    settle(cx);
+    cx.read(|cx| assert_eq!(view.read(cx).drafts().len(), 1));
+    // It says why, also after the next news from the agent.
+    let says_why = |cx: &mut TestAppContext| shown(cx, handle, "problem");
+    wait_until(cx, "the reason", |cx| says_why(cx));
+    std::thread::sleep(Duration::from_millis(300));
+    settle(cx);
+    assert!(says_why(cx));
+    agent.old.store(false, std::sync::atomic::Ordering::Relaxed);
+    agent.sends.lock().unwrap().clear();
+
     click(cx, handle, "new-copy-start");
     pump(cx, &view, |v| v.drafts().is_empty());
+    assert!(!shown(cx, handle, "problem"));
+    // It was sent, not deleted: nothing to undo.
+    assert!(!shown(cx, handle, "undo-delete"));
+    for r in agent.sends.lock().unwrap().iter() {
+        assert_eq!(r.filter.as_ref().unwrap().exclude, ["*.txt"]);
+    }
     let sent: Vec<(String, String, String)> = agent
         .sends
         .lock()
@@ -2302,4 +2342,130 @@ async fn the_composer_tiles_and_options_follow_their_rules(cx: &mut TestAppConte
     })
     .unwrap();
     assert_eq!(values(cx).get(Field::Dest), dest, "unchanged");
+}
+
+/// Files dragged over the window: without a draft a frame takes them; with
+/// one, its tiles stay free and take them.
+#[gpui_kit::test]
+async fn dragged_files_reach_the_tiles_of_a_draft(cx: &mut TestAppContext) {
+    use gpui_kit::{FileDropEvent, InputEvent as _};
+    let (handle, view, _agent) = open(cx, "dragtiles", RecentPeers::default()).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let dir = std::env::temp_dir().join(format!("gannet-gui-drag-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let send = |cx: &mut TestAppContext, event: FileDropEvent| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_event(event.to_platform_input(), cx);
+        })
+        .unwrap();
+        settle(cx);
+    };
+    let paths = || gpui_kit::ExternalPaths(vec![dir.clone()].into());
+    let middle = gpui_kit::point(px(500.), px(700.));
+
+    send(
+        cx,
+        FileDropEvent::Entered {
+            position: middle,
+            paths: paths(),
+        },
+    );
+    send(cx, FileDropEvent::Pending { position: middle });
+    assert!(shown(cx, handle, "drop-overlay"));
+    send(cx, FileDropEvent::Exited);
+    assert!(!shown(cx, handle, "drop-overlay"));
+
+    click(cx, handle, "new-copy");
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    for tile in ["from-tile", "to-tile"] {
+        let position = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find((tile, draft)).bounds().center()
+            })
+            .unwrap();
+        send(
+            cx,
+            FileDropEvent::Entered {
+                position,
+                paths: paths(),
+            },
+        );
+        send(cx, FileDropEvent::Pending { position });
+        assert!(!shown(cx, handle, "drop-overlay"), "{tile} stays free");
+        assert!(shown(cx, handle, "drop-hint"));
+        send(cx, FileDropEvent::Submit { position });
+        assert!(!shown(cx, handle, "drop-hint"));
+        if tile == "from-tile" {
+            // The folder cannot go into itself: the target is another one.
+            cx.read(|cx| {
+                let v = &view.read(cx).drafts()[0].values;
+                assert_eq!(v.local_sources, [dir.to_string_lossy()]);
+            });
+            cx.update_window(handle, |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.edit_draft(draft, window, cx, |d| d.local_sources.clear());
+                });
+            })
+            .unwrap();
+        }
+    }
+    cx.read(|cx| {
+        let drafts = view.read(cx).drafts();
+        assert_eq!(drafts.len(), 1, "no other draft was made");
+        assert_eq!(drafts[0].values.get(Field::Dest), dir.to_string_lossy());
+    });
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+/// At the smallest window everything in the title bar is inside it, the
+/// window's own buttons too.
+#[gpui_kit::test]
+async fn the_title_bar_fits_the_smallest_window(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "smallest", RecentPeers::default()).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let (width, height) = gannet_gui::prefs::MIN_SIZE;
+    cx.simulate_window_resize(handle, size(px(width), px(height)));
+    settle(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let mut left = px(0.);
+        for id in [
+            "settings", "new-copy", "pin", "minimize", "maximize", "close",
+        ] {
+            // Not every system has them all.
+            let Some(e) = window.try_find(id) else {
+                assert!(!["settings", "new-copy"].contains(&id), "{id} is missing");
+                continue;
+            };
+            let b = e.bounds();
+            assert!(b.left() >= left, "{id} is covered: {b:?}");
+            assert!(b.right() <= px(width), "{id} is cut off: {b:?}");
+            left = b.right();
+        }
+    })
+    .unwrap();
+}
+
+/// The notice after deleting a draft can undo it, and goes by itself.
+#[gpui_kit::test]
+async fn the_undo_notice_goes_by_itself(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "undodelete", RecentPeers::default()).await;
+    click(cx, handle, "new-copy");
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("draft-delete", draft), cx);
+    })
+    .unwrap();
+    settle(cx);
+    assert!(shown(cx, handle, "undo-delete"));
+    for _ in 0..70 {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+            .unwrap();
+    }
+    assert!(!shown(cx, handle, "undo-delete"));
 }

@@ -755,7 +755,7 @@ impl JobDetail {
                 crate::model::thousands(u64::from(list.total))
             )
         } else {
-            format!("{} files", crate::model::thousands(u64::from(list.total)))
+            crate::model::files_text(u64::from(list.total))
         };
         let empty = (!list.loading && list.files.is_empty() && list.error.is_none()).then(|| {
             div()

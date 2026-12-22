@@ -270,8 +270,9 @@ impl Card {
     /// The card's name: the item copied.
     fn name(&self) -> String {
         match &self.job {
-            Some(job) => detail_title(job).0,
-            None => self.row.source.clone(),
+            // Something sent here: the row knows its name.
+            Some(job) if !job.source.starts_with("drop/") => detail_title(job).0,
+            _ => self.row.source.clone(),
         }
     }
 }
@@ -358,7 +359,7 @@ impl JobsView {
             })
             .child(body)
             .when(self.expanded(cx) == Some(id), |this| {
-                this.child(self.render_expanded(draft, cx))
+                this.child(self.render_expanded(cx))
             })
             .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
                 this.card_clicked(id, e.click_count() >= 2, window, cx);
@@ -369,12 +370,13 @@ impl JobsView {
             .into_any_element()
     }
 
-    /// The card shown open, with its tabs (or a draft's whole setup).
+    /// The card shown open, with its tabs. A draft has none: its card is
+    /// its whole setup.
     pub fn expanded(&self, cx: &App) -> Option<u64> {
         if !self.detail_open {
             return None;
         }
-        self.panel_draft.or_else(|| self.detail.read(cx).id())
+        self.detail.read(cx).id()
     }
 
     /// The chevron that opens or closes card `id`.
@@ -400,21 +402,10 @@ impl JobsView {
             }))
     }
 
-    /// What an open card adds: a job's tabs (Details, Files, Log, Setup,
-    /// Options), or a draft's whole setup.
-    fn render_expanded(&self, draft: bool, cx: &Context<'_, Self>) -> AnyElement {
+    /// What an open card adds: the job's tabs (Details, Files, Log, Setup,
+    /// Options).
+    fn render_expanded(&self, cx: &Context<'_, Self>) -> AnyElement {
         let theme = cx.theme();
-        if draft {
-            return div()
-                .id("card-setup")
-                .test_support()
-                .border_t_1()
-                .border_color(theme.border)
-                .px_4()
-                .py_3()
-                .child(self.new_copy.clone())
-                .into_any_element();
-        }
         div()
             .id("detail-pane")
             .test_support()
@@ -843,6 +834,19 @@ impl JobsView {
             let values = self.new_copy.read(cx).values().clone();
             self.drafts.set(id, &values);
         }
+        let filter = match self.drafts.get(id).map(|d| d.values.filter_of()) {
+            Some(Ok(f)) => f.to_api(),
+            Some(Err(errors)) => {
+                self.problem = Some(format!(
+                    "Couldn't send to {}: {}",
+                    target.name,
+                    crate::new_copy::errors_text(&errors)
+                ));
+                cx.notify();
+                return;
+            }
+            None => None,
+        };
         let answers: Vec<_> = sources
             .iter()
             .map(|path| {
@@ -851,11 +855,12 @@ impl JobsView {
                         path: path.clone(),
                         address: target.address.clone(),
                         fingerprint: target.fingerprint.clone(),
+                        filter: filter.clone(),
                     },
                 ))
             })
             .collect();
-        self.error = None;
+        self.problem = None;
         let to = target.name.clone();
         cx.spawn_in(window, async move |this, cx| {
             let mut failed = Vec::new();
@@ -869,9 +874,11 @@ impl JobsView {
             }
             let _ = this.update_in(cx, |this, window, cx| {
                 if failed.is_empty() {
-                    this.delete_draft(id, window, cx);
+                    this.forget_draft(id, window, cx);
                 } else {
-                    this.error = Some(format!("Couldn't send to {to}: {}", failed.join("; ")));
+                    // The same for each file and folder: said once.
+                    failed.dedup();
+                    this.problem = Some(format!("Couldn't send to {to}: {}", failed.join("; ")));
                     cx.notify();
                 }
             });
@@ -1234,9 +1241,8 @@ impl JobsView {
             .into_any_element()
     }
 
-    /// A draft, set up in its card: From → To tiles, then the options as
-    /// chips; the rest (filters, streams, another device's exports) opens
-    /// with the card.
+    /// A draft, set up in its card: Source and Target tiles, then the
+    /// options. What the agent or the last Start found wrong shows below.
     fn draft_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
         let theme = cx.theme();
         let row = &card.row;
@@ -1303,8 +1309,8 @@ impl JobsView {
                     cx.stop_propagation();
                     this.start_draft(id, window, cx);
                 })),
-            )
-            .child(self.expand_button(id, cx));
+            );
+        let wrong = bound.then(|| self.new_copy.read(cx).problem()).flatten();
         v_flex()
             .px_4()
             .py_3()
@@ -1326,6 +1332,9 @@ impl JobsView {
                     .child(self.dest_tile(id, &values, bound, cx)),
             )
             .child(self.option_chips(id, &values, cx))
+            .when_some(wrong, |this, why| {
+                this.child(gpui_kit::component::alert::Alert::error("submit-error", why).small())
+            })
             .into_any_element()
     }
 
@@ -1636,6 +1645,31 @@ impl JobsView {
             .into_any_element()
     }
 
+    /// Make the device at `address` the source of draft `id`.
+    pub(super) fn copy_from_device(
+        &mut self,
+        id: u64,
+        address: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let known = self
+            .device_choices(false, cx)
+            .into_iter()
+            .map(|(d, _)| d)
+            .find(|d| d.address == address);
+        match known {
+            Some(d) => self.pick_source_device(id, d, window, cx),
+            None => {
+                let address = address.to_owned();
+                self.edit_draft(id, window, cx, move |v| {
+                    v.local = false;
+                    v.set(Field::Peer, address);
+                });
+            }
+        }
+    }
+
     fn pick_source_device(
         &mut self,
         id: u64,
@@ -1817,6 +1851,12 @@ impl JobsView {
             .map(|(d, _)| d)
             .find(|d| d.address == peer);
         let name = choice.as_ref().map_or(peer.clone(), |d| d.name.clone());
+        // The colour it had in the list.
+        let dot = choice
+            .as_ref()
+            .map(|d| d.fingerprint.clone())
+            .filter(|f| !f.is_empty())
+            .unwrap_or_else(|| peer.clone());
         let exports = choice.map(|d| d.exports).unwrap_or_default();
         let export = values.get(Field::Export).trim().to_owned();
         let sub = values
@@ -1826,7 +1866,7 @@ impl JobsView {
             .to_owned();
         let device_line = h_flex()
             .gap_1p5()
-            .child(device_dot(&peer, cx))
+            .child(device_dot(&dot, cx))
             .child(div().flex_1().text_sm().truncate().child(name))
             .child(
                 Button::new(("from-other", id))
@@ -2140,7 +2180,7 @@ impl JobsView {
                             this.set_target_folder(id, p, window, cx);
                         }
                         _ => {
-                            this.error =
+                            this.problem =
                                 Some("Target takes one folder: drop a single folder there.".into());
                             cx.notify();
                         }
@@ -2207,11 +2247,20 @@ impl JobsView {
             h_flex()
                 .id("reach-banner")
                 .test_support()
+                .flex_wrap()
                 .gap_2()
                 .p_2()
                 .rounded_md()
                 .bg(attention.opacity(0.1))
-                .child(div().flex_1().text_xs().text_color(attention).child(text))
+                .child(
+                    // Next to the button where both fit, above it where not.
+                    div()
+                        .flex_1()
+                        .min_w(gpui_kit::rems(11.))
+                        .text_xs()
+                        .text_color(attention)
+                        .child(text),
+                )
                 .child(button)
                 .into_any_element(),
         )
@@ -2251,7 +2300,7 @@ impl JobsView {
                     .any(|s| std::path::Path::new(&path).starts_with(s))
         });
         if inside {
-            self.error = Some("The target can't be inside what is copied.".into());
+            self.problem = Some("The target can't be inside what is copied.".into());
             cx.notify();
             return;
         }
@@ -2276,16 +2325,6 @@ impl JobsView {
     /// line on request.
     fn option_chips(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
         let theme = cx.theme();
-        if values.send_to.is_some() {
-            return div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(
-                    "The other PC copies it with its own settings: it reads every file from \
-                     this one and checks each against this PC's hash.",
-                )
-                .into_any_element();
-        }
         let policy = values.on_conflict;
         let filters = values.filters_set();
         // One file has nothing to filter; no source, nothing to show.
@@ -2316,6 +2355,23 @@ impl JobsView {
             .gap_2()
             .children(self.count_line(id, cx))
             .child(files_button);
+        if values.send_to.is_some() {
+            return h_flex()
+                .gap_4()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            "The other PC copies it with its own settings and checks every \
+                             file against this PC's hash.",
+                        ),
+                )
+                .child(files_button.flex_none())
+                .into_any_element();
+        }
         if self.options_folded.contains(&id) {
             let title = crate::copy_form::POLICIES
                 .iter()
@@ -2608,15 +2664,18 @@ impl JobsView {
         let more = if page.complete { "" } else { "+" };
         let text = if page.included == page.files {
             format!(
-                "{}{more} files \u{b7} {}",
-                crate::model::thousands(page.files),
+                "{} \u{b7} {}",
+                match more {
+                    "" => crate::model::files_text(page.files),
+                    _ => format!("{}+ files", crate::model::thousands(page.files)),
+                },
                 human_bytes(page.bytes)
             )
         } else {
             format!(
-                "{}{more} \u{2192} {} files \u{b7} {}",
+                "{}{more} \u{2192} {} \u{b7} {}",
                 crate::model::thousands(page.files),
-                crate::model::thousands(page.included),
+                crate::model::files_text(page.included),
                 human_bytes(page.included_bytes)
             )
         };
@@ -2732,6 +2791,7 @@ impl JobsView {
             return;
         };
         f(&mut values);
+        self.problem = None;
         self.drafts.set(id, &values);
         if self.panel_draft == Some(id) {
             self.new_copy
@@ -2816,7 +2876,7 @@ impl JobsView {
     }
 
     /// Start draft `id` from its card. The card gives way to the job;
-    /// if the form finds something to fix, the panel opens on the draft.
+    /// if the form finds something to fix, the card says what.
     pub fn start_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         let values = if self.panel_draft == Some(id) {
             Some(self.new_copy.read(cx).values().clone())
@@ -2841,14 +2901,9 @@ impl JobsView {
         let was_open = self.detail_open;
         self.quiet_start = !was_open;
         self.new_copy.update(cx, |form, cx| form.submit(window, cx));
-        let refused = !self.new_copy.read(cx).is_submitting() && self.panel_draft == Some(id);
-        if refused && !was_open {
-            // Refused before it reached the agent: open the card on its
-            // setup, which says what to fix.
+        // Refused before it reached the agent: the card says what to fix.
+        if !self.new_copy.read(cx).is_submitting() && self.panel_draft == Some(id) {
             self.quiet_start = false;
-            self.panel_draft = None;
-            self.open_draft(id, window, cx);
-            self.new_copy.update(cx, |form, cx| form.submit(window, cx));
         }
     }
 
@@ -2876,7 +2931,7 @@ impl JobsView {
                     }
                 }
                 Err(e) => {
-                    this.error = Some(format!("Couldn't run job {id} again: {e}"));
+                    this.problem = Some(format!("Couldn't run job {id} again: {e}"));
                     cx.notify();
                 }
             });
@@ -3136,13 +3191,8 @@ fn card_menu(
 ) -> PopupMenu {
     let id = row.id;
     if row.status == RowStatus::Draft {
-        let (open, start, delete) = (view.clone(), view.clone(), view);
+        let (start, delete) = (view.clone(), view);
         return menu
-            .item(
-                PopupMenuItem::new("Set up…").on_click(move |_, window, cx| {
-                    let _ = open.update(cx, |v, cx| v.open_draft(id, window, cx));
-                }),
-            )
             .item(PopupMenuItem::new("Start").on_click(move |_, window, cx| {
                 let _ = start.update(cx, |v, cx| v.start_draft(id, window, cx));
             }))
@@ -3223,10 +3273,18 @@ fn confirm_cancel(link: AgentLink, id: u64, name: String, window: &mut Window, c
 }
 
 /// The frame of a From or To tile.
-fn tile_frame(id: (&'static str, u64), cx: &App) -> gpui_kit::Stateful<gpui_kit::Div> {
+fn tile_frame(
+    id: (&'static str, u64),
+    cx: &App,
+) -> impl IntoElement
++ gpui_kit::StatefulInteractiveElement
++ gpui_kit::ParentElement
++ gpui_kit::Styled
++ use<> {
     let theme = cx.theme();
     v_flex()
         .id(id)
+        .test_support()
         .flex_1()
         .min_w_0()
         .gap_1p5()
