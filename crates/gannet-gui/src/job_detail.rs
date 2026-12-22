@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 
 use gannet_api::v1::{ConflictPolicy, JobReport, JobState, JobStatus};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, IconName, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
     alert::Alert,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
@@ -834,8 +834,11 @@ impl JobDetail {
 /// needs a look).
 fn file_row(f: &gannet_api::v1::JobFile, cx: &Context<'_, JobDetail>) -> impl IntoElement {
     let theme = cx.theme();
+    let done = crate::palette::semantic(cx).done;
+    // In place under its final name, and it matched the sender's hash.
+    let copied = f.state == "done";
     let (label, color) = match f.state.as_str() {
-        "done" => ("Copied", theme.muted_foreground),
+        "done" => ("Copied", done),
         "verified" => ("Verified", theme.muted_foreground),
         "copying" => ("Copying", theme.primary),
         "pending" => ("Waiting", theme.muted_foreground),
@@ -853,10 +856,46 @@ fn file_row(f: &gannet_api::v1::JobFile, cx: &Context<'_, JobDetail>) -> impl In
             h_flex()
                 .gap_3()
                 .text_sm()
-                .child(div().flex_1().min_w_0().truncate().child(f.path.clone()))
+                .child(div().flex_none().w(px(16.)).when(copied, |this| {
+                    let id = format!("file-copied-{}", f.path);
+                    this.child(
+                        div()
+                            .id(SharedString::from(id))
+                            .test_support()
+                            .child(Icon::new(IconName::Check).small().text_color(done)),
+                    )
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .when(!copied, |this| this.text_color(theme.muted_foreground))
+                        .child(f.path.clone()),
+                )
+                .when(!f.hash.is_empty(), |this| {
+                    let full = SharedString::from(format!("XXH3-128 {}", f.hash));
+                    this.child(
+                        div()
+                            .id(SharedString::from(format!("file-hash-{}", f.path)))
+                            .test_support()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(theme.mono_font_family.clone())
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(f.hash.clone())
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(full.clone())
+                                    .build(window, cx)
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .flex_none()
+                        .w(px(72.))
+                        .text_right()
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(crate::model::human_bytes(f.size)),

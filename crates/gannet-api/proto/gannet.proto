@@ -800,6 +800,9 @@ message JobFile {
   string state = 3;
   // Why, for failed, changed and kept files.
   string note = 4;
+  // The sender's XXH3-128 hash of the file as lowercase hex, once all of it
+  // arrived; empty before. A "done" file's copy matched it.
+  string hash = 5;
 }
 
 message JobFiles {
