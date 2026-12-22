@@ -812,6 +812,14 @@ fn pump(cx: &mut TestAppContext, view: &Entity<JobsView>, done: impl Fn(&JobsVie
     }
 }
 
+/// Select job 1. The job that came first is selected by itself, and the
+/// pane below the table repeats its progress: a label looked up for job 5
+/// would then be there twice.
+fn show_running_job(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    wait_until(cx, "job 1's row", |cx| shown(cx, handle, "job-row-1"));
+    click(cx, handle, "job-row-1");
+}
+
 #[gpui_kit::test]
 async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
     let endpoint = test_endpoint("cancel");
@@ -851,6 +859,7 @@ async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
         );
     });
 
+    show_running_job(cx, handle);
     // Each row names its state; the ended job with conflicts waits for a
     // decision, and its progress says so.
     cx.update_window(handle, |_, window, cx| {
@@ -866,7 +875,6 @@ async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
     .unwrap();
 
     // Cancel in the toolbar is about the selected row.
-    click(cx, handle, "job-row-1");
     click(cx, handle, "tool-cancel");
     // It asks first.
     assert!(agent.cancelled.lock().unwrap().is_empty());
@@ -2066,6 +2074,7 @@ async fn a_lost_agent_keeps_the_last_list_and_says_how_to_start_it(cx: &mut Test
         .expect("open test window");
     pump(cx, &view, |v| v.has_jobs());
     assert!(!shown(cx, handle, "agent-lost"));
+    show_running_job(cx, handle);
 
     stop.send(()).unwrap();
     pump(cx, &view, |v| {
