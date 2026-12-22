@@ -45,7 +45,11 @@ pub fn set_path(input: &Entity<InputState>, text: &str, window: &mut Window, cx:
 
 /// One of a few views to choose from, as a flat button: the one shown has
 /// the color of a selected row.
-pub fn choice(id: &'static str, label: impl Into<SharedString>, on: bool) -> Button {
+pub fn choice(
+    id: impl Into<gpui_kit::ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+) -> Button {
     let button = Button::new(id).small().label(label).selected(on);
     if on { button.primary() } else { button.ghost() }
 }

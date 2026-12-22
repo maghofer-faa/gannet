@@ -536,15 +536,16 @@ impl JobDetail {
         Some(
             section(id, format!("{title} ({})", rows.len()), cx)
                 .children(rows.into_iter().take(LIST_MAX).map(|(path, why)| {
-                    v_flex()
-                        .py_1()
-                        .border_b_1()
-                        .border_color(theme.border)
-                        .child(div().text_sm().child(path))
+                    h_flex()
+                        .min_h(FILE_ROW)
+                        .gap_3()
+                        .items_start()
+                        .child(div().w_2_5().flex_none().child(path))
                         .when(!why.is_empty(), |this| {
                             this.child(
                                 div()
-                                    .text_xs()
+                                    .flex_1()
+                                    .min_w_0()
                                     .text_color(theme.muted_foreground)
                                     .child(why),
                             )
@@ -582,35 +583,49 @@ impl JobDetail {
                 }))
         };
         let theme = cx.theme();
+        let dim = theme.muted_foreground;
+        let attention = crate::palette::semantic(cx).attention;
         let detail_of = |path: &str| job.conflict_files.iter().find(|c| c.path == path);
+        let side = |text: String| {
+            div()
+                .flex_none()
+                .w(CONFLICT_SIDE)
+                .text_color(dim)
+                .child(text)
+        };
         Some(
             section(
                 "conflicts",
-                format!("Conflicts ({})", job.conflicts.len()),
+                format!(
+                    "{} there already and different. Nothing changes until you choose.",
+                    match job.conflicts.len() {
+                        1 => "1 file is".to_owned(),
+                        n => format!("{} files are", crate::model::thousands(n as u64)),
+                    }
+                ),
                 cx,
             )
             .child(
                 h_flex()
-                    .gap_2()
-                    .child(decide("resolve-rename", "Rename", ConflictPolicy::Rename))
-                    .child(decide("resolve-skip", "Skip", ConflictPolicy::Skip))
-                    .child(decide(
-                        "resolve-overwrite",
-                        "Replace",
-                        ConflictPolicy::Overwrite,
-                    ))
+                    .gap_1p5()
                     .child(
-                        div()
-                            .flex_1()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(scope),
+                        decide("resolve-rename", "Rename", ConflictPolicy::Rename)
+                            .tooltip("Copy it, and keep the one there as \"name (old).ext\""),
                     )
+                    .child(
+                        decide("resolve-skip", "Skip", ConflictPolicy::Skip)
+                            .tooltip("Leave the one there as it is"),
+                    )
+                    .child(
+                        decide("resolve-overwrite", "Replace", ConflictPolicy::Overwrite)
+                            .tooltip("Copy it over the one there"),
+                    )
+                    .child(div().flex_1().text_color(dim).child(scope))
                     .child({
                         let all: Vec<String> = job.conflicts.clone();
                         let every = n == all.len();
                         Button::new("conflicts-select-all")
-                            .xsmall()
+                            .small()
                             .ghost()
                             .label(if every { "Select none" } else { "Select all" })
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -624,20 +639,20 @@ impl JobDetail {
                     }),
             )
             .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(
-                        "These files exist at the target and differ. Rename keeps each \
-                         existing file as \"name (old).ext\". Nothing changes until you \
-                         choose.",
-                    ),
+                h_flex()
+                    .h(FILE_ROW)
+                    .border_b_1()
+                    .border_color(theme.border)
+                    .text_color(theme.table_head_foreground)
+                    .child(div().flex_1().min_w_0().child("File"))
+                    .child(div().flex_none().w(CONFLICT_SIDE).child("Source"))
+                    .child(div().flex_none().w(CONFLICT_SIDE).child("Already there"))
+                    .child(div().flex_none().w(CONFLICT_TAG).child("Difference")),
             )
             .children(job.conflicts.iter().take(LIST_MAX).map(|path| {
                 let p = path.clone();
                 let check = Checkbox::new(SharedString::from(format!("conflict-{path}")))
                     .label(path.clone())
-                    .text_sm()
                     .checked(self.selected.contains(path))
                     .on_change(cx.listener(move |this, checked: &bool, _, cx| {
                         if *checked {
@@ -647,39 +662,24 @@ impl JobDetail {
                         }
                         cx.notify();
                     }));
-                // Both sides, so the choice needs no guessing.
-                let compare = detail_of(path).map(conflict_lines);
-                v_flex()
-                    .py_1()
-                    .gap_0p5()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_1().min_w_0().child(check))
-                            .when_some(compare.as_ref(), |this, (tag, _, _)| {
-                                this.child(
-                                    div()
-                                        .id(SharedString::from(format!("conflict-tag-{path}")))
-                                        .test_support()
-                                        .flex_none()
-                                        .text_xs()
-                                        .text_color(theme.warning)
-                                        .child(tag.clone()),
-                                )
-                            }),
+                h_flex()
+                    .min_h(FILE_ROW)
+                    .child(div().flex_1().min_w_0().pr_2().child(check))
+                    // Both sides, so the choice needs no guessing.
+                    .when_some(
+                        detail_of(path).map(conflict_lines),
+                        |this, (tag, source, existing)| {
+                            this.child(side(source)).child(side(existing)).child(
+                                div()
+                                    .id(SharedString::from(format!("conflict-tag-{path}")))
+                                    .test_support()
+                                    .flex_none()
+                                    .w(CONFLICT_TAG)
+                                    .text_color(attention)
+                                    .child(tag),
+                            )
+                        },
                     )
-                    .when_some(compare, |this, (_, source, existing)| {
-                        this.child(
-                            v_flex()
-                                .pl_6()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(source)
-                                .child(existing),
-                        )
-                    })
             }))
             .when(more > 0, |this| this.child(more_line(more, cx)))
             .when_some(self.resolve_error.clone(), |this, e| {
@@ -771,58 +771,50 @@ impl JobDetail {
         let row = |id: &'static str, label: &'static str, path: String, reveal: bool| {
             let copy = path.clone();
             let open = path.clone();
-            v_flex()
+            h_flex()
                 .id(id)
-                .gap_1()
+                .gap_2()
                 .child(
-                    h_flex()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child(label),
-                        )
-                        .when(reveal, |this| {
-                            this.child(
-                                Button::new(SharedString::from(format!("{id}-reveal")))
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(IconName::FolderOpen)
-                                    .tooltip("Open folder")
-                                    .on_click(move |_, _, cx| {
-                                        cx.open_with_system(std::path::Path::new(&open));
-                                    }),
-                            )
-                        })
-                        .child(
-                            Button::new(SharedString::from(format!("{id}-copy")))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Copy)
-                                .tooltip("Copy path")
-                                .on_click(move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                                }),
-                        ),
+                    div()
+                        .w(px(140.))
+                        .flex_none()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
                 )
                 .child(
                     div()
-                        .px_2()
-                        .py_1()
-                        .bg(theme.muted)
-                        .text_sm()
-                        .font_family(theme.mono_font_family.clone())
+                        .min_w_0()
                         .whitespace_normal()
                         // Break long paths after a separator, not inside a name.
                         .child(crate::model::breakable_path(&path)),
                 )
+                .when(reveal, |this| {
+                    this.child(
+                        Button::new(SharedString::from(format!("{id}-reveal")))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::FolderOpen)
+                            .tooltip("Open folder")
+                            .on_click(move |_, _, cx| {
+                                cx.open_with_system(std::path::Path::new(&open));
+                            }),
+                    )
+                })
+                .child(
+                    Button::new(SharedString::from(format!("{id}-copy")))
+                        .xsmall()
+                        .ghost()
+                        .icon(IconName::Copy)
+                        .tooltip("Copy path")
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                        }),
+                )
         };
         v_flex()
-            .gap_3()
-            .child(row("detail-source", "Source", source_location(job), false))
-            .child(row("detail-dest", "Target", job.dest.clone(), true))
+            .gap_1()
+            .child(row("detail-source", "From", source_location(job), false))
+            .child(row("detail-dest", "To", job.dest.clone(), true))
     }
 }
 
@@ -957,6 +949,11 @@ fn file_head(cx: &App) -> impl IntoElement {
         .child(div().flex_none().w(FILE_STATE).pl_4().child("Status"))
         .child(div().flex_none().w(FILE_HASH).child("Checksum"))
 }
+
+/// A side of a conflict: its size and when it was changed.
+const CONFLICT_SIDE: gpui_kit::Pixels = px(180.);
+/// How the two sides differ.
+const CONFLICT_TAG: gpui_kit::Pixels = px(130.);
 
 /// One file of the Files tab: its path, size, state and checksum (and why,
 /// when it needs a look).
@@ -1157,14 +1154,10 @@ fn section(
     title: String,
     cx: &Context<'_, JobDetail>,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
-    v_flex().id(id).gap_1().child(
-        div()
-            .pb_1()
-            .text_sm()
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .text_color(cx.theme().foreground)
-            .child(title),
-    )
+    v_flex()
+        .id(id)
+        .gap_1()
+        .child(div().pb_1().text_color(cx.theme().foreground).child(title))
 }
 
 fn more_line(more: usize, cx: &Context<'_, JobDetail>) -> impl IntoElement {

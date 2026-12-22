@@ -28,8 +28,7 @@ use gpui_kit::component::{
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement,
     KeyBinding, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Task, TestSupportExt as _, WeakEntity, Window, actions, div,
-    prelude::FluentBuilder as _,
+    Styled as _, Task, TestSupportExt as _, Window, actions, div, prelude::FluentBuilder as _,
 };
 
 use gpui_kit::{AnyElement, ClipboardItem};
@@ -192,7 +191,6 @@ pub struct JobsView {
     columns_set: bool,
     /// How the window is divided between the table and the pane.
     panes: Entity<ResizableState>,
-    weak: WeakEntity<Self>,
     new_copy: Entity<NewCopyForm>,
     detail: Entity<JobDetail>,
     settings: Entity<SettingsPanel>,
@@ -255,8 +253,6 @@ pub struct JobsView {
     _device_search: gpui_kit::Subscription,
     /// What a Source tile shows of a device's export, per draft.
     tile_browse: std::collections::HashMap<u64, cards::TileBrowse>,
-    /// Drafts whose options are folded to one line.
-    options_folded: std::collections::HashSet<u64>,
     /// Free and total space where a target folder is, by its path, and the
     /// paths asked about.
     disk_space: std::collections::HashMap<String, crate::agent_link::TargetSpace>,
@@ -461,7 +457,6 @@ impl JobsView {
             clearing: false,
             columns_set: false,
             panes: cx.new(|_| ResizableState::default()),
-            weak: cx.weak_entity(),
             new_copy,
             detail,
             settings,
@@ -499,7 +494,6 @@ impl JobsView {
             files_dialog: None,
             device_search,
             _device_search: device_search_events,
-            options_folded: Default::default(),
             disk_space: Default::default(),
             space_asked: Default::default(),
             starter: None,
@@ -1355,6 +1349,14 @@ impl JobsView {
                     .filter(|j| is_running(j))
                     .map(|j| j.dest.trim().to_owned()),
             )
+            // The folders offered in the pane.
+            .chain(
+                self.new_copy
+                    .read(cx)
+                    .recent_destinations()
+                    .into_iter()
+                    .filter(|_| self.detail_open && self.panel_draft.is_some()),
+            )
             .filter(|p| std::path::Path::new(p).is_absolute())
             .collect();
         self.space_asked.retain(|p, _| paths.contains(p));
@@ -1830,7 +1832,7 @@ impl JobsView {
                 resizable_panel()
                     .size(window.viewport_size().height * PANE_SHARE)
                     .size_range(MIN_PANE..gpui_kit::Pixels::MAX)
-                    .child(self.render_pane(cx)),
+                    .child(self.render_pane(f32::from(window.viewport_size().width), cx)),
             )
             .into_any_element()
     }

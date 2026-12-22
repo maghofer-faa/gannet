@@ -1265,8 +1265,8 @@ pub fn conflict_lines(c: &gannet_api::v1::ConflictFile) -> (String, String, Stri
     let side = |size: u64, mtime: i64| format!("{} · {}", human_bytes(size), local_time(mtime));
     (
         tag.to_owned(),
-        format!("Source: {}", side(c.source_size, c.source_mtime)),
-        format!("Existing: {}", side(c.dest_size, c.dest_mtime)),
+        side(c.source_size, c.source_mtime),
+        side(c.dest_size, c.dest_mtime),
     )
 }
 

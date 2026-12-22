@@ -16,7 +16,7 @@ use gannet_api::copy::{Picks, api_picks, parse_size};
 use gannet_api::v1::{PickList, PreviewPage, PreviewRequest};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    StyledExt as _, WindowExt as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     calendar::Date,
     checkbox::Checkbox,
@@ -613,7 +613,12 @@ impl FilesDialog {
 
     fn render_filters(&self, cx: &mut Context<'_, Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let heading = |text: &'static str| div().text_sm().font_semibold().child(text);
+        let heading = |text: &'static str| {
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child(text)
+        };
         let types = self
             .page
             .as_ref()
@@ -628,21 +633,16 @@ impl FilesDialog {
             } else {
                 format!(".{ext}")
             };
-            Button::new(SharedString::from(format!("files-type-{ext}")))
-                .xsmall()
-                .outline()
-                .selected(!out)
+            Checkbox::new(SharedString::from(format!("files-type-{ext}")))
                 .label(format!("{name}  {}", thousands(t.files)))
                 .tooltip(if ext.is_empty() {
                     "Files without a type; leave them out with a pattern".to_owned()
-                } else if out {
-                    format!("Left out; click to copy .{ext} files again")
                 } else {
-                    format!("Click to leave out .{ext} files")
+                    format!("Copy .{ext} files")
                 })
+                .checked(!out)
                 .disabled(ext.is_empty())
-                .when(out, |b| b.text_color(theme.muted_foreground))
-                .on_click(cx.listener(move |this, _, window, cx| {
+                .on_click(cx.listener(move |this, _: &bool, window, cx| {
                     this.toggle_type(&ext, window, cx);
                 }))
         });
@@ -658,17 +658,21 @@ impl FilesDialog {
                 v_flex()
                     .gap_2()
                     .child(heading("File types"))
-                    .child(h_flex().flex_wrap().gap_1().children(chips).when(
-                        self.page.is_none(),
-                        |this| {
-                            this.child(
-                                div()
-                                    .text_xs()
-                                    .text_color(theme.muted_foreground)
-                                    .child("Counting…"),
-                            )
-                        },
-                    ))
+                    .child(
+                        h_flex()
+                            .flex_wrap()
+                            .gap_x_4()
+                            .gap_y_1()
+                            .children(chips)
+                            .when(self.page.is_none(), |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme.muted_foreground)
+                                        .child("Counting…"),
+                                )
+                            }),
+                    )
                     .when(more_types > 0, |this| {
                         this.child(
                             div()
@@ -799,8 +803,7 @@ impl FilesDialog {
                     field.index()
                 )))
                 .xsmall()
-                .outline()
-                .selected(same_size(size, &now))
+                .map(|b| pick(b, same_size(size, &now)))
                 .label(name)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_preset(field, size, window, cx);
@@ -822,8 +825,7 @@ impl FilesDialog {
             .children(AGES.map(|(age, name)| {
                 Button::new(SharedString::from(format!("files-age-{age}")))
                     .xsmall()
-                    .outline()
-                    .selected(open_end && from == age)
+                    .map(|b| pick(b, open_end && from == age))
                     .label(name)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_preset(Field::NewerThan, age, window, cx);
@@ -879,7 +881,8 @@ impl FilesDialog {
     /// The sources and their folders, to tick what is copied.
     fn render_tree(&self, cx: &mut Context<'_, Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let attention = crate::palette::semantic(cx).attention;
+        let sem = crate::palette::semantic(cx);
+        let (attention, track) = (sem.attention, sem.track);
         let rows = self.rows.clone();
         let picks = Rc::new(self.values.source_picks());
         let view = cx.entity().downgrade();
@@ -889,9 +892,9 @@ impl FilesDialog {
             .test_support()
             .flex_1()
             .min_h_0()
-            .rounded_md()
             .border_1()
             .border_color(border)
+            .bg(track)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "space" && this.tree.focus_handle(cx).is_focused(window) {
                     cx.stop_propagation();
@@ -1012,12 +1015,12 @@ impl FilesDialog {
         let attention = crate::palette::semantic(cx).attention;
         let (all, copied) = self.page.as_ref().map_or((0, 0), |p| (p.files, p.included));
         let tab = |show: u32, label: String| {
-            Button::new(SharedString::from(format!("files-show-{show}")))
-                .xsmall()
-                .ghost()
-                .selected(self.show == show)
-                .label(label)
-                .on_click(cx.listener(move |this, _, window, cx| this.set_show(show, window, cx)))
+            crate::ui::choice(
+                SharedString::from(format!("files-show-{show}")),
+                label,
+                self.show == show,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.set_show(show, window, cx)))
         };
         let entries = self
             .page
@@ -1036,10 +1039,7 @@ impl FilesDialog {
             .gap_2()
             .child(
                 h_flex()
-                    .gap_0p5()
-                    .p_0p5()
-                    .rounded_md()
-                    .bg(theme.muted)
+                    .gap_1()
                     .child(tab(0, format!("All {}", thousands(all))))
                     .child(tab(1, format!("Copied {}", thousands(copied))))
                     .child(tab(2, format!("Left out {}", thousands(all - copied)))),
@@ -1053,9 +1053,9 @@ impl FilesDialog {
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .rounded_md()
                         .border_1()
                         .border_color(theme.border)
+                        .bg(crate::palette::semantic(cx).track)
                         .children(entries.into_iter().enumerate().map(|(ix, e)| {
                             h_flex()
                                 .id(SharedString::from(format!("files-row-{ix}")))
@@ -1137,6 +1137,15 @@ impl FilesDialog {
             });
         }
         text
+    }
+}
+
+/// One of a few values offered: the one set has the color of a selected row.
+fn pick(button: Button, on: bool) -> Button {
+    if on {
+        button.primary().selected(true)
+    } else {
+        button.outline()
     }
 }
 

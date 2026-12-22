@@ -45,12 +45,14 @@ its log. The buttons above the table (**Pause**, **Resume**, **Cancel**, **Open
 folder**) are about the selected row. Escape closes the lower part; Enter, a
 double click or Ctrl+\ opens it again.
 
-**New transfer** adds a draft with a Source and a Target tile, each either this
-PC or a device, and the `gannet copy` options laid out below them. **Files & Filters** shows the
+**New transfer** adds a draft and sets it up in the lower part: From and To side
+by side, each either this PC or a device, with the `gannet copy` options below
+them. To offers the folders used lately with their free space. The bottom line
+says how much is copied and whether it fits. **Files & Filters** shows the
 folders as a tree to tick, and leaves files out by type, frame range, size or
 date (days on this PC's clock; `gannet copy` takes UTC), also when the target is
-a device: the other PC is then offered only the rest. Files dragged onto a tile
-go to that tile.
+a device: the other PC is then offered only the rest. Files dragged onto From or
+To go there.
 `gannet-gui --api PATH` talks to an agent on another pipe or socket. Recent senders are offered as shortcuts
 (kept in `%LOCALAPPDATA%\gannet\gui\recent-peers.txt`, or
 `~/.local/state/gannet/gui/` elsewhere). The window's place and size
