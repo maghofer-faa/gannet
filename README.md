@@ -80,19 +80,24 @@ settings and running the agent as a service.
 3. **Size and hash are compared.** If either differs, the temporary file is
    deleted and the file is reported as failed.
 4. **With read back on** (`--verify`, or **Read back** in the window), the
-   finished file is read from the target disk again and hashed a third time.
-   This bypasses the system's file cache where the platform allows it.
-5. **The data is flushed to disk**, and only then is the file renamed to its
-   real name.
+   finished file is read from the target again and hashed a third time. This
+   bypasses this PC's file cache where the platform allows it.
+5. **The file gets its real name** only after its data has been flushed to the
+   target. On a network share the flush comes before the read back, on a local
+   disk it can come after.
 
 So a file with its real name is complete and matched its source. Anything
 still called `.partial` is not finished.
 
 **When to use read back.** Without it, gannet has checked what arrived, not what
 the disk stored. A faulty disk, cable or controller could still damage data
-after that check. Read back catches this and costs one extra read of every file.
-Use it for anything you cannot replace. The window switches it on when you
+after that check. Read back is there to catch this, and costs one extra read of
+every file. Use it for anything you cannot replace. The window switches it on when you
 choose **Move**; on the command line, add `--verify` to `--move`.
+
+**What read back can't see.** A network share may answer from the server's
+memory. Read back then proves that the server returns the right data, not that
+its disks stored it. A local disk's own cache can answer in the same way.
 
 **What the hash is for.** XXH3-128 is fast and very good at finding accidental
 damage. It is not a cryptographic hash and does not protect against someone who
