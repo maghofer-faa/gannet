@@ -458,8 +458,12 @@ fn progress_counts_and_cancel() {
     assert_eq!(progress.bytes_done.load(Ordering::Relaxed), total);
     assert_eq!(progress.bytes_skipped.load(Ordering::Relaxed), 0);
     assert_eq!(progress.files_failed.load(Ordering::Relaxed), 0);
-    // Nothing is being received once it ended.
+    // Nothing is being received once it ended, and each file ended once.
     assert!(progress.current_files().is_empty());
+    let mut a = progress.activity();
+    a.ended.sort_unstable();
+    let all: Vec<u64> = j.records().unwrap().iter().map(|r| r.entry.id).collect();
+    assert_eq!((a.receiving, a.arrived, a.ended), (vec![], vec![], all));
     e.assert_mirrored();
 
     // A resume counts the files already there as done, and as skipped so the
@@ -1724,6 +1728,23 @@ fn current_files_follow_each_stream() {
     p.set_current(1, Some("c.dpx"));
     p.set_current(2, None);
     assert_eq!(p.current_files(), ["c.dpx"]);
+}
+
+#[test]
+fn a_file_is_received_arrives_and_ends_or_is_given_back() {
+    let p = Progress::default();
+    [3, 1, 2, 4].iter().for_each(|f| p.began(*f));
+    p.gave_back(1);
+    p.arrived(2);
+    p.arrived(4);
+    p.ended(2);
+    p.began(1);
+    let a = p.activity();
+    assert_eq!(a.receiving, [3, 1]);
+    assert_eq!(a.arrived, [4]);
+    assert_eq!(a.ended, [2]);
+    p.gave_back(4);
+    assert!(p.activity().arrived.is_empty());
 }
 
 #[test]

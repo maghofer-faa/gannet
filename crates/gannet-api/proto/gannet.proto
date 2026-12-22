@@ -850,7 +850,12 @@ message LogLine {
 
 message JobFilesRequest {
   uint64 job = 1;
-  // The page: files from `offset`, at most `limit` (0: 500).
+  // The page: files from `offset`, at most `limit` (0: 500, at most 5000).
+  // While the job copies, the files being copied come first, then the ones
+  // it is through with (the latest first), then the waiting ones, then those
+  // that were there before. (Small files arrive faster than they are put in
+  // place: most of those in between come after the ones it is through with.)
+  // Otherwise they are in the source's order.
   uint32 offset = 2;
   uint32 limit = 3;
   // Only files that failed, changed, wait for a decision or were kept.

@@ -60,6 +60,18 @@ pub struct Progress {
     /// The file each stream is receiving now, by stream.
     current: Mutex<Vec<(u64, String)>>,
     next_stream: AtomicU64,
+    activity: Mutex<Activity>,
+}
+
+/// What a running job did with its files so far, by journal ID.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Activity {
+    /// Being received (one per busy stream), the one started first first.
+    pub receiving: Vec<FileId>,
+    /// All of it arrived; about to be put in place, in that order.
+    pub arrived: Vec<FileId>,
+    /// Put in place or failed in this run, in the order they ended.
+    pub ended: Vec<FileId>,
 }
 
 impl Progress {
@@ -90,6 +102,36 @@ impl Progress {
             .collect();
         files.sort();
         files
+    }
+
+    /// The files this run is copying and the ones it is through with.
+    pub fn activity(&self) -> Activity {
+        lock(&self.activity).clone()
+    }
+
+    fn began(&self, file: FileId) {
+        let mut a = lock(&self.activity);
+        a.receiving.push(file);
+    }
+
+    fn arrived(&self, file: FileId) {
+        let mut a = lock(&self.activity);
+        a.receiving.retain(|f| *f != file);
+        a.arrived.push(file);
+    }
+
+    /// `file` is in place, or failed.
+    fn ended(&self, file: FileId) {
+        let mut a = lock(&self.activity);
+        a.arrived.retain(|f| *f != file);
+        a.ended.push(file);
+    }
+
+    /// `file` goes back to the queue.
+    fn gave_back(&self, file: FileId) {
+        let mut a = lock(&self.activity);
+        a.receiving.retain(|f| *f != file);
+        a.arrived.retain(|f| *f != file);
     }
 
     fn set_current(&self, stream: u64, path: Option<&str>) {
@@ -470,6 +512,7 @@ fn commit_written<J: Journal, F: DestFs, P: PartialSink>(
                 format!("got {len} bytes, expected {}", work.entry.size)
             };
             Progress::add(&progress.files_failed, 1);
+            progress.ended(work.local);
             report.failed.push((work.entry.rel_path, why));
         }
     }
@@ -508,6 +551,7 @@ fn commit_written<J: Journal, F: DestFs, P: PartialSink>(
         .map(|w| (w.local, FileState::Committed, None))
         .collect();
     journal.set_states(&done)?;
+    good.iter().for_each(|w| progress.ended(w.local));
     report.verified += good.len() as u64;
     Progress::add(&progress.files_done, good.len() as u64);
     Ok(())
@@ -768,6 +812,7 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                     journal.set_state(work.local, FileState::Sending, None)?;
                     journal.set_state(work.local, FileState::Failed, None)?;
                     Progress::add(&progress.files_failed, 1);
+                    progress.ended(work.local);
                     if flag {
                         report.flagged.push((work.entry.rel_path, reason));
                     } else {
@@ -775,6 +820,7 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                     }
                 }
                 Event::Retry { mut work } => {
+                    progress.gave_back(work.local);
                     // Keep what is durable; the next attempt continues there.
                     let at = checkpoints.remove(&work.local).unwrap_or(0);
                     work.resume_at = work.resume_at.max(at);
@@ -1654,6 +1700,7 @@ impl NetLoop<'_> {
                 }
                 self.progress
                     .set_current(self.stream, Some(&front.entry.rel_path));
+                self.progress.began(front.local);
                 self.active = true;
                 got = front.resume_at;
             }
@@ -1736,7 +1783,9 @@ impl NetLoop<'_> {
 
     /// Hand the front file's outcome to the writer and move on.
     fn finish_front(&mut self, cmd: WriteCmd) {
-        self.inflight.pop_front();
+        if let Some((_, work)) = self.inflight.pop_front() {
+            self.progress.arrived(work.local);
+        }
         self.active = false;
         self.progress.set_current(self.stream, None);
         // If the writer is gone, the next Open notices.
