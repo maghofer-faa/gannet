@@ -119,6 +119,7 @@ async fn wait_job(c: &mut AgentClient<Channel>, id: u64) {
     }
     let s = last.unwrap();
     assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert!(s.failed.is_empty(), "{:?}", s.failed);
 }
 
 async fn fingerprint(c: &mut AgentClient<Channel>) -> String {
@@ -389,6 +390,108 @@ async fn an_offer_whose_copy_failed_can_be_accepted_again() {
     );
 }
 
+/// A file nobody can read until this is dropped.
+struct Unreadable {
+    #[cfg(windows)]
+    _open: std::fs::File,
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+}
+
+impl Unreadable {
+    #[cfg(windows)]
+    fn new(path: &Path) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        let open = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path);
+        Self {
+            _open: open.unwrap(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn new(path: &Path) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0)).unwrap();
+        Self {
+            path: path.to_owned(),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Unreadable {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(0o644));
+    }
+}
+
+/// A copy that ran but could not deliver a single file did not work: it is
+/// not "done", it says why, and the offer can be accepted again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_copy_that_delivers_nothing_is_a_failed_one() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (a_dir, b_dir) = (tmp.path().join("a"), tmp.path().join("b"));
+    let (mut a, _) = agent(&a_dir).await;
+    let (mut b, b_addr) = agent(&b_dir).await;
+    let reel = a_dir.join("reel1");
+    std::fs::create_dir_all(&reel).unwrap();
+    std::fs::write(reel.join("one.dpx"), b"1").unwrap();
+    std::fs::write(reel.join("two.dpx"), b"2").unwrap();
+    a.send_drop(SendDropRequest {
+        path: reel.display().to_string(),
+        address: b_addr,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let o = wait_offer(&mut b).await;
+    // The sending PC cannot read either file.
+    let locked = [
+        Unreadable::new(&reel.join("one.dpx")),
+        Unreadable::new(&reel.join("two.dpx")),
+    ];
+    let accept = AcceptOfferRequest {
+        id: o.id,
+        dest: String::new(),
+    };
+    let job = b
+        .accept_offer(accept.clone())
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    let mut watch = b.watch_job(JobRef { id: job }).await.unwrap().into_inner();
+    let mut last = None;
+    while let Some(s) = watch.message().await.unwrap() {
+        last = Some(s);
+    }
+    let last = last.unwrap();
+    assert_eq!(last.state, JobState::Failed as i32, "{last:?}");
+    assert_eq!(last.failed.len(), 2, "still names each file");
+    assert!(last.error.contains("none of the 2 files"), "{}", last.error);
+    let o = drops(&mut b).await.offers.remove(0);
+    assert_eq!(o.state, OfferState::OfferWaiting as i32);
+    assert!(o.error.contains("none of the 2 files"), "{}", o.error);
+
+    // With one of them readable, that file arrives: the job is done, with
+    // the other one failed.
+    let [one, _two] = locked;
+    drop(one);
+    let job = b.accept_offer(accept).await.unwrap().into_inner().id;
+    let mut watch = b.watch_job(JobRef { id: job }).await.unwrap().into_inner();
+    let mut last = None;
+    while let Some(s) = watch.message().await.unwrap() {
+        last = Some(s);
+    }
+    let last = last.unwrap();
+    assert_eq!(last.state, JobState::Done as i32, "{last:?}");
+    assert_eq!((last.verified, last.failed.len()), (1, 1), "{last:?}");
+}
+
 /// Pair `a` with `b` (b accepts); returns a's fingerprint.
 async fn pair(a: &mut AgentClient<Channel>, b: &mut AgentClient<Channel>, b_addr: &str) -> String {
     use gannet_api::v1::{ListPairingsRequest, PairTarget, PairingAnswer};
@@ -505,9 +608,16 @@ async fn files_a_filter_leaves_out_are_not_sent() {
     let (mut b, b_addr) = agent(&b_dir).await;
     let reel = a_dir.join("reel1");
     std::fs::create_dir_all(reel.join("proxy")).unwrap();
-    std::fs::write(reel.join("a.dpx"), vec![7u8; 10_000]).unwrap();
-    std::fs::write(reel.join("notes.txt"), b"private").unwrap();
-    std::fs::write(reel.join("proxy").join("b.dpx"), b"bee").unwrap();
+    // What is left out comes first, between the others and last.
+    let sent_files = ["b.dpx", "c.dpx", "sound/e.wav", "x.dpx"];
+    let left_out = ["a.txt", "bb.txt", "notes.txt", "proxy/b.dpx", "z.txt"];
+    std::fs::create_dir_all(reel.join("sound")).unwrap();
+    for (n, f) in sent_files.iter().enumerate() {
+        std::fs::write(reel.join(f), vec![n as u8 + 1; 10_000]).unwrap();
+    }
+    for f in left_out {
+        std::fs::write(reel.join(f), b"private").unwrap();
+    }
     let filter = Filter {
         exclude: vec!["*.txt".into(), "proxy/**".into()],
         ..Default::default()
@@ -535,7 +645,7 @@ async fn files_a_filter_leaves_out_are_not_sent() {
     let sent = a.send_drop(send.clone()).await.unwrap().into_inner();
     assert_eq!(sent.filter, Some(filter), "the answer has the filter");
     let o = wait_offer(&mut b).await;
-    assert_eq!((o.files, o.bytes), (1, 10_000));
+    assert_eq!((o.files, o.bytes), (4, 40_000));
     let job = b
         .accept_offer(AcceptOfferRequest {
             id: o.id,
@@ -558,8 +668,16 @@ async fn files_a_filter_leaves_out_are_not_sent() {
         "what is left out stays with the sender"
     );
     let got = b_dir.join("incoming").join(&o.name).join("reel1");
-    assert_eq!(std::fs::read(got.join("a.dpx")).unwrap().len(), 10_000);
-    assert!(!got.join("notes.txt").exists());
+    for (n, f) in sent_files.iter().enumerate() {
+        assert_eq!(
+            std::fs::read(got.join(f)).unwrap(),
+            vec![n as u8 + 1; 10_000],
+            "{f}"
+        );
+    }
+    for f in left_out {
+        assert!(!got.join(f).exists(), "{f}");
+    }
     assert!(!got.join("proxy").exists());
 
     // Nothing left to send: say so instead of offering an empty folder.

@@ -1012,13 +1012,18 @@ impl Sender {
             Ok(())
         };
         let folder = folder_of(job.sub.as_deref(), target);
-        let scanned = scan::scan_stream(target, |e| {
+        let mut next_id: FileId = 0;
+        let scanned = scan::scan_stream(target, |mut e| {
             if failed.is_some() || left_out(&job.filter, folder, &e) {
                 return;
             }
             if !self.cfg.scan_delay.is_zero() {
                 std::thread::sleep(self.cfg.scan_delay);
             }
+            // The scan numbers every file it finds; the receiver asks for
+            // files by their place in what it is told, without gaps.
+            e.id = next_id;
+            next_id += 1;
             pending.push(e);
             if pending.len() >= batch || last_flush.elapsed() >= MANIFEST_FLUSH {
                 if let Err(err) = flush(&mut pending, conn) {
@@ -1782,8 +1787,12 @@ mod tests {
 
         /// Open a job and collect the manifest.
         fn open(&mut self, sub: Option<&str>) -> (u64, Vec<WireEntry>, usize) {
+            self.open_root("scans", sub)
+        }
+
+        fn open_root(&mut self, root: &str, sub: Option<&str>) -> (u64, Vec<WireEntry>, usize) {
             self.send(&Msg::OpenJob {
-                root: "scans".into(),
+                root: root.into(),
                 sub_path: sub.map(Into::into),
             });
             // Counts in JobOpened are what is known so far (the scan runs
@@ -2495,6 +2504,50 @@ mod tests {
             *drops.events.lock().unwrap(),
             [format!("opened {code} t0k3n")]
         );
+    }
+
+    #[test]
+    fn a_drop_with_files_left_out_still_serves_every_other_one() {
+        // A batch of one file: the numbering goes on across batches.
+        for batch in [1, 4096] {
+            let f = fixture_cfg(|cfg| {
+                cfg.manifest_batch = batch;
+                cfg.key = Some(Arc::new(LocalKey::generate()));
+            });
+            // Out: the first file, and one between the others.
+            let filter = Filter {
+                exclude: vec![
+                    crate::filter::Glob::new("empty.bin").unwrap(),
+                    crate::filter::Glob::new("reel/b.dpx").unwrap(),
+                ],
+                ..Default::default()
+            };
+            let me = LocalKey::generate();
+            f.sender.set_drops(
+                [(
+                    "abc".to_string(),
+                    DropExport {
+                        path: f.root.clone(),
+                        filter,
+                        peer: *me.fingerprint(),
+                        until: std::time::SystemTime::now() + Duration::from_secs(60),
+                    },
+                )]
+                .into(),
+            );
+            let mut c = Client::connect_keyed(f.addr, PROTO_VERSION, Some(&me));
+            // `open_root` checks that the numbers have no gaps.
+            let (_, entries, _) = c.open_root("drop/abc", None);
+            c.send(&Msg::Credit { bytes: 1 << 20 });
+            let mut names: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+            names.sort_unstable();
+            assert_eq!(names, ["reel/a.dpx", "reel/c.dpx", "tail.mov"]);
+            for (req, e) in entries.iter().enumerate() {
+                let (_, i) = index_of(&entries, &e.path);
+                let (data, end) = c.read(req as u64, e.id, 0, e.size);
+                assert_eq!(data, expected(i), "{}: {end:?}", e.path);
+            }
+        }
     }
 
     #[test]
