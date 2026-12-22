@@ -34,12 +34,6 @@ impl RecentPeers {
         Self { path, peers }
     }
 
-    /// Another such list kept next to this one, in file `name` (none on
-    /// disk when this one is not either).
-    pub fn sibling(&self, name: &str) -> Self {
-        Self::load(self.path.as_ref().map(|p| p.with_file_name(name)))
-    }
-
     /// The file the list is kept in, if any.
     pub fn path(&self) -> Option<&std::path::Path> {
         self.path.as_deref()

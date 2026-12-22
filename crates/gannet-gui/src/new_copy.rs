@@ -17,8 +17,6 @@ pub struct NewCopyForm {
     inputs: Vec<Entity<InputState>>,
     values: FormValues,
     errors: Vec<(Field, String)>,
-    /// Destinations used lately, newest first.
-    recent_dests: RecentPeers,
     submitting: bool,
     submit_error: Option<String>,
     recent: RecentPeers,
@@ -83,7 +81,6 @@ impl NewCopyForm {
                 ..FormValues::default()
             },
             errors: Vec::new(),
-            recent_dests: recent.sibling("recent-destinations.txt"),
             submitting: false,
             submit_error: None,
             recent,
@@ -199,15 +196,8 @@ impl NewCopyForm {
         self.submit_error = None;
     }
 
-    /// A copy of `paths` on this PC (files dropped onto the window): they
-    /// replace the sources, the rest of the form stays.
-    /// The destinations used lately, newest first.
-    pub fn recent_destinations(&self) -> Vec<String> {
-        self.recent_dests.peers().iter().take(3).cloned().collect()
-    }
-
     /// Copy `paths` (files on this PC) into `dest` at once, with the
-    /// form's options (files dropped onto a recent destination). Returns
+    /// form's options (files dropped onto a favorite). Returns
     /// whether it went out; if the form has something to say, it does not,
     /// and the caller shows the form.
     pub fn copy_now(
@@ -227,6 +217,8 @@ impl NewCopyForm {
         self.errors.is_empty()
     }
 
+    /// A copy of `paths` on this PC (files dropped onto the window): they
+    /// replace the sources, the rest of the form stays.
     pub fn open_local(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<'_, Self>) {
         self.values.local = true;
         self.values.local_sources = paths
@@ -271,7 +263,6 @@ impl NewCopyForm {
             .map(|r| self.link.submit(r))
             .collect();
         let peer = (!self.values.local).then_some(spec.from);
-        let dest = spec.dest.display().to_string();
         cx.spawn_in(window, async move |this, cx| {
             let mut last = None;
             let mut failed = None;
@@ -291,7 +282,6 @@ impl NewCopyForm {
                     if let Some(peer) = &peer {
                         this.recent.remember(peer);
                     }
-                    this.recent_dests.remember(&dest);
                 }
                 match (failed, last) {
                     (None, Some(id)) => {

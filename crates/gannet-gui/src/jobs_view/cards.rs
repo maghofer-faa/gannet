@@ -4,7 +4,7 @@
 
 use gannet_api::v1::{DropState, JobStatus, Outbound, SentDrop};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     radio::Radio,
@@ -709,7 +709,18 @@ impl JobsView {
                     "V",
                 ))
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    this.favorites_open = None;
                     this.edit_dest(id, window, cx);
+                })),
+        )
+        .child(
+            Button::new(SharedString::from(format!("dest-favorites-{id}")))
+                .small()
+                .label("Favorites")
+                .selected(self.favorites_open == Some(id))
+                .when(self.favorites_open == Some(id), |b| b.primary())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_favorites(id, cx);
                 })),
         )
         .child(
@@ -734,6 +745,7 @@ impl JobsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.favorites_open = None;
         let modes = self.tile_modes.entry(id).or_default();
         if target {
             modes.1 = device;
@@ -1351,8 +1363,8 @@ impl JobsView {
             .into_any_element()
     }
 
-    /// Where it goes: a folder on this PC (one used lately, browsed, pasted
-    /// with Ctrl+V, dropped, or typed), or a device to send to.
+    /// Where it goes: a folder on this PC (a favorite, browsed, pasted with
+    /// Ctrl+V, dropped, or typed), or a device to send to.
     fn dest_tile(
         &self,
         id: u64,
@@ -1410,39 +1422,29 @@ impl JobsView {
             };
         }
         let dest = values.get(Field::Dest).trim().to_owned();
-        // The ones used lately, in their order; another one above them.
-        let mut places = self.new_copy.read(cx).recent_destinations();
-        if !dest.is_empty() && !places.contains(&dest) {
-            places.insert(0, dest.clone());
-        }
+        let choosing = self.favorites_open == Some(id);
         let editing = bound && self.editing_dest == Some(id);
-        let hint = places.is_empty().then(|| {
-            tile_hint(
-                "Choose a folder with Browse…, drop one here, or paste its path",
-                cx,
-            )
-        });
-        let rows = places.into_iter().enumerate().map(|(ix, place)| {
-            let to = place.clone();
-            h_flex()
-                .h(TILE_ROW)
-                .flex_none()
-                .px_2()
-                .gap_2()
-                .child(
-                    div().flex_1().min_w_0().truncate().child(
-                        Radio::new(SharedString::from(format!("dest-pick-{id}-{ix}")))
-                            .label(crate::model::fit_path(&place, room.saturating_sub(20)))
-                            .tooltip(place.clone())
-                            .checked(place == dest)
-                            .on_click(cx.listener(move |this, _: &bool, window, cx| {
-                                this.set_target_folder(id, to.clone(), window, cx);
-                            })),
-                    ),
+        let rows = if choosing {
+            self.favorite_rows(id, &dest, room, cx)
+        } else if dest.is_empty() {
+            vec![
+                tile_hint(
+                    "Choose a folder with Favorites or Browse…, drop one here, or paste its path",
+                    cx,
                 )
-                .children(self.space_line(&place, cx))
-        });
-        let check = self.target_line(id, values, cx);
+                .into_any_element(),
+            ]
+        } else {
+            vec![
+                self.place_row(&dest, room, SharedString::from(format!("star-{id}")), cx)
+                    .id(SharedString::from(format!("dest-{id}")))
+                    .test_support()
+                    .into_any_element(),
+            ]
+        };
+        let check = (!choosing)
+            .then(|| self.target_line(id, values, cx))
+            .flatten();
         tile
             // One folder dropped here is the target.
             .drag_over::<gpui_kit::ExternalPaths>(|style, paths, _, cx| {
@@ -1484,9 +1486,141 @@ impl JobsView {
                 )
             })
             .children(rows)
-            .children(hint)
             .children(check)
             .into_any_element()
+    }
+
+    /// A folder with its free space and its star.
+    fn place_row(
+        &self,
+        place: &str,
+        room: usize,
+        star: SharedString,
+        cx: &Context<'_, Self>,
+    ) -> gpui_kit::Div {
+        let starred = self.favorites.contains(place);
+        let to = place.to_owned();
+        h_flex()
+            .h(TILE_ROW)
+            .flex_none()
+            .pl_2()
+            .pr_1()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(crate::model::fit_path(place, room.saturating_sub(20))),
+            )
+            .children(self.space_line(place, cx))
+            // A path being typed is no folder yet.
+            .when(std::path::Path::new(place).is_absolute(), |this| {
+                this.child(
+                    Button::new(star)
+                        .xsmall()
+                        .ghost()
+                        .icon(
+                            Icon::new(if starred {
+                                IconName::StarFill
+                            } else {
+                                IconName::Star
+                            })
+                            .when(starred, |i| i.text_color(cx.theme().primary)),
+                        )
+                        .tooltip(if starred {
+                            "Remove from favorites"
+                        } else {
+                            "Add to favorites"
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_favorite(&to, cx);
+                        })),
+                )
+            })
+    }
+
+    /// The favorites, to pick the target of draft `id` from with a click.
+    fn favorite_rows(
+        &self,
+        id: u64,
+        dest: &str,
+        room: usize,
+        cx: &Context<'_, Self>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let places = self.favorites.places();
+        if places.is_empty() {
+            let text = "No favorites yet. Choose a target folder, then click the star beside it.";
+            return vec![tile_hint(text, cx).into_any_element()];
+        }
+        let row = |(ix, place): (usize, &String)| {
+            let to = place.clone();
+            let whole = SharedString::from(place.clone());
+            self.place_row(
+                place,
+                room,
+                SharedString::from(format!("favorite-star-{ix}")),
+                cx,
+            )
+            .id(SharedString::from(format!("favorite-{ix}")))
+            .test_support()
+            .aria_label(place.clone())
+            .cursor_pointer()
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|s| s.bg(theme.list_hover))
+            .hover(|s| s.bg(theme.list_hover))
+            .when(crate::favorites::same_place(place, dest), |this| {
+                this.bg(theme.list_active)
+            })
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.set_target_folder(id, to.clone(), window, cx);
+            }))
+            .into_any_element()
+        };
+        places.iter().enumerate().map(row).collect()
+    }
+
+    /// Show the favorites in draft `id`'s To, or its target again.
+    fn toggle_favorites(&mut self, id: u64, cx: &mut Context<'_, Self>) {
+        self.editing_dest = None;
+        self.favorites_open = (self.favorites_open != Some(id)).then_some(id);
+        self.ask_disk_space(cx);
+        cx.notify();
+    }
+
+    /// Show the target again instead of the favorites; whether they were
+    /// shown.
+    pub(super) fn close_favorites(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let shown = self.detail_open && self.favorites_shown();
+        if shown {
+            self.favorites_open = None;
+            cx.notify();
+        }
+        shown
+    }
+
+    /// Whether the draft in the pane shows the favorites.
+    pub fn favorites_shown(&self) -> bool {
+        self.favorites_open.is_some() && self.favorites_open == self.panel_draft
+    }
+
+    /// Give `place` a star, or take it away.
+    pub fn toggle_favorite(&mut self, place: &str, cx: &mut Context<'_, Self>) {
+        if let Err(e) = self.favorites.toggle(place) {
+            self.problem = Some(format!("Couldn't save the favorites: {e}"));
+        }
+        cx.notify();
+    }
+
+    /// The favorite folders.
+    pub fn favorites(&self) -> &[String] {
+        self.favorites.places()
     }
 
     /// Sending needs this PC reachable (the other PC copies from it): say
@@ -1673,6 +1807,7 @@ impl JobsView {
             cx.notify();
             return;
         }
+        self.favorites_open = None;
         self.tile_modes.entry(id).or_default().1 = false;
         self.edit_draft(id, window, cx, move |d| {
             d.send_to = None;
@@ -2041,6 +2176,7 @@ impl JobsView {
                 && let Some(dest) = paths.into_iter().next()
             {
                 let _ = this.update_in(cx, |this, window, cx| {
+                    this.favorites_open = None;
                     this.edit_draft(id, window, cx, |v| {
                         v.set(Field::Dest, dest.to_string_lossy().into_owned());
                     });

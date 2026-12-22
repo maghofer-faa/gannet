@@ -60,16 +60,20 @@ brings the rows back.
 
 **New transfer** adds a draft and sets it up in the lower part: From and To side
 by side, each either this PC or a device, with the `gannet copy` options below
-them. To offers the folders used lately with their free space. The bottom line
+them. The star beside the target makes it a favorite. **Favorites** lists those
+with their free space: a click on one makes it the target, a click on its star
+takes it out of the list. The bottom line
 says how much is copied and whether it fits. **Files & Filters** shows the
 folders as a tree to tick, and leaves files out by type, frame range, size or
 date (days on this PC's clock; `gannet copy` takes UTC), also when the target is
 a device: the other PC is then offered only the rest. Files dragged onto From or
-To go there, and onto the table above, into a new transfer.
+To go there, and onto the table above, into a new transfer; dropped onto a
+favorite shown while dragging, they are copied there at once.
 `gannet-gui --api PATH` talks to an agent on another pipe or socket. Recent senders are offered as shortcuts
 (kept in `%LOCALAPPDATA%\gannet\gui\recent-peers.txt`, or
-`~/.local/state/gannet/gui/` elsewhere). The window's place and size
-are kept in `prefs.txt` in the same folder.
+`~/.local/state/gannet/gui/` elsewhere). In the same folder, `favorites.txt`
+keeps the favorite targets, one path per line, and `prefs.txt` the window's
+place and size.
 
 ## Settings and who may use the agent
 
