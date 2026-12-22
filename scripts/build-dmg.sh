@@ -44,7 +44,7 @@ done
 # The icon, at every size macOS asks for.
 iconset="$work/gannet.iconset"
 mkdir -p "$iconset"
-src="crates/gannet-gui/assets/icon/gannet-256.png"
+src="crates/gannet-gui/assets/icon/gannet-1024.png"
 for s in 16 32 64 128 256 512; do
     sips -z "$s" "$s" "$src" --out "$iconset/icon_${s}x${s}.png" >/dev/null
     d=$((s * 2))

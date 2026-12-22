@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "gannet-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "gannet-api"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gannet-core",
  "gannet-sys",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "gannet-bench"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "clap",
  "compio",
@@ -2450,7 +2450,7 @@ dependencies = [
 
 [[package]]
 name = "gannet-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2461,7 +2461,7 @@ dependencies = [
 
 [[package]]
 name = "gannet-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gannet-sys",
  "postcard",
@@ -2477,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "gannet-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "gannet-api",
  "gannet-cli",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "gannet-sys"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "compio-buf",
  "libc",

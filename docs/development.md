@@ -1,0 +1,61 @@
+# Developing gannet
+
+## Workspace
+
+| Crate | Kind | Purpose |
+| --- | --- | --- |
+| `gannet-core` | lib | Scan, plan, protocol, journal, file lifecycle, transfer engines. No `unsafe`. |
+| `gannet-sys` | lib | All platform and `unsafe` code: aligned buffers, unbuffered I/O, IOCP / io_uring. |
+| `gannet-api` | lib | Local control API (gRPC over named pipe / Unix socket). |
+| `gannet-agent` | bin | Daemon / service; sender and/or receiver. |
+| `gannet-cli` | bin (`gannet`) | Thin client of the local API. |
+| `gannet-gui` | bin | GPUI + GPUI Kit client. |
+| `bench/gannet-bench` | bin | Benchmark harness, compares against robocopy over SMB. |
+
+## Build and test
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+The toolchain is pinned in `rust-toolchain.toml`.
+
+On Linux, `gannet-gui` needs a C toolchain and the window system's
+libraries (the agent and the command line need only the first line's
+compilers). Also install the Vulkan driver for the GPU (Intel, AMD or
+NVIDIA):
+
+```sh
+# Arch, EndeavourOS
+sudo pacman -S --needed base-devel clang fontconfig wayland libxkbcommon-x11 libxcb libx11 openssl zstd vulkan-icd-loader
+# Fedora
+sudo dnf install gcc gcc-c++ clang fontconfig-devel wayland-devel libxkbcommon-x11-devel libxcb-devel libX11-devel openssl-devel libzstd-devel vulkan-loader mesa-vulkan-drivers
+# Debian, Ubuntu
+sudo apt install gcc g++ clang libfontconfig-dev libwayland-dev libxkbcommon-x11-dev libx11-xcb-dev libssl-dev libzstd-dev libvulkan1 mesa-vulkan-drivers
+```
+
+To get one AppImage with the window, the agent and `gannet` (x86_64), run
+`scripts/build-appimage.sh` in a checkout. It builds the latest main
+(`--branch NAME`, `--pr N` or `--here` for others) and puts
+`gannet-x86_64.AppImage` in `~/gannet-appimage`. Opening it starts the agent
+if none is running; `./gannet-x86_64.AppImage gannet jobs` runs the command
+line.
+
+To try the newest work on Windows, `scripts\try-latest.ps1 [-Pr N | -Branch NAME] [-MyAgent]`
+builds it from GitHub into `%USERPROFILE%\gannet-test\latest` and opens the window on a test agent
+(or, with `-MyAgent`, on the agent you normally run).
+
+## Release
+
+Set `version` in `Cargo.toml`, merge, then push a version tag from main:
+`git tag v0.3.0 && git push origin v0.3.0`. The Release workflow builds the
+downloads and publishes them. `scripts/build-dmg.sh` builds the macOS disk
+image on a Mac.
+
+## Icon
+
+The icon files are in `crates/gannet-gui/assets/icon`: `gannet.ico` for the
+Windows program, window and installer, `gannet-64.png` for the title bar,
+`gannet-256.png` for the AppImage and `gannet-1024.png` for the macOS app.
