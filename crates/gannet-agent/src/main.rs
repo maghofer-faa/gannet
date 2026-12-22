@@ -27,7 +27,7 @@ struct Cli {
 #[derive(Debug, clap::Subcommand)]
 enum Cmd {
     /// Run as a Windows service: install, uninstall, start, stop, status.
-    /// (On Linux, use the systemd unit; see the README.)
+    /// (On Linux, use the systemd unit; see docs/guide.md.)
     #[command(subcommand)]
     Service(service_cmd::ServiceCmd),
 }

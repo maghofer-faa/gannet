@@ -12,7 +12,7 @@
 # (target/appimage-src), so the checkout you work in is left alone, and keeps
 # the build cache in this checkout's target folder.
 #
-# Needs: git, a Rust toolchain (rustup), the build packages from the README
+# Needs: git, a Rust toolchain (rustup), the build packages from docs/development.md
 # (Arch/EndeavourOS: base-devel clang fontconfig wayland libxkbcommon-x11
 # libxcb libx11 openssl zstd vulkan-icd-loader), and curl the first time, to
 # fetch appimagetool (skipped when appimagetool is installed).
