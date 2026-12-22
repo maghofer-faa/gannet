@@ -945,11 +945,6 @@ impl JobsView {
                 )
             })
             .children(choices.into_iter().map(|(ix, (d, why))| {
-                let key_color = if d.fingerprint.is_empty() {
-                    d.address.clone()
-                } else {
-                    d.fingerprint.clone()
-                };
                 let choice = d.clone();
                 h_flex()
                     .id(SharedString::from(format!("{key}-pick-{id}-{ix}")))
@@ -967,7 +962,7 @@ impl JobsView {
                             }))
                     })
                     .when(why.is_some(), |this| this.opacity(0.5))
-                    .child(device_dot(&key_color))
+                    .child(crate::ui::online_dot(true, cx))
                     .child(
                         div()
                             .flex_none()
@@ -1180,12 +1175,6 @@ impl JobsView {
             .map(|(d, _)| d)
             .find(|d| d.address == peer);
         let name = choice.as_ref().map_or(peer.clone(), |d| d.name.clone());
-        // The colour it had in the list.
-        let dot = choice
-            .as_ref()
-            .map(|d| d.fingerprint.clone())
-            .filter(|f| !f.is_empty())
-            .unwrap_or_else(|| peer.clone());
         let exports = choice.map(|d| d.exports).unwrap_or_default();
         let export = values.get(Field::Export).trim().to_owned();
         let sub = values
@@ -1195,7 +1184,7 @@ impl JobsView {
             .to_owned();
         let device_line = h_flex()
             .gap_1p5()
-            .child(device_dot(&dot))
+            .child(crate::ui::online_dot(true, cx))
             .child(div().flex_1().text_sm().truncate().child(name))
             .child(
                 Button::new(("from-other", id))
@@ -1380,11 +1369,7 @@ impl JobsView {
                     .child(
                         h_flex()
                             .gap_1p5()
-                            .child(device_dot(if target.fingerprint.is_empty() {
-                                &target.address
-                            } else {
-                                &target.fingerprint
-                            }))
+                            .child(crate::ui::online_dot(true, cx))
                             .child(
                                 div()
                                     .text_base()
@@ -2091,15 +2076,6 @@ impl JobsView {
             self.starting = None;
         }
     }
-}
-
-/// A small dot in the color of the device with `key`.
-fn device_dot(key: &str) -> impl IntoElement + use<> {
-    div()
-        .flex_none()
-        .size_2()
-        .rounded_full()
-        .bg(crate::palette::device(key))
 }
 
 /// When a finished card ended, at the right of its line.

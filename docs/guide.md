@@ -100,7 +100,7 @@ directory; keep it, or the PC becomes a new device to the others). Its
 fingerprint gives the PC a two-word name such as "Wise Cherry" plus a short
 code, the same on every PC that sees it. `name = "Scanner room"` in
 settings.toml (or **Rename** in Devices & Exports) shows another name
-instead; the two words stay underneath.
+instead; the two words stay beside it.
 
 Agents find each other on the LAN with DNS-SD over mDNS (`_gannet._tcp`,
 UDP 5353): an agent always looks, and announces itself while it listens.
@@ -110,7 +110,7 @@ elsewhere and remembers it (`devices.toml` in the state directory).
 
 In the window, the **Devices & Exports** tab shows this PC's name, the folders
 it shares, the PCs nearby, and a
-**Visible on the network** switch: on, the agent listens (on `listen`, or
+**Visible on the network** box: on, the agent listens (on `listen`, or
 0.0.0.0:7700) and announces itself; off, it stops listening and keeps the
 address (`visible = false` in settings.toml). Both apply at once, as does a
 changed listen address; copies already running carry on. Each PC nearby
@@ -126,9 +126,9 @@ show the same six-digit code, made from both keys, and the other PC's user
 checks it and runs `gannet trust accept`. Each keeps the other in
 `trusted.toml`; `gannet trust` lists them and pending requests, and
 `gannet trust remove NAME` stops trusting one at once. In the window, a
-PC nearby has **Trust…**, and a request to pair shows as a card with the
+PC nearby has **Trust…**, and a request to pair shows above the PCs with the
 code, **Accept** and **Decline**. What a trusted PC sends lands in the
-receive folder without asking; `gannet trust ask NAME` (or the PC's menu) makes this PC ask again for that one, and
+receive folder without asking; `gannet trust ask NAME` (or **Accept from it** in the PC's row) makes this PC ask again for that one, and
 `ask_receive_folder` asks for everyone. **Copy from…** opens a new
 transfer browsing that PC's exports, and Devices & Exports sets who may see each
 of yours. Every export has an
