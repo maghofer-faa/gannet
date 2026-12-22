@@ -177,7 +177,12 @@ impl TableDelegate for Transfers {
             })
             .on_click(move |event, window, cx| {
                 let modifiers = event.modifiers();
-                let _ = view.update(cx, |v, cx| v.row_clicked(id, modifiers, window, cx));
+                let view = view.clone();
+                // After the table, which selects this place: the rows may
+                // have moved by the time the view looks.
+                window.defer(cx, move |window, cx| {
+                    let _ = view.update(cx, |v, cx| v.row_clicked(id, modifiers, window, cx));
+                });
             })
     }
 

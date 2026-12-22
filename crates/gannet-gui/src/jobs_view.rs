@@ -729,12 +729,15 @@ impl JobsView {
     /// What was done in the table.
     fn table_event(
         &mut self,
-        _: &Entity<TableState<table::Transfers>>,
+        table: &Entity<TableState<table::Transfers>>,
         event: &TableEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
         match event {
+            // The rows changed since: this place is another job's now. The
+            // table was told where the selected one is.
+            TableEvent::SelectRow(ix) if table.read(cx).selected_row() != Some(*ix) => {}
             TableEvent::SelectRow(ix) => {
                 let id = self.cards.get(*ix).map(|c| c.row.id);
                 if let Some(id) = id.filter(|id| self.selected_id != Some(*id)) {
@@ -751,8 +754,9 @@ impl JobsView {
             }
             // Two quick Ctrl clicks are not a double click.
             TableEvent::DoubleClickedRow(_) if self.several_selected() => {}
-            TableEvent::DoubleClickedRow(ix) => {
-                if let Some(id) = self.cards.get(*ix).map(|c| c.row.id) {
+            // The click has selected it.
+            TableEvent::DoubleClickedRow(_) => {
+                if let Some(id) = self.selected_id {
                     self.open_detail(id, window, cx);
                 }
             }

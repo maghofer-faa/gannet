@@ -2181,6 +2181,8 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
     })
     .unwrap();
     settle(cx);
+    // The pane shows the row that came first, whichever that was.
+    click(cx, handle, &format!("job-row-{}", (1u64 << 59) + 5));
     click(cx, handle, "offer-accept-5");
     wait_until(cx, "the accept", |cx| {
         cx.read(|cx| remote.read(cx).offers().is_empty())
@@ -2204,6 +2206,52 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
     });
     assert_eq!(*agent.unsent.lock().unwrap(), ["t0k3n"]);
     assert!(cx.read(|cx| remote.read(cx).notice().is_none()));
+}
+
+/// The rows can change between a click on one and the table's word of it,
+/// which names the row by its place: the job clicked is the one selected.
+#[gpui_kit::test]
+async fn a_click_keeps_its_job_when_the_rows_change(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "moved", RecentPeers::default()).await;
+    wait_until(cx, "all rows", |cx| {
+        cx.read(|cx| view.read(cx).row_ids().len() == 5)
+    });
+    settle(cx);
+    let clicked = cx.read(|cx| view.read(cx).row_ids())[2];
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(SharedString::from(format!("job-row-{clicked}")), cx);
+        // Fewer rows, before the table's events are out.
+        view.update(cx, |v, cx| {
+            v.set_filter(gannet_gui::model::JobFilter::Active, window, cx)
+        });
+    })
+    .unwrap();
+    settle(cx);
+    cx.read(|cx| {
+        let v = view.read(cx);
+        assert_ne!(v.row_ids().get(2), Some(&clicked), "it moved");
+        assert_eq!(v.selected(), Some(clicked));
+    });
+}
+
+/// The same when the agent's news is there before the click, but not yet in
+/// the window.
+#[gpui_kit::test]
+async fn a_click_keeps_its_job_when_news_is_waiting(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "news", RecentPeers::default()).await;
+    let rows = |cx: &mut TestAppContext| cx.read(|cx| view.read(cx).row_ids());
+    wait_until(cx, "all rows", |cx| rows(cx).len() == 5);
+    settle(cx);
+    // The row below job 1, which goes to the end of the list.
+    let before = rows(cx);
+    assert_eq!(before[3], 1);
+    agent.cancelled.lock().unwrap().push(1);
+    std::thread::sleep(Duration::from_millis(2500));
+    click(cx, handle, &format!("job-row-{}", before[4]));
+    wait_until(cx, "the news", |cx| rows(cx)[4] == 1);
+    settle(cx);
+    assert_eq!(cx.read(|cx| view.read(cx).selected()), Some(before[4]));
 }
 
 /// The filter strip counts each kind of job and shows only the chosen
