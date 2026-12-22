@@ -19,6 +19,9 @@ pub const DEFAULT_SIZE: (f32, f32) = (1100., 700.);
 /// The smallest window at which every sheet still shows its main action.
 pub const MIN_SIZE: (f32, f32) = (820., 480.);
 
+/// Deleted transfers remembered: more than the agent lists.
+const REMOVED_KEPT: usize = 500;
+
 /// Where the window was, in screen coordinates.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct WindowPlace {
@@ -48,6 +51,10 @@ pub struct Prefs {
     /// Clear finished was pressed at this time (Unix seconds): finished
     /// copies that ended before it are left out of the list.
     pub cleared_before: Option<u64>,
+    /// Transfers that were deleted from the list one by one or with Clear
+    /// all, by what tells them apart (no spaces), the latest last. The
+    /// agent still has them.
+    pub removed: Vec<String>,
     /// The accent color chosen in Settings.
     pub accent: crate::palette::Accent,
     /// The options new drafts start with (Save as default).
@@ -105,6 +112,9 @@ impl Prefs {
                 "maximized" => prefs.maximized = value == "true",
                 "agent_service" => prefs.agent_service = Some(value.to_owned()),
                 "cleared_before" => prefs.cleared_before = value.parse().ok(),
+                "removed" => {
+                    prefs.removed = value.split_whitespace().map(str::to_owned).collect();
+                }
                 "accent" => {
                     prefs.accent = crate::palette::Accent::named(value).unwrap_or_default();
                 }
@@ -141,6 +151,9 @@ impl Prefs {
         if let Some(at) = self.cleared_before {
             text += &format!("cleared_before = {at}\n");
         }
+        if !self.removed.is_empty() {
+            text += &format!("removed = {}\n", self.removed.join(" "));
+        }
         if self.accent != Default::default() {
             text += &format!("accent = {}\n", self.accent.name());
         }
@@ -164,6 +177,14 @@ impl Prefs {
             text += &format!("update_begun = {version}\n");
         }
         text
+    }
+
+    /// Leave these transfers out of the list from now on.
+    pub fn remove_rows(&mut self, keys: &[String]) {
+        self.removed.retain(|k| !keys.contains(k));
+        self.removed.extend_from_slice(keys);
+        let old = self.removed.len().saturating_sub(REMOVED_KEPT);
+        self.removed.drain(..old);
     }
 
     /// Keep the preferences on disk; best effort.
@@ -235,6 +256,7 @@ mod tests {
             maximized: true,
             agent_service: Some("gannet-agent".into()),
             cleared_before: Some(1_797_000_000),
+            removed: vec!["j1797000000-00ff".into(), "sabc".into()],
             accent: crate::palette::Accent::Violet,
             defaults: Some(crate::copy_form::Defaults {
                 verify: true,

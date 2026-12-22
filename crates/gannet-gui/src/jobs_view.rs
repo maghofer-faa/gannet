@@ -10,6 +10,7 @@ use std::time::Duration;
 
 mod cards;
 mod pane;
+mod selection;
 mod table;
 
 use gpui_kit::component::{
@@ -74,6 +75,10 @@ actions!(
         PastePath,
         /// Start the draft in hand.
         StartDraft,
+        /// Take the selected rows out of the list.
+        DeleteSelected,
+        /// Select every row shown.
+        SelectAll,
     ]
 );
 
@@ -158,6 +163,19 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", SelectPrevious, Some(KEY_CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", OpenSelected, Some(KEY_CONTEXT)),
+        KeyBinding::new("delete", DeleteSelected, Some(KEY_CONTEXT)),
+        // The key a Mac's keyboard calls delete.
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("backspace", DeleteSelected, Some(KEY_CONTEXT)),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-a"
+            } else {
+                "ctrl-a"
+            },
+            SelectAll,
+            Some(KEY_CONTEXT),
+        ),
         KeyBinding::new(
             if cfg!(target_os = "macos") {
                 "cmd-v"
@@ -184,6 +202,8 @@ pub struct JobsView {
     link: AgentLink,
     /// The rows, one per job or draft, as filtered.
     cards: std::rc::Rc<[cards::Card]>,
+    /// The rows the filter leaves out.
+    filtered_out: Vec<cards::Card>,
     /// The table that shows them.
     table: Entity<TableState<table::Transfers>>,
     /// The table's selection is being cleared by the window, not by Escape.
@@ -216,8 +236,10 @@ pub struct JobsView {
     filter: JobFilter,
     filter_counts: [usize; 4],
     summary: Option<String>,
-    /// Finished rows that Clear finished would take away.
+    /// Finished rows that Clear finished would take away, and any that
+    /// Clear all would.
     clearable: bool,
+    deletable: bool,
     /// Files from another program are being dragged over the window.
     files_over: bool,
     /// The window stays above all others (the title bar's pin).
@@ -228,6 +250,10 @@ pub struct JobsView {
     added_title_bar: gpui_kit::Pixels,
     /// The selected row, which the toolbar and the pane are about.
     selected_id: Option<u64>,
+    /// All selected rows, it included, while there are several.
+    marked: std::collections::BTreeSet<u64>,
+    /// The row a Shift click selects from.
+    anchor: Option<u64>,
     /// It as last listed, whatever the filter leaves out.
     shown: Option<cards::Card>,
     /// It has been in the list, at this place: once it is gone, the row
@@ -452,6 +478,8 @@ impl JobsView {
                 .col_selectable(false)
                 .col_movable(false)
                 .sortable(false)
+                // Those clicks select several rows, which the window does.
+                .select_on_modifier_click(false)
         });
         let table_events = cx.subscribe_in(&table, window, Self::table_event);
         // Shortcuts work from the start, before anything was clicked.
@@ -460,6 +488,7 @@ impl JobsView {
         let mut view = Self {
             link,
             cards: std::rc::Rc::new([]),
+            filtered_out: Vec::new(),
             table,
             clearing: false,
             columns_set: false,
@@ -482,9 +511,12 @@ impl JobsView {
             filter_counts: [0; 4],
             summary: None,
             clearable: false,
+            deletable: false,
             files_over: false,
             pinned: false,
             selected_id: None,
+            marked: Default::default(),
+            anchor: None,
             shown: None,
             selected_at: None,
             local_ended: Vec::new(),
@@ -609,8 +641,16 @@ impl JobsView {
         self.select(id, window, cx);
     }
 
-    /// Select transfer `id`; the pane shows it if it is open.
+    /// Select transfer `id` alone; the pane shows it if it is open.
     pub fn select(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.marked.clear();
+        self.anchor = Some(id);
+        self.select_current(id, window, cx);
+    }
+
+    /// Make `id` the row the pane and the keyboard are about, whatever else
+    /// is selected.
+    fn select_current(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.selected_id != Some(id) {
             self.selected_id = Some(id);
             self.selected_at = None;
@@ -694,10 +734,15 @@ impl JobsView {
                 }
             }
             TableEvent::RightClickedRow(Some(ix)) => {
-                if let Some(id) = self.cards.get(*ix).map(|c| c.row.id) {
-                    self.select(id, window, cx);
+                match self.cards.get(*ix).map(|c| c.row.id) {
+                    // Its menu is for all that are selected.
+                    Some(id) if self.marked.contains(&id) => self.select_current(id, window, cx),
+                    Some(id) => self.select(id, window, cx),
+                    None => {}
                 }
             }
+            // Two quick Ctrl clicks are not a double click.
+            TableEvent::DoubleClickedRow(_) if self.several_selected() => {}
             TableEvent::DoubleClickedRow(ix) => {
                 if let Some(id) = self.cards.get(*ix).map(|c| c.row.id) {
                     self.open_detail(id, window, cx);
@@ -708,6 +753,7 @@ impl JobsView {
             TableEvent::ClearSelection if self.detail_open => self.close_detail(window, cx),
             TableEvent::ClearSelection => {
                 self.selected_id = None;
+                self.marked.clear();
                 self.show_selected(window, cx);
             }
             TableEvent::ColumnWidthsChanged(widths) => {
@@ -750,13 +796,8 @@ impl JobsView {
         else {
             return;
         };
-        if let Some(d) = &card.sent {
-            let cancel = crate::agent_link::DropCommand::Cancel(d.token.clone());
-            drop(self.link.drop_command(cancel));
-        } else if let Some(o) = &card.outbound {
-            self.link.stop_outbound(o.id);
-        } else if card.row.status == RowStatus::Waiting {
-            self.link.cancel(id);
+        if card.job.is_none() || card.row.status == RowStatus::Waiting {
+            self.stop(card);
         } else {
             pane::confirm_cancel(self.link.clone(), id, card.name(), window, cx);
         }
@@ -856,21 +897,19 @@ impl JobsView {
     /// Remove draft `id` (never started). A notice offers to undo it, unless
     /// nothing had been set.
     pub fn delete_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if let Some(draft) = self.forget_draft(id, window, cx)
-            && draft.has_content()
-        {
-            self.offer_undo(draft, window, cx);
-        }
+        self.delete_rows(vec![id], window, cx);
     }
 
-    /// Take draft `id` out of the list without a word: it was sent, or is
-    /// about to be told as deleted.
-    fn forget_draft(
-        &mut self,
-        id: u64,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<crate::drafts::Draft> {
+    /// Take draft `id` out of the list without a word: it was sent.
+    fn forget_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.take_draft(id, cx);
+        self.seen_revision = None;
+        self.refresh(cx);
+        self.keep_selection(window, cx);
+    }
+
+    /// Take draft `id` out of the drafts, with what the form holds of it.
+    fn take_draft(&mut self, id: u64, cx: &mut Context<'_, Self>) -> Option<crate::drafts::Draft> {
         if self.panel_draft == Some(id) {
             let values = self.new_copy.read(cx).values().clone();
             self.drafts.set(id, &values);
@@ -878,56 +917,7 @@ impl JobsView {
         }
         let gone = self.drafts.get(id).cloned();
         self.drafts.remove(id);
-        self.seen_revision = None;
-        self.refresh(cx);
-        self.keep_selection(window, cx);
         gone
-    }
-
-    /// "Deleted reel_301 · Undo".
-    fn offer_undo(
-        &mut self,
-        draft: crate::drafts::Draft,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        use gpui_kit::component::WindowExt as _;
-        use gpui_kit::component::notification::Notification;
-        let name = crate::drafts::row(&draft).source;
-        let weak = cx.entity().downgrade();
-        let values = draft.values;
-        window.push_notification(
-            Notification::info(format!("Deleted {name}"))
-                .id::<DraftDeleted>()
-                .action(move |_, _, _| {
-                    let (weak, values) = (weak.clone(), values.clone());
-                    Button::new("undo-delete")
-                        .small()
-                        .outline()
-                        .label("Undo")
-                        .on_click(move |_, window, cx| {
-                            let values = values.clone();
-                            let _ = weak.update(cx, |this, cx| {
-                                this.restore_draft(values, window, cx);
-                            });
-                            window.remove_notification::<DraftDeleted>(cx);
-                        })
-                })
-                // Goes by itself: it lies over the table.
-                .autohide(true),
-            cx,
-        );
-    }
-
-    /// Bring a deleted draft back.
-    pub fn restore_draft(
-        &mut self,
-        values: FormValues,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let id = self.drafts.add(values);
-        self.select(id, window, cx);
     }
 
     /// The drafts, newest first.
@@ -1131,6 +1121,11 @@ impl JobsView {
         self.select(self.cards[ix].row.id, window, cx);
     }
 
+    /// Every row, those the filter leaves out last.
+    fn every_card(&self) -> impl Iterator<Item = &cards::Card> {
+        self.cards.iter().chain(&self.filtered_out)
+    }
+
     /// The rows shown, in order.
     pub fn row_ids(&self) -> Vec<u64> {
         self.cards.iter().map(|c| c.row.id).collect()
@@ -1198,10 +1193,13 @@ impl JobsView {
             self.detail
                 .update(cx, |d, cx| d.update(job, cancelling, cx));
         }
-        self.track_local(&snapshot);
-        // Rows Clear finished took away stay away; the rest are counted for
-        // each filter, and the chosen one decides what shows.
-        let cleared = prefs::current(cx).cleared_before.unwrap_or(0);
+        // Rows that were deleted or that Clear finished took away stay away;
+        // the rest are counted for each filter, and the chosen one decides
+        // what shows.
+        let kept = prefs::current(cx);
+        let cleared = kept.cleared_before.unwrap_or(0);
+        let removed: std::collections::HashSet<String> = kept.removed.into_iter().collect();
+        self.track_local(&snapshot, &removed);
         // Offers waiting for an answer first, then drafts, what this PC sent
         // and what other PCs copy from it (newest first), then the jobs.
         let now = std::time::SystemTime::now()
@@ -1280,6 +1278,16 @@ impl JobsView {
             }
         };
         rows.retain(|r| !(clears(r.status) && ended_at(r.id).is_some_and(|at| at <= cleared)));
+        if !removed.is_empty() {
+            // One that was stopped is listed until it has ended.
+            rows.retain(|r| {
+                let key = match extra.get(&r.id) {
+                    Some(card) => selection::key_of(card),
+                    None => snapshot.jobs.get(&r.id).map(selection::job_key),
+                };
+                selection::is_active(r.status) || !key.is_some_and(|k| removed.contains(&k))
+            });
+        }
         // What needs a decision first, then copies not finished, then what is
         // being set up, then what has ended, the latest first.
         let rank = |r: &JobRow| match extra.get(&r.id) {
@@ -1325,11 +1333,18 @@ impl JobsView {
             .iter()
             .find(|c| Some(c.row.id) == self.selected_id)
             .cloned();
+        self.deletable = all.iter().any(selection::can_delete);
         let filter = self.filter;
-        self.cards = all
-            .into_iter()
-            .filter(|c| filter.keeps(c.row.status))
-            .collect();
+        let (listed, filtered_out): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|c| filter.keeps(c.row.status));
+        self.cards = listed.into();
+        self.filtered_out = filtered_out;
+        // Only what is seen is selected.
+        self.marked
+            .retain(|id| self.cards.iter().any(|c| c.row.id == *id));
+        if self.marked.len() < 2 {
+            self.marked.clear();
+        }
         let at = self
             .cards
             .iter()
@@ -1338,9 +1353,10 @@ impl JobsView {
             self.selected_at = at.or(self.selected_at).or(Some(0));
         }
         let rows = self.cards.clone();
+        let marked = self.marked.clone();
         let clearing = &mut self.clearing;
         self.table.update(cx, |t, cx| {
-            t.delegate_mut().set_rows(rows);
+            t.delegate_mut().set_rows(rows, marked);
             match at {
                 Some(ix) if t.selected_row() != Some(ix) => {
                     // Selecting a row forgets that its menu is opening.
@@ -1652,13 +1668,20 @@ impl JobsView {
 
     /// Follow the copies on this PC; when the last running or waiting one
     /// ends, prepare one notice for all that ended meanwhile.
-    fn track_local(&mut self, snapshot: &crate::model::Snapshot) {
+    fn track_local(
+        &mut self,
+        snapshot: &crate::model::Snapshot,
+        removed: &std::collections::HashSet<String>,
+    ) {
         let local = || snapshot.jobs.values().filter(|j| j.from == "local");
         let active: std::collections::BTreeSet<u64> =
             local().filter(|j| is_running(j)).map(|j| j.id).collect();
         for id in self.local_active.difference(&active) {
-            // Gone from the list (resumed as a new job): not an end.
-            if let Some(job) = snapshot.jobs.get(id) {
+            // Gone from the list (resumed as a new job, or deleted here):
+            // not an end.
+            if let Some(job) = snapshot.jobs.get(id)
+                && !removed.contains(&selection::job_key(job))
+            {
                 self.local_ended.push(job.clone());
             }
         }
@@ -1750,7 +1773,9 @@ impl JobsView {
     fn render_toolbar(&self, window: &Window, cx: &Context<'_, Self>) -> impl IntoElement {
         let narrow = crate::ui::content_size(window).width < window.rem_size() * NARROW_REMS;
         let connected = self.connection == Connection::Connected;
-        let card = self.shown.as_ref().filter(|_| connected);
+        // They are about one row.
+        let one = connected && !self.several_selected();
+        let card = self.shown.as_ref().filter(|_| one);
         let id = card.map_or(0, |c| c.row.id);
         let status = card.map(|c| c.row.status);
         // A command for the selected row: always in its place, so that it
@@ -1855,6 +1880,14 @@ impl JobsView {
                         .tooltip("Take done and cancelled transfers out of the list")
                         .disabled(!self.clearable)
                         .on_click(cx.listener(|this, _, _, cx| this.clear_finished(cx))),
+                )
+                .child(
+                    Button::new("clear-all")
+                        .small()
+                        .label("Clear all")
+                        .tooltip("Take every transfer out of the list; the files stay")
+                        .disabled(!self.deletable)
+                        .on_click(cx.listener(|this, _, window, cx| this.clear_all(window, cx))),
                 )
             })
     }
@@ -2315,6 +2348,7 @@ impl Render for JobsView {
                 if this.detail_open {
                     this.close_detail(window, cx);
                 } else if this.selected_id.take().is_some() {
+                    this.marked.clear();
                     this.show_selected(window, cx);
                 } else {
                     cx.propagate();
@@ -2325,6 +2359,12 @@ impl Render for JobsView {
             }))
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
                 this.select_step(1, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DeleteSelected, window, cx| {
+                this.delete_selected(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+                this.select_all(window, cx);
             }))
             .on_action(cx.listener(|this, _: &PastePath, window, cx| {
                 // A path copied from Explorer or Finder: the target of the
@@ -2343,6 +2383,10 @@ impl Render for JobsView {
                 }
             }))
             .on_action(cx.listener(|this, _: &StartDraft, window, cx| {
+                // Which of them would be a guess.
+                if this.several_selected() {
+                    return;
+                }
                 let draft = this
                     .panel_draft
                     .or(this.selected_id.filter(|id| crate::drafts::is_draft(*id)));
@@ -2444,9 +2488,6 @@ const SAVE_PLACE_AFTER: Duration = Duration::from_millis(500);
 
 /// Identifies the "copies finished" notice, so a new one replaces it.
 struct CopiesFinished;
-
-/// The notice that offers to undo deleting a draft.
-struct DraftDeleted;
 
 /// What the end-of-copies notice says about `ended`, and whether all went
 /// well.
