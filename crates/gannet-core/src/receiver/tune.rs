@@ -76,6 +76,12 @@ impl Tuner {
         self.current
     }
 
+    /// Start over with `n` streams (at most the maximum), as if the job
+    /// began with them.
+    pub fn restart_at(&mut self, n: usize) {
+        *self = Self::new(n, self.max);
+    }
+
     /// The caller could not open a stream it was told to add (or one was
     /// lost): accept the lower count and hold there.
     pub fn set_actual(&mut self, n: usize) {

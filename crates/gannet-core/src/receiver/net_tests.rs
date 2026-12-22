@@ -565,6 +565,39 @@ fn local_write_failure_fails_that_file_and_others_still_arrive() {
     e.assert_mirrored();
 }
 
+/// A folder where a file should go ends the job with an error; it must not
+/// leave the streams waiting (the job then never ended).
+#[test]
+fn an_error_at_the_destination_ends_the_job() {
+    // Found while listing (skip-identical looks at what is there), or only
+    // when the finished file gets its name (overwrite).
+    for on_conflict in [ConflictPolicy::SkipIdentical, ConflictPolicy::Overwrite] {
+        let set = dpx_set(60);
+        // Slow listing: the error comes while files are still listed.
+        let e = env_with(&as_refs(&set), std::time::Duration::from_millis(5));
+        fs::create_dir_all(join_rel(&e.dst, "reel0/f_0000.dpx/in_the_way")).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let cfg = ReceiveConfig {
+                on_conflict,
+                ..Default::default()
+            };
+            let r = receive(
+                &e.remote(),
+                &mut MemJournal::default(),
+                &mut StdFs::new(&e.dst),
+                &DirectSink::new(&e.dst, 8192),
+                &cfg,
+            );
+            let _ = tx.send(r);
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(20))
+            .expect("the job never ended");
+        assert!(matches!(r, Err(Error::Io(_))), "{r:?}");
+    }
+}
+
 /// Sender that opens a job with one file and then never sends any data.
 fn stalling_sender() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -643,6 +676,8 @@ fn silent_sender_times_out_instead_of_hanging() {
         ..Default::default()
     };
     let (r, took) = stalled_receive(&cfg);
+    // Worth trying again: a dropped link looks just like this.
+    assert!(matches!(r, Err(Error::ConnectionLost(_))), "{r:?}");
     let err = r.unwrap_err().to_string();
     assert!(err.contains("files left"), "{err}");
     assert!(err.contains("MTU"), "stall hint missing: {err}");
@@ -709,6 +744,52 @@ fn automatic_streams_add_and_retire_without_losing_files() {
     assert_eq!(report.verified, 300, "{:?}", report.failed);
     assert!(report.failed.is_empty());
     assert_eq!(progress.streams.load(Ordering::Relaxed), 0);
+    e.assert_mirrored();
+}
+
+/// Most streams an automatic copy of `e` had at once, sampled while it ran.
+fn most_streams(e: &Env) -> u64 {
+    let progress = Arc::new(Progress::default());
+    let cfg = ReceiveConfig {
+        window: 20_000,
+        progress: Some(Arc::clone(&progress)),
+        ..Default::default()
+    };
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let sampler = s.spawn(|| {
+            let mut most = 0;
+            while !done.load(Ordering::Relaxed) {
+                most = most.max(progress.streams.load(Ordering::Relaxed));
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            most
+        });
+        let r = receive(
+            &e.remote(),
+            &mut MemJournal::default(),
+            &mut StdFs::new(&e.dst),
+            &DirectSink::new(&e.dst, 8192),
+            &cfg,
+        );
+        done.store(true, Ordering::Relaxed);
+        assert!(r.unwrap().failed.is_empty());
+        sampler.join().unwrap()
+    })
+}
+
+#[test]
+fn automatic_streams_start_with_two_and_with_more_for_small_files() {
+    // Too short for the tuner to change anything (its window is 5 s).
+    let e = env(&[
+        ("a.mov", 9_000_000),
+        ("b.mov", 9_000_000),
+        ("c.mov", 9_000_000),
+    ]);
+    assert_eq!(most_streams(&e), 2);
+    let set: Vec<_> = (0..400).map(|i| (format!("s/{i}.txt"), 3000)).collect();
+    let e = env(&as_refs(&set));
+    assert_eq!(most_streams(&e), SMALL_FILE_STREAMS as u64);
     e.assert_mirrored();
 }
 
@@ -1406,7 +1487,9 @@ fn a_dropped_link_keeps_the_checkpointed_part_for_the_next_run() {
             &cfg,
         )
     };
+    // The link was closed, not reset: that counts as lost too.
     let err = run(&mut j, &remote).unwrap_err();
+    assert!(matches!(err, Error::ConnectionLost(_)), "{err:?}");
     assert!(err.to_string().contains("resume"), "{err}");
     let at = j.records().unwrap()[0].resume_at;
     assert!(at >= 65_536, "a checkpoint was recorded: {at}");

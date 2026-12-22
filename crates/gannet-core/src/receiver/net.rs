@@ -327,14 +327,63 @@ enum Event {
     /// The first `offset` bytes of the file's `.partial` are durable.
     Checkpoint { local: FileId, offset: u64 },
     /// A worker finished (queue empty or stream lost).
-    WorkerDone { error: Option<String> },
+    WorkerDone { error: Option<Stop> },
     /// More of the manifest arrived.
     Batch(Vec<ManifestEntry>),
     /// The manifest is complete; its stream can now fetch files too.
     ManifestEnd { conn: Box<Conn>, skipped: u64 },
     /// The manifest stream failed; files already listed are still fetched.
-    ManifestFailed(String),
+    ManifestFailed(Stop),
 }
+
+/// Why a stream stopped early.
+#[derive(Debug, Clone, Default)]
+struct Stop {
+    why: String,
+    /// The connection could not be made, broke or went silent (rather than
+    /// a refusal or a local failure).
+    lost: bool,
+}
+
+impl From<String> for Stop {
+    fn from(why: String) -> Self {
+        Self { why, lost: false }
+    }
+}
+
+impl From<&str> for Stop {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
+impl From<Error> for Stop {
+    fn from(e: Error) -> Self {
+        Self {
+            why: e.to_string(),
+            lost: matches!(e, Error::ConnectionLost(_)),
+        }
+    }
+}
+
+impl Stop {
+    /// The error of a job that ended because of this.
+    fn into_error(self, why: String) -> Error {
+        if self.lost {
+            Error::ConnectionLost(why)
+        } else {
+            Error::Network(why)
+        }
+    }
+}
+
+/// Streams an automatic job starts with when its files are small: they wait
+/// for answers and for the disk, not for the link (5000 files of 24 KB over
+/// Wi-Fi: 26 s with 1 stream, 9 s with 8). The tuner drops them again where
+/// they do not help.
+const SMALL_FILE_STREAMS: usize = 8;
+/// Files are small below this average size.
+const SMALL_FILE: u64 = 1 << 20;
 
 /// Most finished files committed in one group.
 const COMMIT_GROUP: usize = 256;
@@ -517,7 +566,13 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
     let listing = AtomicBool::new(true);
     let mut manifest_error = None;
     let (tx, rx) = mpsc::channel::<Event>();
-    let mut last_error = None;
+    let mut last_error = None::<Stop>;
+    // Whether any stream was lost to the connection: what the others say
+    // afterwards (such as a restarted sender not knowing the job) is only a
+    // consequence.
+    let mut lost = false;
+    // Whether a stream ended because nothing was left to fetch.
+    let mut ended_well = false;
     let done = AtomicBool::new(false);
     let pool = StreamCount::default();
     let sockets = Mutex::new(Vec::<TcpStream>::new());
@@ -553,6 +608,14 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         });
         // Stops the watcher however this closure exits (journal errors too).
         let _stop_watcher = SetOnDrop(done);
+        // An error here (the journal, the destination) must not leave the
+        // streams waiting for a listing nobody reads any more.
+        let mut abandon = Abandon {
+            listing,
+            queue,
+            sockets,
+            armed: true,
+        };
         // Read the manifest on the first stream while the others fetch.
         {
             let tx = tx.clone();
@@ -586,10 +649,18 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
             match Conn::attach(remote.addr, job, cfg, sockets, progress) {
                 Ok(c) => start(c, &mut workers),
                 // Fewer streams is not fatal.
-                Err(e) => last_error = Some(e.to_string()),
+                Err(e) => {
+                    let e = Stop::from(e);
+                    lost |= e.lost;
+                    last_error = Some(e);
+                }
             }
         }
-        tuner.set_actual(workers);
+        // The manifest stream counts: it fetches too once the listing ends.
+        tuner.set_actual(workers + 1);
+        // The first files to fetch, until there are enough to tell whether
+        // they are small: how many, and their bytes.
+        let mut sample = auto.then_some((0u64, 0u64));
         let mut window_start = Instant::now();
         let mut window_bytes = progress.bytes_done.load(Ordering::Relaxed);
         // An event read while gathering a commit group, handled next.
@@ -610,7 +681,9 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                     Action::Add => match Conn::attach(remote.addr, job, cfg, sockets, progress) {
                         Ok(c) => start(c, &mut workers),
                         Err(e) => {
-                            last_error = Some(e.to_string());
+                            let e = Stop::from(e);
+                            lost |= e.lost;
+                            last_error = Some(e);
                             tuner.set_actual(pool.running.load(Ordering::Relaxed));
                         }
                     },
@@ -719,9 +792,30 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                 }
                 Event::WorkerDone { error } => {
                     workers -= 1;
-                    if error.is_some() {
-                        last_error = error;
+                    ended_well |= error.is_none();
+                    if let Some(e) = error {
+                        lost |= e.lost;
+                        last_error = Some(e);
                         tuner.set_actual(pool.running.load(Ordering::Relaxed));
+                    }
+                    // A stream that breaks off gives its files back. If the
+                    // others ran out of work and ended just before that, one
+                    // more stream fetches them.
+                    if workers == 0
+                        && ended_well
+                        && !listing.load(Ordering::Relaxed)
+                        && !progress.is_cancelled()
+                        && !lock(queue).is_empty()
+                    {
+                        ended_well = false;
+                        match Conn::attach(remote.addr, job, cfg, sockets, progress) {
+                            Ok(c) => start(c, &mut workers),
+                            Err(e) => {
+                                let e = Stop::from(e);
+                                lost |= e.lost;
+                                last_error = Some(e);
+                            }
+                        }
                     }
                 }
                 Event::Batch(mut entries) => {
@@ -765,7 +859,35 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                     Progress::add(&progress.bytes_done, total - pending);
                     Progress::add(&progress.bytes_skipped, total - pending);
                     report.skipped += skipped;
+                    if let Some((files, bytes)) = &mut sample {
+                        *files += work.len() as u64;
+                        *bytes += pending;
+                    }
                     lock(queue).extend(work);
+                    if let Some((files, bytes)) = sample
+                        && files >= 2 * SMALL_FILE_STREAMS as u64
+                    {
+                        sample = None;
+                        let want = SMALL_FILE_STREAMS.min(cfg.max_streams.max(1));
+                        if bytes / files < SMALL_FILE && tuner.streams() < want {
+                            tuner.restart_at(want);
+                            // One is the manifest stream, as above.
+                            while workers + 1 < want && !progress.is_cancelled() {
+                                match Conn::attach(remote.addr, job, cfg, sockets, progress) {
+                                    Ok(c) => start(c, &mut workers),
+                                    Err(e) => {
+                                        let e = Stop::from(e);
+                                        lost |= e.lost;
+                                        last_error = Some(e);
+                                        tuner.set_actual(workers + 1);
+                                        break;
+                                    }
+                                }
+                            }
+                            window_start = Instant::now();
+                            window_bytes = progress.bytes_done.load(Ordering::Relaxed);
+                        }
+                    }
                 }
                 Event::ManifestEnd { mut conn, skipped } => {
                     report.sender_skipped = skipped;
@@ -786,6 +908,7 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         if let Some(mut c) = hash_conn {
             let _ = c.send(&Msg::Bye);
         }
+        abandon.armed = false;
         Ok(())
     })?;
 
@@ -794,16 +917,21 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         return Err(Error::Cancelled);
     }
     if let Some(e) = manifest_error {
-        return Err(Error::Network(format!(
+        let why = format!(
             "the file list from the sender broke off; files listed so far were \
-             copied, resume to continue: {e}"
-        )));
+             copied, resume to continue: {}",
+            e.why
+        );
+        return Err(e.into_error(why));
     }
     if left > 0 {
-        return Err(Error::Network(format!(
+        let mut last = last_error.unwrap_or_default();
+        last.lost |= lost;
+        let why = format!(
             "all streams lost with {left} files left (resume to continue): {}",
-            last_error.unwrap_or_default()
-        )));
+            last.why
+        );
+        return Err(last.into_error(why));
     }
     Ok(report)
 }
@@ -827,14 +955,17 @@ fn read_manifest(mut conn: Conn, tx: &mpsc::Sender<Event>) {
                             }
                         }
                         Ok(other) => {
-                            let _ = tx.send(Event::ManifestFailed(format!(
-                                "expected ManifestMeta for {} entries, got {other:?}",
-                                entries.len()
-                            )));
+                            let _ = tx.send(Event::ManifestFailed(
+                                format!(
+                                    "expected ManifestMeta for {} entries, got {other:?}",
+                                    entries.len()
+                                )
+                                .into(),
+                            ));
                             return;
                         }
                         Err(e) => {
-                            let _ = tx.send(Event::ManifestFailed(e.to_string()));
+                            let _ = tx.send(Event::ManifestFailed(e.into()));
                             return;
                         }
                     }
@@ -849,17 +980,17 @@ fn read_manifest(mut conn: Conn, tx: &mpsc::Sender<Event>) {
                 }
             }
             Ok(Msg::Error { msg, .. }) => {
-                let _ = tx.send(Event::ManifestFailed(format!("sender: {msg}")));
+                let _ = tx.send(Event::ManifestFailed(format!("sender: {msg}").into()));
                 return;
             }
             Ok(other) => {
-                let _ = tx.send(Event::ManifestFailed(format!(
-                    "expected ManifestBatch, got {other:?}"
-                )));
+                let _ = tx.send(Event::ManifestFailed(
+                    format!("expected ManifestBatch, got {other:?}").into(),
+                ));
                 return;
             }
             Err(e) => {
-                let _ = tx.send(Event::ManifestFailed(e.to_string()));
+                let _ = tx.send(Event::ManifestFailed(e.into()));
                 return;
             }
         }
@@ -892,6 +1023,27 @@ impl StreamCount {
             {
                 Ok(_) => return true,
                 Err(now) => r = now,
+            }
+        }
+    }
+}
+
+/// Stops the streams when dropped while armed: nothing more is listed or
+/// queued, and reads in progress end.
+struct Abandon<'a> {
+    listing: &'a AtomicBool,
+    queue: &'a Mutex<VecDeque<Work>>,
+    sockets: &'a Mutex<Vec<TcpStream>>,
+    armed: bool,
+}
+
+impl Drop for Abandon<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.listing.store(false, Ordering::Relaxed);
+            lock(self.queue).clear();
+            for sock in lock(self.sockets).iter() {
+                let _ = sock.shutdown(std::net::Shutdown::Both);
             }
         }
     }
@@ -1151,7 +1303,12 @@ impl Conn {
                 }
                 _ => "",
             };
-            Error::Network(format!("cannot connect to {addr}: {e}{hint}"))
+            let why = format!("cannot connect to {addr}: {e}{hint}");
+            if is_lost(e.kind()) {
+                Error::ConnectionLost(why)
+            } else {
+                Error::Network(why)
+            }
         })?;
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(cfg.idle_timeout.max(Duration::from_millis(1))))?;
@@ -1248,7 +1405,7 @@ impl Conn {
         match self
             .fr
             .read(&mut self.stream)
-            .map_err(|e| Error::Network(describe_read_error(&e, idle, got_data)))?
+            .map_err(|e| read_error(&e, idle, got_data))?
         {
             Frame::Control(m) => Ok(m),
             Frame::Data(..) => Err(Error::Network("unexpected data frame".into())),
@@ -1288,8 +1445,54 @@ fn describe_read_error(e: &ProtoError, idle: Duration, got_data: bool) -> String
     e.to_string()
 }
 
+/// A failed read as an [`Error`], with the text of [`describe_read_error`].
+fn read_error(e: &ProtoError, idle: Duration, got_data: bool) -> Error {
+    let why = describe_read_error(e, idle, got_data);
+    if connection_lost(e) {
+        Error::ConnectionLost(why)
+    } else {
+        Error::Network(why)
+    }
+}
+
 fn net(e: ProtoError) -> Error {
-    Error::Network(e.to_string())
+    if connection_lost(&e) {
+        Error::ConnectionLost(e.to_string())
+    } else {
+        Error::Network(e.to_string())
+    }
+}
+
+/// Whether `e` means the connection went away, by its kind: the text
+/// differs between systems and says "failed to fill whole buffer" when the
+/// other PC just closes.
+fn connection_lost(e: &ProtoError) -> bool {
+    match e {
+        ProtoError::Closed => true,
+        ProtoError::Io(io) => is_lost(io.kind()),
+        _ => false,
+    }
+}
+
+/// Whether an I/O error of this kind on a socket means the other PC cannot
+/// be reached or the connection broke. A read that timed out is
+/// `WouldBlock` on Linux and `TimedOut` on Windows.
+fn is_lost(kind: std::io::ErrorKind) -> bool {
+    use std::io::ErrorKind as K;
+    matches!(
+        kind,
+        K::ConnectionRefused
+            | K::ConnectionReset
+            | K::ConnectionAborted
+            | K::NotConnected
+            | K::BrokenPipe
+            | K::UnexpectedEof
+            | K::TimedOut
+            | K::WouldBlock
+            | K::HostUnreachable
+            | K::NetworkUnreachable
+            | K::NetworkDown
+    )
 }
 
 /// Files requested ahead on each stream, so the sender goes straight from
@@ -1361,7 +1564,10 @@ fn worker<P: PartialSink>(
     }
     progress.streams.fetch_sub(1, Ordering::Relaxed);
     // The writer may have failed after the network side finished.
-    let error = error.or_else(|| broken.into_inner().unwrap_or_else(|p| p.into_inner()));
+    let error = error.or_else(|| {
+        let broken = broken.into_inner().unwrap_or_else(|p| p.into_inner());
+        broken.map(Stop::from)
+    });
     let _ = tx.send(Event::WorkerDone { error });
 }
 
@@ -1391,13 +1597,13 @@ struct NetLoop<'a> {
 
 impl NetLoop<'_> {
     /// Returns the reason the stream stopped early, if it did.
-    fn run(&mut self, queue: &Mutex<VecDeque<Work>>) -> Option<String> {
+    fn run(&mut self, queue: &Mutex<VecDeque<Work>>) -> Option<Stop> {
         let mut req = 0u64;
         // Credit the sender holds and has not used. Data arrives in order,
         // so this is exact even when a file is refused halfway.
         let mut outstanding = self.window;
         if let Err(e) = self.conn.send(&Msg::Credit { bytes: self.window }) {
-            return self.abort(e.to_string());
+            return self.abort(e);
         }
         let mut got = 0u64;
         loop {
@@ -1426,7 +1632,7 @@ impl NetLoop<'_> {
                 };
                 self.inflight.push_back((req, work));
                 if let Err(e) = self.conn.send(&read) {
-                    return self.abort(e.to_string());
+                    return self.abort(e);
                 }
             }
             let Some((front_req, front)) = self.inflight.front() else {
@@ -1444,7 +1650,7 @@ impl NetLoop<'_> {
             let (front_req, remote, size) = (*front_req, front.remote, front.entry.size);
             if !self.active {
                 if self.wtx.send(WriteCmd::Open(front.clone())).is_err() {
-                    return self.abort("writer stopped".into());
+                    return self.abort("writer stopped");
                 }
                 self.progress
                     .set_current(self.stream, Some(&front.entry.rel_path));
@@ -1463,7 +1669,7 @@ impl NetLoop<'_> {
                     let n = d.len() as u64;
                     if n > size - got || n > outstanding {
                         // A sender must never exceed the file size or its credit.
-                        return self.abort("sender exceeded size or credit".into());
+                        return self.abort("sender exceeded size or credit");
                     }
                     // Hand the payload buffer itself to the writer.
                     let buf = self
@@ -1471,14 +1677,14 @@ impl NetLoop<'_> {
                         .fr
                         .take_buf(self.pool.try_recv().unwrap_or_default());
                     if self.wtx.send(WriteCmd::Data(buf)).is_err() {
-                        return self.abort("writer stopped".into());
+                        return self.abort("writer stopped");
                     }
                     got += n;
                     outstanding -= n;
                     self.conn.got_data = true;
                     Progress::add(&self.progress.bytes_done, n);
                     if self.progress.is_cancelled() {
-                        return self.abort("cancelled".into());
+                        return self.abort("cancelled");
                     }
                     if let Some(why) = self.broken() {
                         return self.abort(why);
@@ -1487,7 +1693,7 @@ impl NetLoop<'_> {
                     if outstanding < self.window / 2 {
                         let more = self.window - outstanding;
                         if let Err(e) = self.conn.send(&Msg::Credit { bytes: more }) {
-                            return self.abort(e.to_string());
+                            return self.abort(e);
                         }
                         outstanding = self.window;
                     }
@@ -1496,7 +1702,7 @@ impl NetLoop<'_> {
                 Ok(Frame::Control(Msg::Hashing { req: r })) if r == front_req => {}
                 Ok(Frame::Control(Msg::FileEnd { req: r, hash })) if r == front_req => {
                     let Some(hash) = hash else {
-                        return self.abort("whole-file read ended without hash".into());
+                        return self.abort("whole-file read ended without hash");
                     };
                     self.finish_front(WriteCmd::End(Digest(hash)));
                 }
@@ -1515,7 +1721,7 @@ impl NetLoop<'_> {
                     return self.abort(format!("unexpected message {other:?}"));
                 }
                 Err(e) => {
-                    return self.abort(describe_read_error(&e, self.conn.idle, self.conn.got_data));
+                    return self.abort(read_error(&e, self.conn.idle, self.conn.got_data));
                 }
             }
         }
@@ -1538,7 +1744,7 @@ impl NetLoop<'_> {
     }
 
     /// Give every requested file back to the queue and stop the stream.
-    fn abort(&mut self, why: String) -> Option<String> {
+    fn abort(&mut self, why: impl Into<Stop>) -> Option<Stop> {
         let mut first = true;
         for (_, work) in self.inflight.drain(..) {
             if first && self.active {
@@ -1551,7 +1757,7 @@ impl NetLoop<'_> {
         }
         self.active = false;
         self.progress.set_current(self.stream, None);
-        Some(self.broken().unwrap_or(why))
+        Some(self.broken().map_or_else(|| why.into(), Stop::from))
     }
 }
 

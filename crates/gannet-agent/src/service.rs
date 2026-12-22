@@ -434,33 +434,6 @@ struct Retry {
     tries: u32,
 }
 
-/// Whether a copy failed because the other PC could not be reached or the
-/// connection broke (worth trying again), by its error.
-pub fn is_connection_lost(error: &str) -> bool {
-    let e = error.to_ascii_lowercase();
-    [
-        "connection refused",
-        "connection reset",
-        "connection aborted",
-        "forcibly closed",
-        "timed out",
-        "unreachable",
-        "broken pipe",
-        "unexpected end of file",
-        "unexpectedeof",
-        "os error 10054",
-        "os error 10060",
-        "os error 10061",
-        "os error 10065",
-        "no route to host",
-        "network is down",
-        "could not reach",
-        "cannot reach",
-    ]
-    .iter()
-    .any(|p| e.contains(p))
-}
-
 #[derive(Debug)]
 struct Job {
     id: u64,
@@ -507,7 +480,12 @@ impl std::fmt::Debug for Launch {
 #[derive(Debug, Clone)]
 enum Outcome {
     Done(ReceiveReport),
-    Failed(String),
+    Failed {
+        why: String,
+        /// The other PC could not be reached or the connection to it was
+        /// lost, so trying again later can help.
+        lost: bool,
+    },
     Cancelled,
     /// Stopped by Pause; Resume continues it. Never resumed by itself.
     Paused,
@@ -519,7 +497,7 @@ impl Outcome {
     /// is done, and names the files that failed.)
     fn failure(&self) -> Option<String> {
         match self {
-            Outcome::Failed(why) => Some(why.clone()),
+            Outcome::Failed { why, .. } => Some(why.clone()),
             Outcome::Done(r) => nothing_delivered(r),
             Outcome::Cancelled | Outcome::Paused => None,
         }
@@ -594,7 +572,7 @@ impl Job {
                     ),
                 );
             }
-            Outcome::Failed(e) => self.note("error", format!("Failed: {e}")),
+            Outcome::Failed { why, .. } => self.note("error", format!("Failed: {why}")),
             Outcome::Cancelled => self.note("warn", "Cancelled"),
             Outcome::Paused => self.note("info", "Paused"),
         }
@@ -684,9 +662,9 @@ impl Job {
                     s.not_moved = files(m.left);
                 }
             }
-            Some(Outcome::Failed(e)) => {
+            Some(Outcome::Failed { why, .. }) => {
                 s.state = JobState::Failed as i32;
-                s.error = e;
+                s.error = why;
             }
             Some(Outcome::Cancelled) => s.state = JobState::Cancelled as i32,
             Some(Outcome::Paused) => s.state = JobState::Paused as i32,
@@ -792,9 +770,9 @@ impl Job {
                     })
                     .collect();
             }
-            Outcome::Failed(e) => {
+            Outcome::Failed { why, .. } => {
                 r.state = "failed";
-                r.error = e.clone();
+                r.error = why.clone();
             }
             Outcome::Cancelled => r.state = "cancelled",
             Outcome::Paused => r.state = "paused",
@@ -1765,7 +1743,7 @@ impl AgentService {
                 !given_up.contains(&j.id)
                     && !j.from.is_empty()
                     && j.request.auto_resume != Some(false)
-                    && matches!(&*lock(&j.outcome), Some(Outcome::Failed(e)) if is_connection_lost(e))
+                    && matches!(&*lock(&j.outcome), Some(Outcome::Failed { lost: true, .. }))
             })
             .map(|j| j.id)
             .collect();
@@ -3080,14 +3058,15 @@ fn run_job(
     filter: Filter,
     decisions_path: &Path,
 ) -> Outcome {
-    let run = || -> Result<ReceiveReport, String> {
-        let addr = resolve(from)?;
+    let run = || -> Result<ReceiveReport, (String, bool)> {
+        let local = |why: String| (why, false);
+        let addr = resolve(from).map_err(local)?;
         std::fs::create_dir_all(dest)
-            .map_err(|e| format!("cannot create {}: {e}", dest.display()))?;
+            .map_err(|e| local(format!("cannot create {}: {e}", dest.display())))?;
         if let Some(dir) = journal_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
+            std::fs::create_dir_all(dir).map_err(|e| local(format!("state dir: {e}")))?;
         }
-        let mut journal = SqliteJournal::open(journal_path).map_err(|e| e.to_string())?;
+        let mut journal = SqliteJournal::open(journal_path).map_err(|e| local(e.to_string()))?;
         let remote = Remote {
             addr,
             root,
@@ -3146,15 +3125,15 @@ fn run_job(
             &DirectSink::new(dest, WRITE_BLOCK),
             &cfg,
         )
-        .map_err(|e| match e {
-            gannet_core::Error::Cancelled => "cancelled".to_string(),
-            e => e.to_string(),
+        .map_err(|e| {
+            let lost = matches!(e, gannet_core::Error::ConnectionLost(_));
+            (e.to_string(), lost)
         })
     };
     match run() {
         Ok(report) => Outcome::Done(report),
         Err(_) if job.progress.is_cancelled() => Outcome::Cancelled,
-        Err(e) => Outcome::Failed(e),
+        Err((why, lost)) => Outcome::Failed { why, lost },
     }
 }
 
