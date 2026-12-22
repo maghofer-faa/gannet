@@ -60,7 +60,7 @@ says how much is copied and whether it fits. **Files & Filters** shows the
 folders as a tree to tick, and leaves files out by type, frame range, size or
 date (days on this PC's clock; `gannet copy` takes UTC), also when the target is
 a device: the other PC is then offered only the rest. Files dragged onto From or
-To go there.
+To go there, and onto the table above, into a new transfer.
 `gannet-gui --api PATH` talks to an agent on another pipe or socket. Recent senders are offered as shortcuts
 (kept in `%LOCALAPPDATA%\gannet\gui\recent-peers.txt`, or
 `~/.local/state/gannet/gui/` elsewhere). The window's place and size

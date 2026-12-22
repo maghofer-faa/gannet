@@ -1,6 +1,6 @@
 //! A job's detail, in a pane beside the list opened by clicking its row:
 //! what needs a decision, the files that need attention, what the job did,
-//! Cancel and the report.
+//! Cancel.
 //!
 //! Primary task: after a copy, see whether anything needs attention and
 //! settle it, so what needs action comes first: conflicts with their
@@ -17,7 +17,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use gannet_api::v1::{ConflictPolicy, JobReport, JobState, JobStatus};
+use gannet_api::v1::{ConflictPolicy, JobState, JobStatus};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
     alert::Alert,
@@ -93,15 +93,6 @@ impl EventEmitter<DetailEvent> for JobDetail {}
 
 /// Most entries listed per section; the rest are counted.
 const LIST_MAX: usize = 200;
-
-/// The job report, fetched on request.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Report {
-    Hidden,
-    Loading,
-    Shown(JobReport),
-    Failed(String),
-}
 
 /// Files fetched per page.
 const FILES_PAGE: u32 = 500;
@@ -185,9 +176,6 @@ pub struct JobDetail {
     /// Resume was pressed and the agent has not answered yet.
     resuming: bool,
     resume_error: Option<String>,
-    report: Report,
-    /// The report was put on the clipboard (until another job shows).
-    report_copied: bool,
     files: FileList,
 }
 
@@ -215,8 +203,6 @@ impl JobDetail {
             tab: PanelTab::Files,
             chosen_tab: PanelTab::Files,
             resume_error: None,
-            report: Report::Hidden,
-            report_copied: false,
             files: FileList::default(),
         }
     }
@@ -335,14 +321,6 @@ impl JobDetail {
         &self.selected
     }
 
-    /// The report, once fetched.
-    pub fn report(&self) -> Option<&JobReport> {
-        match &self.report {
-            Report::Shown(r) => Some(r),
-            _ => None,
-        }
-    }
-
     /// Stop showing a job.
     pub fn clear(&mut self, cx: &mut Context<'_, Self>) {
         self.id = None;
@@ -350,8 +328,6 @@ impl JobDetail {
         self.selected.clear();
         self.resolve_error = None;
         self.resume_error = None;
-        self.report = Report::Hidden;
-        self.report_copied = false;
         self.files = FileList::default();
         cx.notify();
     }
@@ -362,8 +338,6 @@ impl JobDetail {
             self.selected.clear();
             self.resolve_error = None;
             self.resume_error = None;
-            self.report = Report::Hidden;
-            self.report_copied = false;
             self.files = FileList::default();
         }
         self.id = Some(id);
@@ -470,57 +444,6 @@ impl JobDetail {
         .detach();
     }
 
-    fn load_report(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.fetch_report(false, window, cx);
-    }
-
-    /// Put the job's report (JSON) on the clipboard.
-    fn copy_report(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if let Report::Shown(r) = &self.report {
-            cx.write_to_clipboard(ClipboardItem::new_string(r.json.clone()));
-            self.report_copied = true;
-            cx.notify();
-            return;
-        }
-        self.fetch_report(true, window, cx);
-    }
-
-    fn fetch_report(&mut self, copy: bool, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(id) = self.id else { return };
-        let before = std::mem::replace(&mut self.report, Report::Loading);
-        if copy && matches!(before, Report::Hidden) {
-            self.report = Report::Hidden;
-        }
-        cx.notify();
-        let answer = self.link.report(id);
-        cx.spawn_in(window, async move |this, cx| {
-            let result = answer
-                .await
-                .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
-            let _ = this.update(cx, |this, cx| {
-                if this.id == Some(id) && copy {
-                    match result {
-                        Ok(r) => {
-                            cx.write_to_clipboard(ClipboardItem::new_string(r.json));
-                            this.report_copied = true;
-                        }
-                        Err(e) => {
-                            this.report = Report::Failed(format!("Couldn't copy the report: {e}"));
-                        }
-                    }
-                    cx.notify();
-                } else if this.id == Some(id) {
-                    this.report = match result {
-                        Ok(r) => Report::Shown(r),
-                        Err(e) => Report::Failed(format!("Couldn't load the report: {e}")),
-                    };
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-
     fn render_files(
         &self,
         id: &'static str,
@@ -533,6 +456,7 @@ impl JobDetail {
         }
         let theme = cx.theme();
         let more = rows.len().saturating_sub(LIST_MAX);
+        let job = self.id.unwrap_or_default();
         Some(
             section(id, format!("{title} ({})", rows.len()), cx)
                 .children(rows.into_iter().take(LIST_MAX).map(|(path, why)| {
@@ -551,7 +475,7 @@ impl JobDetail {
                             )
                         })
                 }))
-                .when(more > 0, |this| this.child(more_line(more, cx)))
+                .when(more > 0, |this| this.child(more_line(more, job, cx)))
                 .into_any_element(),
         )
     }
@@ -681,75 +605,11 @@ impl JobDetail {
                         },
                     )
             }))
-            .when(more > 0, |this| this.child(more_line(more, cx)))
+            .when(more > 0, |this| this.child(more_line(more, job.id, cx)))
             .when_some(self.resolve_error.clone(), |this, e| {
                 this.child(Alert::error("resolve-error", e).small())
             })
             .into_any_element(),
-        )
-    }
-
-    fn render_report(&self, job: &JobStatus, cx: &Context<'_, Self>) -> Option<AnyElement> {
-        if is_running(job) || job.report_path.is_empty() {
-            return None;
-        }
-        let theme = cx.theme();
-        let path = job.report_path.clone();
-        let buttons = h_flex()
-            .gap_2()
-            .when(!matches!(self.report, Report::Shown(_)), |this| {
-                this.child(
-                    Button::new("show-report")
-                        .small()
-                        .outline()
-                        .label("Show report")
-                        .loading(self.report == Report::Loading)
-                        .on_click(cx.listener(|this, _, window, cx| this.load_report(window, cx))),
-                )
-            })
-            .child(
-                Button::new("copy-report")
-                    .small()
-                    .ghost()
-                    .label(if self.report_copied {
-                        "Copied"
-                    } else {
-                        "Copy report"
-                    })
-                    .tooltip("The report as JSON, for a ticket or an email")
-                    .on_click(cx.listener(|this, _, window, cx| this.copy_report(window, cx))),
-            )
-            .child(
-                Button::new("reveal-report")
-                    .small()
-                    .ghost()
-                    .label("Show in folder")
-                    .tooltip(path.clone())
-                    .on_click(move |_, _, cx| cx.reveal_path(std::path::Path::new(&path))),
-            );
-        let shown = match &self.report {
-            Report::Shown(r) => Some(
-                div()
-                    .p_2()
-                    .bg(theme.muted)
-                    .text_xs()
-                    .font_family(theme.mono_font_family.clone())
-                    .whitespace_normal()
-                    .child(r.json.clone())
-                    .into_any_element(),
-            ),
-            Report::Failed(e) => Some(
-                Alert::error("report-error", e.clone())
-                    .small()
-                    .into_any_element(),
-            ),
-            Report::Hidden | Report::Loading => None,
-        };
-        Some(
-            section("report", "Report".into(), cx)
-                .child(buttons)
-                .children(shown)
-                .into_any_element(),
         )
     }
 }
@@ -1181,12 +1041,12 @@ fn section(
         .child(div().pb_1().text_color(cx.theme().foreground).child(title))
 }
 
-fn more_line(more: usize, cx: &Context<'_, JobDetail>) -> impl IntoElement {
+fn more_line(more: usize, job: u64, cx: &Context<'_, JobDetail>) -> impl IntoElement {
     div()
         .pt_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(format!("and {more} more; the report lists all"))
+        .child(format!("and {more} more; `gannet report {job}` lists all"))
 }
 
 impl Render for JobDetail {
@@ -1253,8 +1113,7 @@ impl Render for JobDetail {
                         .collect(),
                     cx,
                 ),
-            )
-            .children(self.render_report(&job, cx));
+            );
         let body = match self.tab {
             PanelTab::Status => status_body.into_any_element(),
             PanelTab::Setup => self.render_setup(&job, cx),

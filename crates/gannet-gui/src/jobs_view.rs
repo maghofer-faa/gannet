@@ -833,7 +833,17 @@ impl JobsView {
                 .collect(),
             ..FormValues::default()
         };
+        self.drop_empty_draft(cx);
         self.new_draft(values, window, cx);
+    }
+
+    /// The draft shown, if nothing was set in it, gives way to a new one.
+    fn drop_empty_draft(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(id) = self.panel_draft else { return };
+        self.leave_draft(cx);
+        if self.drafts.get(id).is_some_and(|d| !d.has_content()) {
+            self.drafts.remove(id);
+        }
     }
 
     /// Files dropped onto a recent destination: copied there at once with
@@ -850,6 +860,7 @@ impl JobsView {
         }
         // A draft that starts at once; if the form has a question (or it
         // moves), it stays open as a draft.
+        self.drop_empty_draft(cx);
         self.new_draft(FormValues::default(), window, cx);
         self.new_copy.update(cx, |form, cx| {
             form.copy_now(paths, &dest, window, cx);
@@ -936,42 +947,17 @@ impl JobsView {
         self.detail_open && self.panel_draft.is_some()
     }
 
-    /// While files are dragged and a draft is shown: where they can go,
-    /// over the table so that the tiles stay free.
-    fn render_drop_hint(&self, cx: &Context<'_, Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        div()
-            .id("drop-hint")
-            .test_support()
-            .absolute()
-            .top_3()
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                div()
-                    .px_3()
-                    .py_1p5()
-                    .rounded_lg()
-                    .bg(theme.popover)
-                    .border_1()
-                    .border_color(theme.border)
-                    .shadow_md()
-                    .text_sm()
-                    .child("Drop on Source or Target, or anywhere else for a new transfer"),
-            )
-    }
-
-    /// While files are dragged over the Local tab without a draft: a frame
-    /// that takes them to a new one, and the recent destinations, which
-    /// take them at once.
-    fn render_drop_overlay(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+    /// While files are dragged over the Local tab: a frame that takes them
+    /// to a new draft, and the recent destinations, which take them at once.
+    /// With a draft open it lies over the table only (`beside_draft`), so
+    /// that the draft's tiles stay free.
+    fn render_drop_overlay(&self, beside_draft: bool, cx: &Context<'_, Self>) -> impl IntoElement {
         let theme = cx.theme();
         let dests = self.new_copy.read(cx).recent_destinations();
         let target = |id: SharedString| {
             div()
                 .id(id)
+                .test_support()
                 .rounded_lg()
                 .border_1()
                 .border_color(theme.border)
@@ -991,11 +977,13 @@ impl JobsView {
             .items_center()
             .justify_center()
             .bg(theme.overlay)
+            .when(beside_draft, |this| this.p_2())
             .child(
                 v_flex()
-                    .w(gpui_kit::rems(36.))
-                    .gap_3()
-                    .p_4()
+                    .map(|this| match beside_draft {
+                        true => this.size_full().gap_2().p_2(),
+                        false => this.w(gpui_kit::rems(36.)).gap_3().p_4(),
+                    })
                     .rounded_xl()
                     .bg(theme.popover)
                     .border_1()
@@ -1003,11 +991,19 @@ impl JobsView {
                     .shadow_lg()
                     .child(
                         target("drop-new-copy".into())
-                            .py_8()
+                            .map(|this| match beside_draft {
+                                true => this.flex_1().min_h_0().flex().flex_col().justify_center(),
+                                false => this.py_8(),
+                            })
                             .border_dashed()
                             .border_color(theme.primary)
                             .child(
-                                v_flex()
+                                div()
+                                    .flex()
+                                    .map(|this| match beside_draft {
+                                        true => this.justify_center(),
+                                        false => this.flex_col(),
+                                    })
                                     .items_center()
                                     .gap_1()
                                     .child(Icon::new(IconName::ArrowDown).text_color(theme.primary))
@@ -1015,13 +1011,18 @@ impl JobsView {
                                         div()
                                             .text_base()
                                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child("Drop to copy"),
+                                            .child(match beside_draft {
+                                                true => "Drop for a new transfer",
+                                                false => "Drop to copy",
+                                            }),
                                     )
                                     .child(
-                                        div()
-                                            .text_sm()
-                                            .text_color(theme.muted_foreground)
-                                            .child("Then choose where it goes"),
+                                        div().text_sm().text_color(theme.muted_foreground).child(
+                                            match beside_draft {
+                                                true => "or on From or To below",
+                                                false => "Then choose where it goes",
+                                            },
+                                        ),
                                     ),
                             )
                             .on_drop(cx.listener(
@@ -1033,22 +1034,31 @@ impl JobsView {
                             )),
                     )
                     .when(!dests.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .child("Or drop onto a recent target to copy there now"),
-                        )
+                        this.when(!beside_draft, |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child("Or drop onto a recent target to copy there now"),
+                            )
+                        })
                         .child(h_flex().gap_2().children(
                             dests.into_iter().enumerate().map(|(i, dest)| {
                                 let to = dest.clone();
                                 target(SharedString::from(format!("drop-recent-{i}")))
                                     .flex_1()
                                     .min_w_0()
-                                    .p_3()
+                                    .map(|this| match beside_draft {
+                                        true => this.px_2().py_0p5(),
+                                        false => this.p_3(),
+                                    })
                                     .child(
-                                        v_flex()
-                                            .gap_0p5()
+                                        div()
+                                            .flex()
+                                            .map(|this| match beside_draft {
+                                                true => this.items_center().gap_1p5(),
+                                                false => this.flex_col().gap_0p5(),
+                                            })
                                             .child(
                                                 div()
                                                     .text_xs()
@@ -1909,7 +1919,15 @@ impl JobsView {
             .child(
                 resizable_panel()
                     .size_range(MIN_TABLE..gpui_kit::Pixels::MAX)
-                    .child(table),
+                    .child(
+                        div()
+                            .relative()
+                            .size_full()
+                            .child(table)
+                            .when(self.files_over && self.draft_takes_files(), |this| {
+                                this.child(self.render_drop_overlay(true, cx))
+                            }),
+                    ),
             )
             .child(
                 resizable_panel()
@@ -2453,14 +2471,9 @@ impl Render for JobsView {
                         .when(
                             self.tab == WindowTab::Local
                                 && self.connection == Connection::Connected
-                                && self.files_over,
-                            |this| {
-                                if self.draft_takes_files() {
-                                    this.child(self.render_drop_hint(cx))
-                                } else {
-                                    this.child(self.render_drop_overlay(cx))
-                                }
-                            },
+                                && self.files_over
+                                && !self.draft_takes_files(),
+                            |this| this.child(self.render_drop_overlay(false, cx)),
                         ),
                 ),
             )
