@@ -37,6 +37,7 @@ use gpui_kit::{AnyElement, ClipboardItem};
 use crate::agent_link::AgentLink;
 use crate::agent_update::{self, AgentUpdater, Outcome};
 use crate::copy_form::FormValues;
+use crate::favorites::Favorites;
 use crate::job_detail::{DetailEvent, JobDetail};
 use crate::model::{
     Connection, JobFilter, JobRow, RowStatus, access_denied_help, clears, ended_unix, info_line,
@@ -277,6 +278,9 @@ pub struct JobsView {
     tile_modes: std::collections::HashMap<u64, (bool, bool)>,
     /// The draft whose target path is being typed.
     editing_dest: Option<u64>,
+    /// Target folders with a star, and the draft whose To shows them.
+    favorites: Favorites,
+    favorites_open: Option<u64>,
     /// What each local draft copies, counted by the agent.
     counts: std::collections::HashMap<u64, cards::DraftCount>,
     files_dialog: Option<Entity<crate::files_dialog::FilesDialog>>,
@@ -333,6 +337,7 @@ impl JobsView {
         // kept on disk (tests keep neither, or keep both in a folder of
         // their own).
         let drafts_path = recent.path().map(|p| p.with_file_name("drafts.json"));
+        let favorites = Favorites::load(recent.path().map(|p| p.with_file_name("favorites.txt")));
         let new_copy = cx.new(|cx| NewCopyForm::new(link.clone(), recent, window, cx));
         let detail = cx.new(|_| JobDetail::new(link.clone()));
         let updates = cx.new(|_| Updates::new());
@@ -529,6 +534,8 @@ impl JobsView {
             outbound_seen: Default::default(),
             tile_modes: Default::default(),
             editing_dest: None,
+            favorites,
+            favorites_open: None,
             tile_browse: Default::default(),
             counts: Default::default(),
             files_dialog: None,
@@ -667,6 +674,7 @@ impl JobsView {
         let id = self.selected_id;
         let draft = id.filter(|id| crate::drafts::is_draft(*id));
         if self.panel_draft != draft {
+            self.favorites_open = None;
             self.leave_draft(cx);
             if let Some(values) = draft.and_then(|id| self.drafts.get(id)) {
                 let values = values.values.clone();
@@ -749,7 +757,8 @@ impl JobsView {
                 }
             }
             TableEvent::ClearSelection if std::mem::take(&mut self.clearing) => {}
-            // Escape in the table: the pane first, then the selection.
+            // Escape in the table: the favorites, the pane, the selection.
+            TableEvent::ClearSelection if self.close_favorites(cx) => {}
             TableEvent::ClearSelection if self.detail_open => self.close_detail(window, cx),
             TableEvent::ClearSelection => {
                 self.selected_id = None;
@@ -846,7 +855,7 @@ impl JobsView {
         }
     }
 
-    /// Files dropped onto a recent destination: copied there at once with
+    /// Files dropped onto a favorite: copied there at once with
     /// the form's options; if the form has a question, it opens instead.
     pub fn copy_to(
         &mut self,
@@ -948,12 +957,16 @@ impl JobsView {
     }
 
     /// While files are dragged over the Local tab: a frame that takes them
-    /// to a new draft, and the recent destinations, which take them at once.
+    /// to a new draft, and the favorites, which take them at once.
     /// With a draft open it lies over the table only (`beside_draft`), so
     /// that the draft's tiles stay free.
     fn render_drop_overlay(&self, beside_draft: bool, cx: &Context<'_, Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let dests = self.new_copy.read(cx).recent_destinations();
+        // As many as fit, three in a row.
+        let all = self.favorites.places();
+        let dests = &all[..all.len().min(if beside_draft { 6 } else { 9 })];
+        let more = all.len() - dests.len();
+        let columns = dests.len().clamp(1, 3) as u16;
         let target = |id: SharedString| {
             div()
                 .id(id)
@@ -1039,14 +1052,18 @@ impl JobsView {
                                 div()
                                     .text_xs()
                                     .text_color(theme.muted_foreground)
-                                    .child("Or drop onto a recent target to copy there now"),
+                                    .child(match more {
+                                        0 => "Or drop onto a favorite to copy there now".to_owned(),
+                                        n => format!(
+                                            "Or drop onto a favorite to copy there now ({n} more under To)"
+                                        ),
+                                    }),
                             )
                         })
-                        .child(h_flex().gap_2().children(
-                            dests.into_iter().enumerate().map(|(i, dest)| {
+                        .child(div().grid().grid_cols(columns).gap_2().children(
+                            dests.iter().enumerate().map(|(i, dest)| {
                                 let to = dest.clone();
-                                target(SharedString::from(format!("drop-recent-{i}")))
-                                    .flex_1()
+                                target(SharedString::from(format!("drop-favorite-{i}")))
                                     .min_w_0()
                                     .map(|this| match beside_draft {
                                         true => this.px_2().py_0p5(),
@@ -1069,7 +1086,7 @@ impl JobsView {
                                                 div()
                                                     .text_sm()
                                                     .truncate()
-                                                    .child(crate::model::short_path(&dest)),
+                                                    .child(crate::model::short_path(dest)),
                                             ),
                                     )
                                     .on_drop(cx.listener(
@@ -1413,13 +1430,13 @@ impl JobsView {
                     .filter(|j| is_running(j))
                     .map(|j| j.dest.trim().to_owned()),
             )
-            // The folders offered in the pane.
+            // The favorites, while they are shown.
             .chain(
-                self.new_copy
-                    .read(cx)
-                    .recent_destinations()
-                    .into_iter()
-                    .filter(|_| self.detail_open && self.panel_draft.is_some()),
+                self.favorites
+                    .places()
+                    .iter()
+                    .filter(|_| self.detail_open && self.favorites_shown())
+                    .cloned(),
             )
             .filter(|p| std::path::Path::new(p).is_absolute())
             .collect();
@@ -2363,7 +2380,8 @@ impl Render for JobsView {
                 this.toggle_panel(window, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseDetail, window, cx| {
-                if this.detail_open {
+                if this.close_favorites(cx) {
+                } else if this.detail_open {
                     this.close_detail(window, cx);
                 } else if this.selected_id.take().is_some() {
                     this.marked.clear();

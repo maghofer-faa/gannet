@@ -13,6 +13,7 @@ pub mod agent_update;
 pub mod autostart;
 pub mod copy_form;
 pub mod drafts;
+pub mod favorites;
 pub mod files_dialog;
 pub mod files_tree;
 pub mod job_detail;

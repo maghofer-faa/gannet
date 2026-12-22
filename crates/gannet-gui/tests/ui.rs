@@ -1200,12 +1200,6 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
         ["scanner1:7700"]
     );
 
-    // The next one offers the folder just used, one click away.
-    click(cx, handle, "new-copy");
-    let next = cx.read(|cx| view.read(cx).shown_draft().unwrap());
-    cx.read(|cx| assert_eq!(form.read(cx).values().get(Field::Dest), ""));
-    click(cx, handle, &format!("dest-pick-{next}-0"));
-    cx.read(|cx| assert_eq!(form.read(cx).values().get(Field::Dest), dest));
     let _ = std::fs::remove_dir_all(recent_file.parent().unwrap());
 }
 
@@ -2238,10 +2232,68 @@ async fn the_filter_strip_counts_and_filters_the_jobs(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-/// Files dropped onto a recent destination are copied there at once, with
-/// the form's options; a first run offers New copy… in the empty list.
+/// A star keeps the target; Favorites lists those kept, and one click picks
+/// one and shows the target again. They outlast the window.
 #[gpui_kit::test]
-async fn a_drop_on_a_recent_destination_copies_at_once(cx: &mut TestAppContext) {
+async fn favorites_are_starred_picked_and_removed(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("gannet-gui-favorites-{}", std::process::id()));
+    let recent = RecentPeers::load(Some(dir.join("recent-peers.txt")));
+    let (handle, view, _agent) = open(cx, "favorites", recent).await;
+    let (one, two) = if cfg!(windows) {
+        (r"D:\in", r"Y:\Exchange")
+    } else {
+        ("/in", "/mnt/exchange")
+    };
+    click(cx, handle, "new-copy");
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    let target = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let form = view.read(cx).new_copy_form().read(cx);
+            form.values().get(Field::Dest).to_owned()
+        })
+    };
+    // None yet, and Escape goes back without closing the pane.
+    click(cx, handle, &format!("dest-favorites-{draft}"));
+    cx.read(|cx| assert!(view.read(cx).favorites_shown()));
+    press(cx, handle, "escape");
+    cx.read(|cx| {
+        assert!(!view.read(cx).favorites_shown());
+        assert!(view.read(cx).is_detail_open());
+    });
+    for place in [one, two] {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_target_folder(draft, place.into(), window, cx);
+            });
+        })
+        .unwrap();
+        click(cx, handle, &format!("star-{draft}"));
+    }
+    let kept = || std::fs::read_to_string(dir.join("favorites.txt")).unwrap();
+    assert_eq!(kept(), format!("{one}\n{two}\n"));
+
+    // All stay in the list, whichever is the target; one click picks.
+    click(cx, handle, &format!("dest-favorites-{draft}"));
+    assert!(shown(cx, handle, "favorite-0") && shown(cx, handle, "favorite-1"));
+    click(cx, handle, "favorite-0");
+    assert_eq!(target(cx), one);
+    assert!(!shown(cx, handle, "favorite-0"), "the list closes");
+    click(cx, handle, &format!("dest-favorites-{draft}"));
+    assert!(shown(cx, handle, "favorite-0") && shown(cx, handle, "favorite-1"));
+
+    // The star in the list takes one out, and picks nothing.
+    click(cx, handle, "favorite-star-1");
+    assert_eq!(kept(), format!("{one}\n"));
+    assert!(!shown(cx, handle, "favorite-1"));
+    cx.read(|cx| assert!(view.read(cx).favorites_shown()));
+    assert_eq!(target(cx), one);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Files dropped onto a favorite are copied there at once, with the form's
+/// options; a first run offers New copy… in the empty list.
+#[gpui_kit::test]
+async fn a_drop_on_a_favorite_copies_at_once(cx: &mut TestAppContext) {
     let (handle, view, agent) = open(cx, "dropnow", RecentPeers::default()).await;
     let (a, dest) = if cfg!(windows) {
         (r"C:\scans\reel1", r"D:\in")
