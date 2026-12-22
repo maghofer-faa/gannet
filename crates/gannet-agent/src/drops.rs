@@ -604,7 +604,7 @@ impl Drops {
                         Some((
                             d.token.clone(),
                             DropExport {
-                                path: d.path.clone(),
+                                source: d.path.clone().into(),
                                 filter: crate::service::to_filter(d.filter.clone()).ok()?,
                                 peer: d.peer?,
                                 until: SystemTime::UNIX_EPOCH

@@ -28,7 +28,8 @@ a folder of one (both agents need protocol 6).
 
 A copy on one PC uses the same engine: `gannet copy D:\scans\reel1 E:\take2.mov
 --dest Y:\incoming` copies each file or folder into the destination (a folder
-under its own name), one job each, with the same resume, verify and options.
+under its own name), all as one job, with the same resume, verify and options.
+Only sources with the same name get a job of their own.
 The agent reads the sources through a private sender on 127.0.0.1 that only
 it can open. Copies on one PC to the same destination disk run one after
 another; the others wait as queued. `gannet pause <id>` stops a job (a queued

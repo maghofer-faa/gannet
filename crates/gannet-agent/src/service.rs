@@ -33,6 +33,7 @@ use gannet_core::receiver::{
     DirectSink, MetaOptions, Progress, ReceiveConfig, ReceiveReport, Remote, receive,
 };
 use gannet_core::sender::{Sender, StopListening};
+use gannet_core::sources::{Several, Source};
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::discovery::{self, Announcement, Discovery};
@@ -114,9 +115,77 @@ impl LocalSource {
 
 /// The drop token of a local source: the same path, the same token, so a
 /// resumed copy finds its journal.
-fn local_token(path: &Path) -> String {
+fn local_token(source: &Source) -> String {
     use sha2::{Digest as _, Sha256};
-    hex(&Sha256::digest(path.to_string_lossy().as_bytes())[..16])
+    hex(&Sha256::digest(source_text(source, |p| p.to_string_lossy().into_owned()).as_bytes())[..16])
+}
+
+/// `source` as one text that no other source has: the path, or each name
+/// and path, in the order of the names.
+fn source_text(source: &Source, text: impl Fn(&Path) -> String) -> String {
+    match source {
+        Source::One(path) => text(path),
+        Source::Several(s) => {
+            let mut lines: Vec<String> = s
+                .iter()
+                .map(|(name, path)| format!("{name}\t{}", text(path)))
+                .collect();
+            lines.sort();
+            lines.join("\n")
+        }
+    }
+}
+
+/// What a job of `source` is called in lists: its path, or the first of
+/// several with how many more there are.
+fn source_shown(source: &Source) -> String {
+    match source.paths()[..] {
+        [] => String::new(),
+        [path] => display_path(path),
+        [first, ref more @ ..] => format!("{} +{} more", display_path(first), more.len()),
+    }
+}
+
+/// What a local copy reads: the files and folders `r` names on this PC, or
+/// `None` for a copy from another one.
+fn local_source_of(r: &SubmitJobRequest) -> Result<Option<Source>, Status> {
+    let find = |given: &str| {
+        let given = PathBuf::from(given.trim());
+        if !given.is_absolute() {
+            return Err(Status::invalid_argument(
+                "the source must be an absolute path on the agent's machine",
+            ));
+        }
+        let found = std::fs::canonicalize(&given).map_err(|e| {
+            Status::invalid_argument(format!("cannot read {}: {e}", given.display()))
+        })?;
+        Ok((given, found))
+    };
+    match &r.local_sources[..] {
+        [] if r.local_source.trim().is_empty() => Ok(None),
+        [] => Ok(Some(find(&r.local_source)?.1.into())),
+        _ if !r.local_source.trim().is_empty() => Err(Status::invalid_argument(
+            "give either one source or several, not both",
+        )),
+        several => {
+            let named = several
+                .iter()
+                .map(|given| {
+                    let (given, found) = find(given)?;
+                    let name = given.file_name().ok_or_else(|| {
+                        Status::invalid_argument(format!(
+                            "{} has no name to copy it under",
+                            given.display()
+                        ))
+                    })?;
+                    Ok((name.to_string_lossy().into_owned(), found))
+                })
+                .collect::<Result<Vec<_>, Status>>()?;
+            Several::new(named)
+                .map(|s| Some(Source::Several(s)))
+                .map_err(|e| Status::invalid_argument(e.to_string()))
+        }
+    }
 }
 
 /// Where the sender listens, and how to stop it.
@@ -448,6 +517,8 @@ struct Job {
     /// The destination disk, for a local copy: one copy per disk runs at a
     /// time, the others wait in submission order.
     disk: Option<String>,
+    /// A local copy: what it reads, offered to it by [`LocalSource`].
+    served: Option<Source>,
     /// The run, while the job waits in its disk's queue.
     queued: Mutex<Option<Launch>>,
     /// Pause was asked: the job ends as paused, not cancelled.
@@ -1402,7 +1473,7 @@ impl AgentService {
     /// Validate `r`, register the job and start it on its own thread.
     /// Serve `source` to local jobs; returns where to copy it from, the
     /// drop root and the key to prove.
-    fn serve_local(&self, source: &Path) -> Result<(String, String, Arc<LocalKey>), Status> {
+    fn serve_local(&self, source: &Source) -> Result<(String, String, Arc<LocalKey>), Status> {
         let mut local = lock(&self.inner.local);
         if local.is_none() {
             *local = Some(
@@ -1416,7 +1487,7 @@ impl AgentService {
         let entry = l.drops.entry(token.clone()).or_insert_with(|| {
             (
                 gannet_core::sender::DropExport {
-                    path: source.to_path_buf(),
+                    source: source.clone(),
                     // The copying side filters, to count what is left out.
                     filter: Filter::default(),
                     peer: fp,
@@ -1435,7 +1506,7 @@ impl AgentService {
     }
 
     /// A local job on `source` ended.
-    fn unserve_local(inner: &Inner, source: &Path) {
+    fn unserve_local(inner: &Inner, source: &Source) {
         if let Some(l) = lock(&inner.local).as_mut() {
             let token = local_token(source);
             if let Some(e) = l.drops.get_mut(&token) {
@@ -1451,20 +1522,7 @@ impl AgentService {
     fn start_job(&self, mut r: SubmitJobRequest) -> Result<u64, Status> {
         // A local copy: the source is a path here, read through the
         // private sender.
-        let local_source = if r.local_source.trim().is_empty() {
-            None
-        } else {
-            let source = PathBuf::from(r.local_source.trim());
-            if !source.is_absolute() {
-                return Err(Status::invalid_argument(
-                    "the source must be an absolute path on the agent's machine",
-                ));
-            }
-            let source = std::fs::canonicalize(&source).map_err(|e| {
-                Status::invalid_argument(format!("cannot read {}: {e}", source.display()))
-            })?;
-            Some(source)
-        };
+        let local_source = local_source_of(&r)?;
         if local_source.is_none() && (r.from.is_empty() || r.root.is_empty()) {
             return Err(Status::invalid_argument("from and root are required"));
         }
@@ -1477,24 +1535,30 @@ impl AgentService {
         let request_for_resume = r.clone();
         // A folder lands inside dest under its own name, as Explorer does.
         let mut dest = dest;
-        let mut local_run = None;
+        // What tells the copy apart from others: where it is resumed from.
+        let mut identity = r.root.clone();
         if let Some(source) = &local_source {
-            if source.is_dir()
-                && let Some(name) = source.file_name()
+            // Of several, each has its name in the manifest already.
+            if let Source::One(path) = source
+                && path.is_dir()
+                && let Some(name) = path.file_name()
             {
                 dest = dest.join(name);
             }
             r.from = "local".into();
-            r.root = display_path(source);
+            r.root = source_shown(source);
             r.sub_path = String::new();
             r.dest = dest.display().to_string();
-            local_run = Some(source.clone());
+            identity = source_text(source, display_path);
         }
         let sub = r.sub_path.trim_matches('/').to_string();
         // The request as submitted: Resolve runs it again, and a local
         // copy must not add the folder's name to dest a second time.
         let request = request_for_resume.clone();
-        let filter = to_filter(r.filter.unwrap_or_default()).map_err(Status::invalid_argument)?;
+        let filter = Filter {
+            several: matches!(local_source, Some(Source::Several(_))),
+            ..to_filter(r.filter.unwrap_or_default()).map_err(Status::invalid_argument)?
+        };
         let on_conflict = match ApiConflict::try_from(r.on_conflict) {
             Ok(ApiConflict::Unspecified | ApiConflict::SkipIdentical) => {
                 ConflictPolicy::SkipIdentical
@@ -1505,7 +1569,7 @@ impl AgentService {
             Ok(ApiConflict::Ask) => ConflictPolicy::Ask,
             Err(_) => return Err(Status::invalid_argument("unknown conflict policy")),
         };
-        let key = journal_key(&r.from, &r.root, &sub, &r.dest);
+        let key = journal_key(&r.from, &identity, &sub, &r.dest);
 
         let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
         let job = Arc::new(Job {
@@ -1521,7 +1585,8 @@ impl AgentService {
             started: Mutex::new(Instant::now()),
             started_at: SystemTime::now(),
             progress: Arc::new(Progress::default()),
-            disk: local_run.as_ref().map(|_| disk_of(&dest)),
+            disk: local_source.as_ref().map(|_| disk_of(&dest)),
+            served: local_source.clone(),
             queued: Mutex::new(None),
             pausing: Default::default(),
             moved: Mutex::new(None),
@@ -1569,7 +1634,7 @@ impl AgentService {
         let inner = Arc::clone(&self.inner);
         let mut key = self.signing_key();
         let mut expect = None;
-        if let Some(source) = &local_run {
+        if let Some(source) = &local_source {
             let (addr, drop_root, local_key) = match self.serve_local(source) {
                 Ok(v) => v,
                 Err(e) => {
@@ -1604,7 +1669,7 @@ impl AgentService {
                 filter,
                 &decisions_path,
             );
-            if let Some(source) = &local_run {
+            if let Some(source) = &job.served {
                 AgentService::unserve_local(&inner, source);
             }
             let outcome = match outcome {
@@ -1614,7 +1679,7 @@ impl AgentService {
             job.note_end(&outcome);
             // A move: the originals go once their copies are verified.
             if let (Outcome::Done(report), Some(source), true) =
-                (&outcome, &local_run, job.request.r#move)
+                (&outcome, &job.served, job.request.r#move)
             {
                 let moved = if report.failed.is_empty() && report.flagged.is_empty() {
                     crate::moving::delete_originals(source, &dest, &journal_path)
@@ -1717,8 +1782,8 @@ impl AgentService {
             return false;
         };
         // The run never started: give back what it held, and record it.
-        if let Some(source) = local_source_of(&job.request) {
-            AgentService::unserve_local(&self.inner, &source);
+        if let Some(source) = &job.served {
+            AgentService::unserve_local(&self.inner, source);
         }
         let jobs_dir = self.inner.state_dir.join("jobs");
         let report_path = jobs_dir.join(format!("{}{}", job.key, history::REPORT_SUFFIX));
@@ -1957,14 +2022,6 @@ fn launch_next(inner: &Inner, disk: &str) {
     if let Some(Launch(run)) = run {
         std::thread::spawn(run);
     }
-}
-
-/// The local source path of a local copy's request.
-fn local_source_of(r: &SubmitJobRequest) -> Option<PathBuf> {
-    let s = r.local_source.trim();
-    (!s.is_empty())
-        .then(|| std::fs::canonicalize(s).ok())
-        .flatten()
 }
 
 /// Which disk `dest` is on, as far as can be told: the volume on Windows,
@@ -3085,6 +3142,7 @@ pub(crate) fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
         newer_than: f.newer_than,
         older_than: f.older_than,
         picks: gannet_api::copy::picks_of(f.picks),
+        several: false,
     })
 }
 

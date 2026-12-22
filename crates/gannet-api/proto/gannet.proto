@@ -684,7 +684,11 @@ message SubmitJobRequest {
   // left empty. A folder lands inside `dest` under its own name, a file
   // directly in `dest`.
   string local_source = 14;
-  // With local_source: once the copy is done with no failed or changed
+  // Instead of local_source: several files and folders as one job, each
+  // under its own name in `dest`. No two may have the same name. The
+  // filter's ticks start with that name; its patterns do not.
+  repeated string local_sources = 18;
+  // With a local copy: once it is done with no failed or changed
   // file, delete each original whose copy was verified and committed (and
   // that has not changed since), then the folders left empty. Originals
   // not copied by this job (skipped, kept, filtered) stay.

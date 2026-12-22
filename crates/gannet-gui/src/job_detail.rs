@@ -671,9 +671,21 @@ impl JobDetail {
                         }),
                 )
         };
+        // Several copied together: each on its own line.
+        let several = job.request.as_ref().map(|r| &r.local_sources);
+        let from = match several.filter(|s| !s.is_empty()) {
+            Some(several) => {
+                let mut lines = several[..several.len().min(LIST_MAX)].join("\n");
+                if let Some(more) = several.len().checked_sub(LIST_MAX).filter(|n| *n > 0) {
+                    lines += &format!("\nand {more} more");
+                }
+                lines
+            }
+            None => source_location(job),
+        };
         v_flex()
             .gap_1()
-            .child(row("detail-source", "From", source_location(job), false))
+            .child(row("detail-source", "From", from, false))
             .child(row("detail-dest", "To", job.dest.clone(), true))
     }
 }

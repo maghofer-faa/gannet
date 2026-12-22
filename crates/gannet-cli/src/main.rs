@@ -1026,7 +1026,9 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             let spec = args.spec()?;
             let mut ids = Vec::new();
             for request in spec.requests() {
-                let what = if request.local_source.is_empty() {
+                let what = if !request.local_sources.is_empty() {
+                    request.local_sources.join(", ")
+                } else if request.local_source.is_empty() {
                     spec.src.clone()
                 } else {
                     request.local_source.clone()
@@ -1663,13 +1665,15 @@ mod tests {
             parse(&[]).unwrap().on_conflict,
             ConflictPolicy::SkipIdentical
         );
-        // A local copy: sources instead of --from/--src, one job each.
+        // A local copy: sources instead of --from/--src, one job for
+        // all of them.
         let local =
             gannet_cli::parse_copy(["gannet", "copy", "/a/reel1", "/a/x.mov", "--dest", "/d"])
                 .unwrap();
         let reqs = local.requests();
-        assert_eq!(reqs.len(), 2);
-        assert!(reqs[0].local_source.ends_with("reel1"));
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].local_sources.len(), 2);
+        assert!(reqs[0].local_sources[0].ends_with("reel1"));
         assert!(reqs[0].from.is_empty() && reqs[0].root.is_empty());
         assert!(gannet_cli::parse_copy(["gannet", "copy", "--dest", "/d"]).is_err());
         assert!(

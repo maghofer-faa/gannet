@@ -285,6 +285,37 @@ fn scan_until(
     Ok(issues)
 }
 
+/// Several files and folders in one manifest, each under the name it comes
+/// with. One that cannot be read is an issue, the others are listed.
+pub(crate) fn scan_several<'a>(
+    sources: impl IntoIterator<Item = (&'a str, &'a Path)>,
+    mut emit: impl FnMut(ManifestEntry),
+) -> Vec<ScanIssue> {
+    let mut w = Walker {
+        emit: &mut emit,
+        next_id: 0,
+        seen: HashMap::new(),
+        issues: Vec::new(),
+        stop: None,
+    };
+    for (name, path) in sources {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => w.file(name.to_owned(), &meta),
+            Ok(meta) if meta.is_dir() => w.walk(path, &format!("{name}/")),
+            Ok(_) => w.issues.push(ScanIssue::Skipped {
+                path: name.to_owned(),
+            }),
+            Err(e) => w.issues.push(ScanIssue::Io {
+                path: name.to_owned(),
+                msg: e.to_string(),
+            }),
+        }
+    }
+    let mut issues = w.issues;
+    issues.sort_by(|a, b| issue_path(a).cmp(issue_path(b)));
+    issues
+}
+
 struct Walker<'a> {
     emit: &'a mut dyn FnMut(ManifestEntry),
     next_id: FileId,

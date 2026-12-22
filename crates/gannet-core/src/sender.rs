@@ -45,7 +45,8 @@ use crate::proto::{
     self, ErrorCode, Frame, FrameReader, MAX_CHUNK, Msg, ProtoError, WireEntry, WireMeta,
     write_data, write_msg,
 };
-use crate::scan::{self, join_rel, to_unix_nanos};
+use crate::scan::{join_rel, to_unix_nanos};
+use crate::sources::Source;
 
 /// Sender settings.
 #[derive(Debug, Clone)]
@@ -131,8 +132,8 @@ pub struct Offer {
 /// A drop this PC offers: a one-time export only `peer` may copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DropExport {
-    /// The file or folder.
-    pub path: PathBuf,
+    /// The file or folder, or several.
+    pub source: Source,
     /// What of it is offered: files this leaves out are not named to the
     /// receiver. Paths are those inside the folder.
     pub filter: Filter,
@@ -205,14 +206,23 @@ impl Default for SenderConfig {
     }
 }
 
+/// Where a job's files are.
+#[derive(Debug)]
+enum Base {
+    /// Manifest paths are relative to this folder.
+    Folder(PathBuf),
+    /// They start with the name of one of several sources.
+    Several(Source),
+}
+
 /// One opened job: the tree being scanned. Entries grow while the scan
 /// runs; an entry is added before the batch naming it is sent, so any ID a
 /// receiver can ask for is already here.
 #[derive(Debug)]
 struct Job {
     id: u64,
-    /// Directory the manifest paths are relative to.
-    base: PathBuf,
+    /// Where the files of the manifest are.
+    base: Base,
     entries: RwLock<Vec<ManifestEntry>>,
     /// Read through the OS cache instead of unbuffered.
     buffered: bool,
@@ -283,6 +293,15 @@ impl Job {
             files: entries.len() as u64,
             bytes: entries.iter().map(|e| e.size).sum(),
             skipped: 0,
+        }
+    }
+
+    /// The file a manifest entry names.
+    fn path(&self, entry: &ManifestEntry) -> PathBuf {
+        match &self.base {
+            Base::Folder(base) => join_rel(base, &entry.rel_path),
+            // Always found: the manifest was made from these sources.
+            Base::Several(s) => s.file(&entry.rel_path).unwrap_or_default(),
         }
     }
 
@@ -410,20 +429,29 @@ impl Sender {
     /// The folder or file behind `root` for `peer`, and what of it is
     /// offered: an export it may see, or a drop meant for it. `None` looks
     /// the same as a missing export.
-    fn root_path(&self, root: &str, peer: Option<&Fingerprint>) -> Option<(PathBuf, Filter)> {
+    fn root_source(&self, root: &str, peer: Option<&Fingerprint>) -> Option<(Source, Filter)> {
         if let Some(token) = proto::drop_token(root) {
             let drops = self.drops.read().unwrap_or_else(|p| p.into_inner());
             return drops
                 .get(token)
                 .filter(|d| peer == Some(&d.peer) && std::time::SystemTime::now() < d.until)
-                .map(|d| (d.path.clone(), d.filter.clone()));
+                .map(|d| (d.source.clone(), d.filter.clone()));
         }
         self.exports
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(root)
             .filter(|_| self.admits(root, peer))
-            .map(|path| (path.clone(), Filter::default()))
+            .map(|path| (path.clone().into(), Filter::default()))
+    }
+
+    /// Like [`root_source`](Self::root_source), for looking around in it:
+    /// not for several sources, which only this PC's own copies have.
+    fn root_path(&self, root: &str, peer: Option<&Fingerprint>) -> Option<(PathBuf, Filter)> {
+        match self.root_source(root, peer)? {
+            (Source::One(path), filter) => Some((path, filter)),
+            (Source::Several(_), _) => None,
+        }
     }
 
     /// Whether `peer` may see export `root` (it need not exist).
@@ -860,28 +888,36 @@ impl Sender {
         sub: Option<&str>,
         peer: Option<Fingerprint>,
         from: Option<SocketAddr>,
-    ) -> Result<(Arc<Job>, PathBuf), (ErrorCode, String)> {
-        let Some((export, filter)) = self.root_path(root, peer.as_ref()) else {
-            return Err((ErrorCode::NoSuchRoot, not_exported(root)));
-        };
-        // `sub` was validated by the codec; join it component by component.
-        let target = inside(&export, sub).map_err(|why| {
+    ) -> Result<(Arc<Job>, Source), (ErrorCode, String)> {
+        let no_scan = |why: String| {
             (
                 ErrorCode::NoSuchRoot,
                 format!("cannot scan {root:?}: {why}"),
             )
-        })?;
-        let meta = fs::symlink_metadata(&target)
-            .map_err(|e| (ErrorCode::NoSuchRoot, format!("cannot scan {root:?}: {e}")))?;
-        let base = if meta.is_file() {
-            target.parent().map_or_else(PathBuf::new, Path::to_path_buf)
-        } else {
-            target.clone()
+        };
+        let Some((export, filter)) = self.root_source(root, peer.as_ref()) else {
+            return Err((ErrorCode::NoSuchRoot, not_exported(root)));
         };
         let buffered = match self.cfg.read_mode {
             ReadMode::Direct => false,
             ReadMode::Buffered => true,
-            ReadMode::Auto => is_network_path(&export),
+            ReadMode::Auto => export.paths().into_iter().any(is_network_path),
+        };
+        let (base, target) = match export {
+            Source::One(export) => {
+                // `sub` was validated by the codec; join it component by
+                // component.
+                let target = inside(&export, sub).map_err(no_scan)?;
+                let meta = fs::symlink_metadata(&target).map_err(|e| no_scan(e.to_string()))?;
+                let base = if meta.is_file() {
+                    target.parent().map_or_else(PathBuf::new, Path::to_path_buf)
+                } else {
+                    target.clone()
+                };
+                (Base::Folder(base), Source::One(target))
+            }
+            several if sub.is_none() => (Base::Several(several.clone()), several),
+            _ => return Err(no_scan("it is several files or folders".into())),
         };
         let id = self.next_job.fetch_add(1, Ordering::Relaxed);
         let job = Arc::new(Job {
@@ -1000,7 +1036,7 @@ impl Sender {
         &self,
         conn: &mut impl Write,
         job: &Job,
-        target: &Path,
+        target: &Source,
         version: u32,
     ) -> Result<bool, ProtoError> {
         let batch = self.cfg.manifest_batch.max(1);
@@ -1023,9 +1059,12 @@ impl Sender {
             pending.clear();
             Ok(())
         };
-        let folder = folder_of(job.sub.as_deref(), target);
+        let folder = match target {
+            Source::One(target) => folder_of(job.sub.as_deref(), target),
+            Source::Several(_) => None,
+        };
         let mut next_id: FileId = 0;
-        let scanned = scan::scan_stream(target, |mut e| {
+        let scanned = target.scan(|mut e| {
             if failed.is_some() || left_out(&job.filter, folder, &e) {
                 return;
             }
@@ -1284,7 +1323,7 @@ impl<S: Read + Write> Stream<S> {
                 )));
             }
         };
-        let path = join_rel(&job.base, &entry.rel_path);
+        let path = job.path(&entry);
         if let Err(refusal) = unchanged(&path, &entry) {
             return Ok(Err(refusal));
         }
@@ -1553,7 +1592,7 @@ fn hash_reply(job: &Job, req: u64, file: FileId) -> Msg {
             format!("file {file} is not in the manifest"),
         );
     };
-    let path = join_rel(&job.base, &entry.rel_path);
+    let path = job.path(&entry);
     let refused = |r: Refusal| match r {
         Refusal::Changed { size, mtime } => Msg::Changed { req, size, mtime },
         Refusal::Error(code, msg) => err(code, msg),
@@ -2075,7 +2114,7 @@ mod tests {
         assert_eq!(ids, [0, 1, 2, 3, 4]);
         // Each entry's metadata, as the platform has it.
         let first = fs::metadata(join_rel(&f.root, &entries[0].path)).unwrap();
-        assert_eq!(c.metas[0], WireMeta::from(&scan::file_meta(&first)));
+        assert_eq!(c.metas[0], WireMeta::from(&crate::scan::file_meta(&first)));
         assert_eq!(c.metas[0].mode.is_some(), cfg!(unix));
         assert_eq!(c.metas[0].attrs.is_some(), cfg!(windows));
     }
@@ -2493,7 +2532,7 @@ mod tests {
             [(
                 "t0k3n".to_string(),
                 DropExport {
-                    path: f.root.join("reel"),
+                    source: f.root.join("reel").into(),
                     filter: Filter::default(),
                     peer: *friend.fingerprint(),
                     until: std::time::SystemTime::now() + Duration::from_secs(60),
@@ -2542,7 +2581,7 @@ mod tests {
                 [(
                     "abc".to_string(),
                     DropExport {
-                        path: f.root.clone(),
+                        source: f.root.clone().into(),
                         filter,
                         peer: *me.fingerprint(),
                         until: std::time::SystemTime::now() + Duration::from_secs(60),
@@ -2598,7 +2637,7 @@ mod tests {
             [(
                 "abc".to_string(),
                 DropExport {
-                    path: f.root.clone(),
+                    source: f.root.clone().into(),
                     filter: Filter::default(),
                     peer: *me.fingerprint(),
                     until: std::time::SystemTime::now() + Duration::from_secs(60),

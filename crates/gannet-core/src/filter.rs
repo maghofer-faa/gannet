@@ -37,6 +37,10 @@ pub struct Filter {
     /// Files and folders ticked or unticked by hand. Every other rule
     /// still applies to what is ticked.
     pub picks: Picks,
+    /// The job has several sources, each a folder or file at the top: the
+    /// patterns are about the paths inside each folder, as when it is
+    /// copied alone. (Picks name the source.)
+    pub several: bool,
 }
 
 /// Files and folders of a job ticked or unticked one by one, by their path
@@ -179,10 +183,14 @@ impl Filter {
         if !self.picks.ticked(path) {
             return Some(LeftOut::NotTicked);
         }
-        if !self.include.is_empty() && !self.include.iter().any(|g| g.matches(path)) {
+        let inside = match path.split_once('/') {
+            Some((_, inside)) if self.several => inside,
+            _ => path,
+        };
+        if !self.include.is_empty() && !self.include.iter().any(|g| g.matches(inside)) {
             return Some(LeftOut::NotIncluded);
         }
-        if let Some(g) = self.exclude.iter().find(|g| g.matches(path)) {
+        if let Some(g) = self.exclude.iter().find(|g| g.matches(inside)) {
             return Some(LeftOut::Excluded(g.to_string()));
         }
         if let Some(r) = self.frames

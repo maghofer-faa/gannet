@@ -155,6 +155,93 @@ async fn a_local_file_lands_directly_in_the_destination() {
     );
 }
 
+/// Files and folders from several places, copied as one job: each lands
+/// under its own name, ticks and patterns apply inside each, a second run
+/// finds everything there, and a move deletes the originals of all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn several_sources_are_one_job() {
+    use gannet_api::v1::{Filter, Pick};
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+    let write = |p: std::path::PathBuf, n: usize| {
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, vec![n as u8; 10_000 + n]).unwrap();
+    };
+    write(a.join("reel1/sub/1.dpx"), 1);
+    write(a.join("reel1/2.dpx"), 2);
+    write(a.join("reel1/old/3.dpx"), 3);
+    write(a.join("reel1/sub/notes.txt"), 4);
+    write(b.join("take.mov"), 5);
+    write(b.join("other.mov"), 6);
+    let dest = tmp.path().join("dst");
+    let mut c = agent(tmp.path()).await;
+    let text = |p: std::path::PathBuf| p.display().to_string();
+    let request = SubmitJobRequest {
+        local_sources: vec![text(b.join("take.mov")), text(a.join("reel1"))],
+        dest: text(dest.clone()),
+        filter: Some(Filter {
+            // About the path in reel1, as when it is copied alone.
+            exclude: vec!["sub/*.txt".into()],
+            picks: vec![Pick {
+                path: "reel1/old".into(),
+                ticked: false,
+            }],
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let go = async |c: &mut AgentClient<Channel>, r: &SubmitJobRequest| {
+        let id = c.submit_job(r.clone()).await.unwrap().into_inner().id;
+        last_status(c, id).await
+    };
+
+    let s = go(&mut c, &request).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!((s.verified, s.filtered), (3, 2), "{s:?}");
+    assert!(s.source.ends_with("take.mov +1 more"), "{}", s.source);
+    for (rel, from) in [
+        ("take.mov", b.join("take.mov")),
+        ("reel1/2.dpx", a.join("reel1/2.dpx")),
+        ("reel1/sub/1.dpx", a.join("reel1/sub/1.dpx")),
+    ] {
+        assert_eq!(
+            std::fs::read(dest.join(rel)).unwrap(),
+            std::fs::read(from).unwrap(),
+            "{rel}"
+        );
+    }
+    assert!(!dest.join("reel1/old").exists());
+    assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 2);
+
+    // Again, in another order: the same copy, with nothing left to do.
+    let mut again = request.clone();
+    again.local_sources.reverse();
+    let s = go(&mut c, &again).await;
+    assert_eq!((s.verified, s.skipped), (0, 3), "{s:?}");
+
+    // Moved elsewhere: what was copied goes, what was left out stays.
+    let s = go(
+        &mut c,
+        &SubmitJobRequest {
+            dest: text(tmp.path().join("moved")),
+            r#move: true,
+            ..request.clone()
+        },
+    )
+    .await;
+    assert_eq!((s.moved, s.not_moved.len()), (3, 0), "{s:?}");
+    assert!(!b.join("take.mov").exists() && b.join("other.mov").exists());
+    assert!(!a.join("reel1/2.dpx").exists() && a.join("reel1/old/3.dpx").exists());
+
+    // Two with one name could not be told apart.
+    let refused = SubmitJobRequest {
+        local_sources: vec![text(a.join("reel1")), text(a.join("reel1"))],
+        ..request
+    };
+    let e = c.submit_job(refused).await.unwrap_err();
+    assert_eq!(e.code(), Code::InvalidArgument);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_missing_or_relative_local_source_is_refused() {
     let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();

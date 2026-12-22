@@ -167,6 +167,13 @@ impl NewCopyForm {
             // A local copy: the source path again; its dest held the
             // folder's own name, which a new copy adds again.
             self.values.local = true;
+            let several = job.request.as_ref().map(|r| &r.local_sources);
+            if let Some(several) = several.filter(|s| !s.is_empty()) {
+                self.values.local_sources = several.clone();
+                self.set_text(Field::Dest, &job.dest, window, cx);
+                self.submit_error = None;
+                return;
+            }
             self.values.local_sources = vec![job.source.clone()];
             let ticks = std::mem::take(&mut self.values.picks).into_values().next();
             self.values
@@ -257,7 +264,7 @@ impl NewCopyForm {
         self.errors.clear();
         self.submitting = true;
         cx.notify();
-        // One job per source for a local copy, one for a copy from a sender.
+        // One job, or more if two sources have the same name.
         let answers: Vec<_> = spec
             .requests()
             .into_iter()

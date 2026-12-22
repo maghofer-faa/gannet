@@ -300,13 +300,23 @@ impl FormValues {
         let frames_open = frames.is_empty();
         self.set(Field::Frames, frames);
         self.frames_only = !frames_open && !f.frames_keep_other;
-        let key = if r.local_source.is_empty() {
-            export_key(&r.root, &r.sub_path)
-        } else {
-            r.local_source.clone()
-        };
         self.picks.clear();
-        self.set_picks(key, copy::picks_of(f.picks));
+        let picks = copy::picks_of(f.picks);
+        if r.local_sources.is_empty() {
+            let key = if r.local_source.is_empty() {
+                export_key(&r.root, &r.sub_path)
+            } else {
+                r.local_source.clone()
+            };
+            self.set_picks(key, picks);
+        } else {
+            // Each source has its own again.
+            for path in &r.local_sources {
+                if let Some(name) = copy::source_name(std::path::Path::new(path)) {
+                    self.set_picks(path.clone(), copy::picks_in(&picks, name));
+                }
+            }
+        }
         let size = |v: Option<u64>| v.map(|b| b.to_string()).unwrap_or_default();
         self.set(Field::MinSize, size(f.min_size));
         self.set(Field::MaxSize, size(f.max_size));
@@ -686,7 +696,7 @@ mod tests {
         let spec = v.spec().unwrap();
         assert_eq!(spec.local_sources.len(), 2);
         assert!(spec.from.is_empty() && spec.src.is_empty());
-        assert_eq!(spec.requests().len(), 2);
+        assert_eq!(spec.requests().len(), 1, "one job for all");
     }
 
     /// Copy again takes an earlier request's options back into the form,
@@ -741,19 +751,32 @@ mod tests {
         v.set_picks("/gone".into(), ticks(&[("b", false)]));
         assert_eq!(v.filters_set(), 1);
         let requests = v.spec().unwrap().requests();
-        let sources: Vec<_> = requests.iter().map(|r| r.local_source.as_str()).collect();
-        assert_eq!(sources, ["/a/reel1", "/a/reel2"]);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].local_sources, ["/a/reel1", "/a/reel2"]);
         let picks = &requests[0].filter.as_ref().unwrap().picks;
-        assert_eq!((picks[0].path.as_str(), picks[0].ticked), ("old", false));
-        assert_eq!(requests[1].filter, None);
+        assert_eq!(picks.len(), 1);
+        assert_eq!(
+            (picks[0].path.as_str(), picks[0].ticked),
+            ("reel1/old", false)
+        );
 
         let mut again = FormValues {
             local: true,
-            local_sources: vec!["/a/reel1".into()],
+            local_sources: requests[0].local_sources.clone(),
             ..Default::default()
         };
         again.apply_options(&requests[0]);
-        assert_eq!(again.source_picks(), [ticks(&[("old", false)])]);
+        assert_eq!(
+            again.source_picks(),
+            [ticks(&[("old", false)]), Picks::default()]
+        );
+
+        // Two called the same cannot be in one job.
+        v.local_sources = vec!["/a/reel1".into(), "/b/Reel1".into(), "/a/reel2".into()];
+        let requests = v.spec().unwrap().requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].local_sources, ["/a/reel1", "/a/reel2"]);
+        assert_eq!(requests[1].local_source, "/b/Reel1");
 
         // Nothing ticked anywhere: nothing starts.
         v.local_sources = vec!["/a/x.mov".into()];

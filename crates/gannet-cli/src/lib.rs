@@ -11,7 +11,8 @@ use gannet_api::copy::{self, ConflictPolicy, CopySpec, FilterSpec, FrameRange};
 #[derive(Debug, Clone, clap::Args)]
 pub struct CopyArgs {
     /// Files or folders on this PC to copy (a local copy; each folder
-    /// lands in --dest under its own name). Leave out with --from.
+    /// lands in --dest under its own name). Several are one job. Leave
+    /// out with --from.
     #[arg(value_name = "SOURCE", conflicts_with_all = ["from", "src"])]
     pub sources: Vec<PathBuf>,
     /// Sender agent, host:port (a copy from another PC, with --src).
