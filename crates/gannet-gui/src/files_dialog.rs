@@ -1,35 +1,45 @@
 //! Files & Filters: the files a transfer from this PC would copy, and the
 //! filters that pick them.
 //!
-//! Primary task: narrow a transfer down (a frame range, file types left
-//! out) and see at once what that does: counts before and after, and the
-//! files, with why each one is left out. The agent lists the sources in
-//! the background; counts update while it does, and nothing waits for it.
-//! Apply puts the filters on the draft; Cancel (or Escape) keeps it as it
-//! was.
+//! Primary task: untick what should not be copied in a tree of the folders,
+//! or narrow it down by rules (file types, a frame range, size, date), and
+//! see at once what that does: counts before and after, and the files, with
+//! why each one is left out. Typed patterns are under Advanced. The agent
+//! lists the sources in the background; counts update while it does, and
+//! nothing waits for it. Apply puts the filters on the draft; Cancel (or
+//! Escape) keeps it as it was.
 
 use std::rc::Rc;
 use std::time::Duration;
 
-use gannet_api::v1::{PreviewPage, PreviewRequest};
+use gannet_api::copy::{Picks, api_picks, parse_size};
+use gannet_api::v1::{PickList, PreviewPage, PreviewRequest};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
+    calendar::Date,
     checkbox::Checkbox,
+    date_picker::{DatePicker, DatePickerEvent, DatePickerState, DateTime},
     h_flex,
     input::{Input, InputEvent, InputState},
+    list::ListItem,
+    tree::{TreeEvent, TreeState, tree},
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Context, Entity, InteractiveElement as _, IntoElement,
-    ParentElement as _, Render, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
+    prelude::FluentBuilder as _, px,
 };
 
+use jiff::civil::Weekday;
+
 use crate::agent_link::AgentLink;
-use crate::copy_form::{Field, FormValues};
-use crate::model::{human_bytes, thousands};
+use crate::copy_form::{Field, FormValues, whole_day};
+use crate::files_tree::{OpenFolders, Place, Row, Rows};
+use crate::model::{files_text, human_bytes, thousands};
 
 /// Typing waits this long before the counts are asked for again.
 const TYPING_PAUSE: Duration = Duration::from_millis(250);
@@ -40,16 +50,44 @@ const PAGE: u64 = 200;
 /// File types shown as chips.
 const MAX_TYPES: usize = 16;
 
-/// The filter fields the dialog edits, in the order shown.
-const FIELDS: [Field; 7] = [
+/// The filter fields typed into: the frame range, the rest under Advanced.
+const FIELDS: [Field; 5] = [
     Field::Frames,
     Field::Exclude,
     Field::Include,
     Field::MinSize,
     Field::MaxSize,
-    Field::NewerThan,
-    Field::OlderThan,
 ];
+/// The fields under Advanced.
+const ADVANCED: [Field; 4] = [
+    Field::Exclude,
+    Field::Include,
+    Field::MinSize,
+    Field::MaxSize,
+];
+/// Sizes offered, as the field takes them.
+const SIZES: [(&str, &str); 5] = [
+    ("", "Any"),
+    ("1M", "1 MB"),
+    ("10M", "10 MB"),
+    ("100M", "100 MB"),
+    ("1G", "1 GB"),
+];
+/// Ages offered, as the field takes them.
+const AGES: [(&str, &str); 3] = [
+    ("", "Any time"),
+    ("7d", "Last 7 days"),
+    ("30d", "Last 30 days"),
+];
+
+/// Whether size field text `a` and `b` mean the same.
+fn same_size(a: &str, b: &str) -> bool {
+    let (a, b) = (a.trim(), b.trim());
+    match (a.is_empty(), b.is_empty()) {
+        (false, false) => parse_size(a).is_ok_and(|a| parse_size(b).is_ok_and(|b| a == b)),
+        (a, b) => a == b,
+    }
+}
 
 /// What a draft's Files & Filters lists: files and folders on this PC, or
 /// a folder of another PC's export.
@@ -81,10 +119,11 @@ impl PreviewSource {
         })
     }
 
-    /// The preview request for it.
+    /// The preview request for it, with what is ticked in each source.
     pub fn request(
         &self,
         filter: Option<gannet_api::v1::Filter>,
+        picks: &[Picks],
         show: u32,
         offset: u64,
         limit: u32,
@@ -98,6 +137,13 @@ impl PreviewSource {
             from: self.from.clone(),
             root: self.root.clone(),
             sub_path: self.sub_path.clone(),
+            source_picks: picks
+                .iter()
+                .map(|p| PickList {
+                    picks: api_picks(p),
+                })
+                .collect(),
+            ..PreviewRequest::default()
         }
     }
 
@@ -121,6 +167,14 @@ pub struct FilesDialog {
     /// The draft's values with the filters as edited here.
     values: FormValues,
     inputs: Vec<(Field, Entity<InputState>)>,
+    /// First and last day a file was changed.
+    from: Entity<DatePickerState>,
+    until: Entity<DatePickerState>,
+    /// Advanced is open.
+    advanced: bool,
+    tree: Entity<TreeState>,
+    open: OpenFolders,
+    rows: Rc<Rows>,
     errors: Vec<(Field, String)>,
     /// Files listed: 0 all, 1 copied, 2 left out.
     show: u32,
@@ -163,8 +217,6 @@ impl FilesDialog {
                 Field::Include => "e.g. *.dpx",
                 Field::MinSize => "e.g. 10M",
                 Field::MaxSize => "e.g. 2G",
-                Field::NewerThan => "e.g. 2026-12-01 or 7d",
-                Field::OlderThan => "e.g. 2026-12-20",
                 _ => "",
             };
             let text = values.get(field).to_owned();
@@ -185,6 +237,50 @@ impl FilesDialog {
             ));
             inputs.push((field, input));
         }
+        let mut day = |field: Field, window: &mut Window, cx: &mut Context<'_, Self>| {
+            let picker = cx.new(|cx| {
+                DatePickerState::new(window, cx)
+                    .date_format("%Y-%m-%d")
+                    .first_day_of_week(Weekday::Monday)
+            });
+            subscriptions.push(cx.subscribe_in(
+                &picker,
+                window,
+                move |this: &mut Self, _, event: &DatePickerEvent, window, cx| {
+                    let DatePickerEvent::Change(DateTime::Single(at)) = event else {
+                        return;
+                    };
+                    this.set_day(field, at.map(|at| at.date()), window, cx);
+                },
+            ));
+            picker
+        };
+        let from = day(Field::NewerThan, window, cx);
+        let until = day(Field::OlderThan, window, cx);
+        let tree = cx.new(|cx| TreeState::new(cx));
+        // Reached with Tab; its rows' checkboxes are not.
+        let _ = tree.focus_handle(cx).tab_stop(true);
+        subscriptions.push(
+            cx.subscribe_in(&tree, window, |this, _, event, window, cx| {
+                match event {
+                    TreeEvent::Expanded(id) => this.open.set(id, true),
+                    TreeEvent::Collapsed(id) => this.open.set(id, false),
+                }
+                this.changed(Duration::ZERO, window, cx);
+            }),
+        );
+        let advanced = !values.get(Field::Include).trim().is_empty()
+            || values.get(Field::Exclude).split(';').any(|p| {
+                // Anything but a file type, which has its chip.
+                let p = p.trim();
+                !p.is_empty()
+                    && !p
+                        .strip_prefix("*.")
+                        .is_some_and(|e| !e.contains(['*', '/']))
+            })
+            || [Field::MinSize, Field::MaxSize]
+                .iter()
+                .any(|f| !SIZES.iter().any(|(s, _)| same_size(s, values.get(*f))));
         let mut this = Self {
             link,
             source: PreviewSource::of(&values).unwrap_or(PreviewSource {
@@ -193,8 +289,14 @@ impl FilesDialog {
                 root: String::new(),
                 sub_path: String::new(),
             }),
+            open: OpenFolders::new(values.source_keys().len()),
             values,
             inputs,
+            from,
+            until,
+            advanced,
+            tree,
+            rows: Rc::default(),
             errors: Vec::new(),
             show: 0,
             page: None,
@@ -205,6 +307,7 @@ impl FilesDialog {
             on_apply,
             _subscriptions: subscriptions,
         };
+        this.show_days(window, cx);
         this.changed(Duration::ZERO, window, cx);
         this
     }
@@ -212,6 +315,11 @@ impl FilesDialog {
     /// The filters as edited.
     pub fn values(&self) -> &FormValues {
         &self.values
+    }
+
+    /// The folder tree.
+    pub fn tree(&self) -> &Entity<TreeState> {
+        &self.tree
     }
 
     /// The agent's last answer.
@@ -234,12 +342,95 @@ impl FilesDialog {
         self.changed(Duration::ZERO, window, cx);
     }
 
+    /// Tick or untick a file or folder of the tree, with all that is in it.
+    pub fn tick(
+        &mut self,
+        place: &Place,
+        ticked: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let ix = place.source as usize;
+        let Some(key) = self.values.source_keys().get(ix).cloned() else {
+            return;
+        };
+        let mut picks = self.values.picks.get(&key).cloned().unwrap_or_default();
+        picks.set(&place.path, ticked);
+        self.values.set_picks(key, picks);
+        self.changed(Duration::ZERO, window, cx);
+    }
+
+    /// Space: tick or untick the row selected in the tree.
+    fn tick_selected(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let id = self.tree.read(cx).selected_item().map(|i| i.id.clone());
+        match id.and_then(|id| self.rows.get(&id).cloned()) {
+            Some(Row::Entry(place, _)) => {
+                let picks = self.values.source_picks();
+                let on = picks
+                    .get(place.source as usize)
+                    .is_none_or(|p| p.ticked(&place.path) && !p.mixed(&place.path));
+                self.tick(&place, !on, window, cx);
+            }
+            Some(Row::More(folder, _)) => {
+                self.open.show_more(&folder);
+                self.changed(Duration::ZERO, window, cx);
+            }
+            None => {}
+        }
+    }
+
+    /// Only files changed from (or, for the other field, until) this day.
+    pub fn set_day(
+        &mut self,
+        field: Field,
+        day: Option<jiff::civil::Date>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        // The last day counts in full: before the day after it.
+        let day = match field {
+            Field::OlderThan => day.and_then(|d| d.tomorrow().ok()),
+            _ => day,
+        };
+        self.values
+            .set(field, day.map(|d| d.to_string()).unwrap_or_default());
+        self.changed(Duration::ZERO, window, cx);
+    }
+
+    /// Put the days the filter has into the date pickers.
+    fn show_days(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let from = whole_day(self.values.get(Field::NewerThan));
+        let until = whole_day(self.values.get(Field::OlderThan)).and_then(|d| d.yesterday().ok());
+        for (picker, day) in [(&self.from, from), (&self.until, until)] {
+            picker.update(cx, |p, cx| p.set_date(Date::Single(day), window, cx));
+        }
+    }
+
+    /// Set a field from a preset.
+    fn set_preset(
+        &mut self,
+        field: Field,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.values.set(field, text);
+        if field == Field::NewerThan {
+            self.values.set(Field::OlderThan, "");
+            self.show_days(window, cx);
+        } else {
+            self.show_field(field, window, cx);
+        }
+        self.changed(Duration::ZERO, window, cx);
+    }
+
     /// Clear every filter.
     pub fn reset(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.values.clear_filters();
         for field in FIELDS {
             self.show_field(field, window, cx);
         }
+        self.show_days(window, cx);
         self.changed(Duration::ZERO, window, cx);
     }
 
@@ -288,12 +479,38 @@ impl FilesDialog {
 
     fn request(&self, offset: u64, limit: u64) -> Option<PreviewRequest> {
         let filter = self.values.filter_of().ok()?;
-        Some(self.source.request(
+        let mut request = self.source.request(
             filter.to_api(),
+            &self.values.source_picks(),
             self.show,
             offset,
             u32::try_from(limit).unwrap_or(u32::MAX),
-        ))
+        );
+        if self.show == 0 && offset == 0 {
+            request.tree = true;
+            request.folders = self.open.wanted();
+        }
+        Some(request)
+    }
+
+    /// Whether the files show as a tree (an older agent sends none).
+    fn has_tree(&self) -> bool {
+        self.show == 0 && self.page.as_ref().is_some_and(|p| !p.sources.is_empty())
+    }
+
+    /// Show the page's tree, keeping the row selected.
+    fn show_tree(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(page) = self.page.as_ref().filter(|p| !p.sources.is_empty()) else {
+            return;
+        };
+        let (items, rows) = self.open.build(page);
+        self.rows = Rc::new(rows);
+        self.tree.update(cx, |tree, cx| {
+            let selected = tree.selected_item().map(|i| i.id.clone());
+            tree.set_items(items, cx);
+            let ix = selected.and_then(|id| tree.index_of(&id));
+            tree.set_selected_index(ix, cx);
+        });
     }
 
     /// Ask for the counts and the rows wanted; while the sources are being
@@ -328,6 +545,7 @@ impl FilesDialog {
                     let again = page.as_ref().is_some_and(|p| !p.complete) && !this.stopped;
                     if page.is_some() {
                         this.page = page;
+                        this.show_tree(cx);
                     }
                     cx.notify();
                     again
@@ -467,10 +685,10 @@ impl FilesDialog {
                     .child(self.field(Field::Frames, "First-last frame, from the file names", cx))
                     .child(
                         Checkbox::new("files-keep-other")
-                            .label("Keep non-sequence files (.wav, .ale, .cdl)")
-                            .checked(self.values.frames_keep_other)
+                            .label("Keep sound, ALE, CDL and other files")
+                            .checked(!self.values.frames_only)
                             .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                                this.values.frames_keep_other = *checked;
+                                this.values.frames_only = !*checked;
                                 this.changed(Duration::ZERO, window, cx);
                             })),
                     ),
@@ -478,28 +696,314 @@ impl FilesDialog {
             .child(
                 v_flex()
                     .gap_2()
-                    .child(heading("Names"))
-                    .child(self.field(Field::Exclude, "Leave out (patterns, separated by ;)", cx))
-                    .child(self.field(Field::Include, "Only these (patterns)", cx)),
+                    .child(heading("Size"))
+                    .child(self.size_presets(Field::MinSize, "At least", cx))
+                    .child(self.size_presets(Field::MaxSize, "At most", cx)),
             )
             .child(
-                v_flex().gap_2().child(heading("Size")).child(
-                    h_flex()
-                        .gap_2()
-                        .items_start()
-                        .child(self.field(Field::MinSize, "At least", cx))
-                        .child(self.field(Field::MaxSize, "At most", cx)),
-                ),
+                v_flex()
+                    .gap_2()
+                    .child(heading("Modified"))
+                    .child(self.age_presets(cx))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(self.day_picker("From", &self.from, cx))
+                            .child(self.day_picker("Until", &self.until, cx)),
+                    )
+                    .children(self.time_note().map(|note| {
+                        div()
+                            .text_xs()
+                            .text_color(theme.muted_foreground)
+                            .child(note)
+                    })),
             )
             .child(
-                v_flex().gap_2().child(heading("Modified (UTC)")).child(
-                    h_flex()
-                        .gap_2()
-                        .items_start()
-                        .child(self.field(Field::NewerThan, "From", cx))
-                        .child(self.field(Field::OlderThan, "Before", cx)),
-                ),
+                v_flex()
+                    .gap_2()
+                    .items_start()
+                    .child(
+                        Button::new("files-advanced")
+                            .xsmall()
+                            .ghost()
+                            .icon(if self.advanced {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label("Advanced")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.advanced = !this.advanced;
+                                cx.notify();
+                            })),
+                    )
+                    .when(self.advanced || self.advanced_errors(), |this| {
+                        this.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(self.field(
+                                    Field::Exclude,
+                                    "Leave out names (patterns, separated by ;)",
+                                    cx,
+                                ))
+                                .child(self.field(
+                                    Field::Include,
+                                    "Only these names (patterns)",
+                                    cx,
+                                ))
+                                .child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_start()
+                                        .child(self.field(
+                                            Field::MinSize,
+                                            "Exact size, at least",
+                                            cx,
+                                        ))
+                                        .child(self.field(Field::MaxSize, "At most", cx)),
+                                ),
+                        )
+                    }),
             )
+            .into_any_element()
+    }
+
+    /// Whether a field under Advanced has something wrong.
+    fn advanced_errors(&self) -> bool {
+        self.errors.iter().any(|(f, _)| ADVANCED.contains(f))
+    }
+
+    /// The sizes offered for `field`; another one set shows as its own.
+    fn size_presets(
+        &self,
+        field: Field,
+        label: &'static str,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let now = self.values.get(field).trim().to_owned();
+        let own = !SIZES.iter().any(|(s, _)| same_size(s, &now));
+        h_flex()
+            .gap_1()
+            .child(
+                div()
+                    .w(px(52.))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .children(SIZES.map(|(size, name)| {
+                Button::new(SharedString::from(format!(
+                    "files-size-{}-{size}",
+                    field.index()
+                )))
+                .xsmall()
+                .outline()
+                .selected(same_size(size, &now))
+                .label(name)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_preset(field, size, window, cx);
+                }))
+            }))
+            .when(own, |this| {
+                let text = parse_size(&now).map_or(now, human_bytes);
+                this.child(div().min_w_0().truncate().text_xs().child(text))
+            })
+            .into_any_element()
+    }
+
+    /// The ages offered.
+    fn age_presets(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let from = self.values.get(Field::NewerThan).trim().to_owned();
+        let open_end = self.values.get(Field::OlderThan).trim().is_empty();
+        h_flex()
+            .gap_1()
+            .children(AGES.map(|(age, name)| {
+                Button::new(SharedString::from(format!("files-age-{age}")))
+                    .xsmall()
+                    .outline()
+                    .selected(open_end && from == age)
+                    .label(name)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_preset(Field::NewerThan, age, window, cx);
+                    }))
+            }))
+            .into_any_element()
+    }
+
+    /// A labelled date picker.
+    fn day_picker(
+        &self,
+        label: &'static str,
+        state: &Entity<DatePickerState>,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
+        v_flex()
+            .gap_1()
+            .flex_1()
+            .min_w_0()
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(label),
+            )
+            .child(
+                DatePicker::new(state)
+                    .small()
+                    .cleanable(true)
+                    .placeholder("Any day"),
+            )
+            .into_any_element()
+    }
+
+    /// A time of day an earlier job was filtered by, which the date pickers
+    /// can't show.
+    fn time_note(&self) -> Option<String> {
+        let at = |field| {
+            let text = self.values.get(field).trim();
+            let shown = text.is_empty()
+                || whole_day(text).is_some()
+                || AGES.iter().any(|(age, _)| *age == text);
+            (!shown).then(|| text.replace('T', " "))
+        };
+        match (at(Field::NewerThan), at(Field::OlderThan)) {
+            (None, None) => None,
+            (Some(from), None) => Some(format!("Set now: from {from}")),
+            (None, Some(before)) => Some(format!("Set now: before {before}")),
+            (Some(from), Some(before)) => Some(format!("Set now: from {from}, before {before}")),
+        }
+    }
+
+    /// The sources and their folders, to tick what is copied.
+    fn render_tree(&self, cx: &mut Context<'_, Self>) -> AnyElement {
+        let theme = cx.theme().clone();
+        let attention = crate::palette::semantic(cx).attention;
+        let rows = self.rows.clone();
+        let picks = Rc::new(self.values.source_picks());
+        let view = cx.entity().downgrade();
+        let (muted, border) = (theme.muted_foreground, theme.border);
+        div()
+            .id("files-tree")
+            .test_support()
+            .flex_1()
+            .min_h_0()
+            .rounded_md()
+            .border_1()
+            .border_color(border)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "space" && this.tree.focus_handle(cx).is_focused(window) {
+                    cx.stop_propagation();
+                    this.tick_selected(window, cx);
+                }
+            }))
+            .child(tree(&self.tree, move |ix, item, _, _, _| {
+                let row = ListItem::new(ix).px_2().py_0p5().text_sm();
+                let indent = px(16. * item.depth() as f32);
+                match rows.get(&item.item().id) {
+                    Some(Row::Entry(place, e)) => {
+                        let picks = picks.get(place.source as usize);
+                        let ticked = picks.is_none_or(|p| p.ticked(&place.path));
+                        let mixed = picks.is_some_and(|p| p.mixed(&place.path));
+                        let (view, to) = (view.clone(), place.clone());
+                        // Unticked says itself why; a rule needs saying.
+                        let why = (!e.dir && ticked && !e.why.is_empty()).then(|| e.why.clone());
+                        let facts = if !e.dir {
+                            human_bytes(e.bytes)
+                        } else if e.included == e.files {
+                            format!("{} \u{b7} {}", files_text(e.files), human_bytes(e.bytes))
+                        } else {
+                            format!(
+                                "{} of {} \u{b7} {}",
+                                thousands(e.included),
+                                files_text(e.files),
+                                human_bytes(e.included_bytes)
+                            )
+                        };
+                        row.child(
+                            h_flex()
+                                .w_full()
+                                .gap_2()
+                                .pl(indent)
+                                .when(e.included == 0, |this| this.text_color(muted))
+                                .child(div().w(px(14.)).flex_none().when(e.dir, |this| {
+                                    this.child(
+                                        Icon::new(if item.is_expanded() {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        })
+                                        .xsmall()
+                                        .text_color(muted),
+                                    )
+                                }))
+                                .child(
+                                    Checkbox::new(SharedString::from(format!(
+                                        "files-tick-{}",
+                                        place.id()
+                                    )))
+                                    .accessibility_label(format!("Copy {}", e.name))
+                                    .tab_stop(false)
+                                    // Ticked, but a rule leaves it out.
+                                    .disabled(why.is_some())
+                                    .checked(ticked)
+                                    .indeterminate(mixed)
+                                    .on_click(
+                                        move |ticked: &bool, window, cx| {
+                                            // The row itself opens the folder.
+                                            cx.stop_propagation();
+                                            let ticked = *ticked;
+                                            let _ = view.update(cx, |this, cx| {
+                                                this.tick(&to, ticked, window, cx);
+                                            });
+                                        },
+                                    ),
+                                )
+                                .when(e.dir, |this| {
+                                    this.child(
+                                        Icon::new(IconName::Folder).small().text_color(muted),
+                                    )
+                                })
+                                .child(div().flex_1().min_w_0().truncate().child(e.name.clone()))
+                                .when_some(why, |this, why| {
+                                    this.child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(attention)
+                                            .child(why),
+                                    )
+                                })
+                                .child(div().flex_none().text_xs().text_color(muted).child(facts)),
+                        )
+                    }
+                    Some(Row::More(folder, left)) => {
+                        let (view, folder) = (view.clone(), folder.clone());
+                        row.child(
+                            h_flex().pl(indent).child(
+                                Button::new(SharedString::from(format!(
+                                    "files-more-{}",
+                                    folder.id()
+                                )))
+                                .xsmall()
+                                .ghost()
+                                .label(format!("Show more ({} left)", thousands(*left)))
+                                .on_click(
+                                    move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        let _ = view.update(cx, |this, cx| {
+                                            this.open.show_more(&folder);
+                                            this.changed(Duration::ZERO, window, cx);
+                                        });
+                                    },
+                                ),
+                            ),
+                        )
+                    }
+                    None => row,
+                }
+            }))
             .into_any_element()
     }
 
@@ -540,73 +1044,76 @@ impl FilesDialog {
                     .child(tab(1, format!("Copied {}", thousands(copied))))
                     .child(tab(2, format!("Left out {}", thousands(all - copied)))),
             )
-            .child(
-                v_flex()
-                    .id("files-list")
-                    .test_support()
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .rounded_md()
-                    .border_1()
-                    .border_color(theme.border)
-                    .children(entries.into_iter().enumerate().map(|(ix, e)| {
-                        h_flex()
-                            .id(SharedString::from(format!("files-row-{ix}")))
-                            .test_support()
-                            .gap_2()
-                            .px_2()
-                            .py_0p5()
-                            .text_sm()
-                            .when(!e.included, |this| this.text_color(theme.muted_foreground))
-                            .child(div().flex_1().min_w_0().truncate().child(e.path))
-                            .when(!e.why.is_empty(), |this| {
-                                this.child(
+            .when(self.has_tree(), |this| this.child(self.render_tree(cx)))
+            .when(!self.has_tree(), |this| {
+                this.child(
+                    v_flex()
+                        .id("files-list")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .children(entries.into_iter().enumerate().map(|(ix, e)| {
+                            h_flex()
+                                .id(SharedString::from(format!("files-row-{ix}")))
+                                .test_support()
+                                .gap_2()
+                                .px_2()
+                                .py_0p5()
+                                .text_sm()
+                                .when(!e.included, |this| this.text_color(theme.muted_foreground))
+                                .child(div().flex_1().min_w_0().truncate().child(e.path))
+                                .when(!e.why.is_empty(), |this| {
+                                    this.child(
+                                        div()
+                                            .flex_none()
+                                            .text_xs()
+                                            .text_color(attention)
+                                            .child(e.why),
+                                    )
+                                })
+                                .child(
                                     div()
                                         .flex_none()
+                                        .w(px(72.))
+                                        .text_right()
                                         .text_xs()
-                                        .text_color(attention)
-                                        .child(e.why),
+                                        .text_color(theme.muted_foreground)
+                                        .child(human_bytes(e.size)),
                                 )
-                            })
-                            .child(
+                        }))
+                        .when(empty, |this| {
+                            this.child(
                                 div()
-                                    .flex_none()
-                                    .w(px(72.))
-                                    .text_right()
-                                    .text_xs()
+                                    .p_3()
+                                    .text_sm()
                                     .text_color(theme.muted_foreground)
-                                    .child(human_bytes(e.size)),
+                                    .child(match self.show {
+                                        1 => "Nothing is copied with these filters.",
+                                        2 => "Nothing is left out.",
+                                        _ => "No files.",
+                                    }),
                             )
-                    }))
-                    .when(empty, |this| {
-                        this.child(
-                            div()
-                                .p_3()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(match self.show {
-                                    1 => "Nothing is copied with these filters.",
-                                    2 => "Nothing is left out.",
-                                    _ => "No files.",
-                                }),
-                        )
-                    })
-                    .when(more, |this| {
-                        this.child(
-                            h_flex().p_1().child(
-                                Button::new("files-more")
-                                    .xsmall()
-                                    .ghost()
-                                    .label("Show more")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.want += PAGE;
-                                        this.changed(Duration::ZERO, window, cx);
-                                    })),
-                            ),
-                        )
-                    }),
-            )
+                        })
+                        .when(more, |this| {
+                            this.child(
+                                h_flex().p_1().child(
+                                    Button::new("files-more")
+                                        .xsmall()
+                                        .ghost()
+                                        .label("Show more")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.want += PAGE;
+                                            this.changed(Duration::ZERO, window, cx);
+                                        })),
+                                ),
+                            )
+                        }),
+                )
+            })
             .into_any_element()
     }
 
@@ -634,7 +1141,9 @@ impl FilesDialog {
 }
 
 impl Render for FilesDialog {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        // In a low window the buttons still show without scrolling.
+        let height = (window.viewport_size().height - px(115.)).clamp(px(320.), px(540.));
         let border = cx.theme().border;
         let counting = self.page.as_ref().is_none_or(|p| !p.complete) && !self.stopped;
         let error = self
@@ -645,7 +1154,7 @@ impl Render for FilesDialog {
         v_flex()
             .id("files-dialog")
             .w_full()
-            .h(px(540.))
+            .h(height)
             .gap_3()
             .child(
                 h_flex()
@@ -690,9 +1199,7 @@ impl Render for FilesDialog {
                             .ghost()
                             .label("Reset")
                             .tooltip("Clear every filter")
-                            .disabled(
-                                self.values.filters_set() == 0 && !self.values.frames_keep_other,
-                            )
+                            .disabled(self.values.filters_set() == 0 && !self.values.frames_only)
                             .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
                     )
                     .child(

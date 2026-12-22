@@ -168,6 +168,9 @@ impl NewCopyForm {
             // folder's own name, which a new copy adds again.
             self.values.local = true;
             self.values.local_sources = vec![job.source.clone()];
+            let ticks = std::mem::take(&mut self.values.picks).into_values().next();
+            self.values
+                .set_picks(job.source.clone(), ticks.unwrap_or_default());
             let dest = std::path::Path::new(&job.dest);
             let parent = match (
                 dest.file_name(),

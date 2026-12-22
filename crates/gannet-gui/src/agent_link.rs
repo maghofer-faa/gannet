@@ -122,10 +122,10 @@ pub enum TrustCommand {
 }
 
 /// What to do with a drop.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum DropCommand {
     /// Send a file or folder to a PC.
-    Send(SendDropRequest),
+    Send(Box<SendDropRequest>),
     /// Accept an offer, into a folder (empty: the receive folder).
     Accept(u64, String),
     /// Decline an offer.
@@ -687,7 +687,7 @@ async fn serve(
                         match command {
                             DropCommand::Send(r) => {
                                 let filter = r.filter.clone();
-                                match tokio::time::timeout(CALL_TIMEOUT, c.send_drop(r)).await {
+                                match tokio::time::timeout(CALL_TIMEOUT, c.send_drop(*r)).await {
                                     // An older agent would offer every file.
                                     Ok(Ok(sent)) if sent.get_ref().filter != filter => {
                                         let token = sent.into_inner().token;

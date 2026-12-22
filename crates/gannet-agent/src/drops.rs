@@ -60,7 +60,7 @@ impl SentState {
 }
 
 /// A drop this PC sent.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Sent {
     /// Its token.
     pub token: String,
@@ -155,6 +155,15 @@ struct SavedFilter {
     max_size: Option<u64>,
     newer_than: Option<i64>,
     older_than: Option<i64>,
+    picks: Vec<SavedPick>,
+}
+
+/// A file or folder ticked or unticked by hand.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SavedPick {
+    path: String,
+    ticked: bool,
 }
 
 impl SavedFilter {
@@ -172,6 +181,14 @@ impl SavedFilter {
             max_size: number(f.max_size),
             newer_than: f.newer_than,
             older_than: f.older_than,
+            picks: f
+                .picks
+                .iter()
+                .map(|p| SavedPick {
+                    path: p.path.clone(),
+                    ticked: p.ticked,
+                })
+                .collect(),
         })
     }
 
@@ -186,6 +203,14 @@ impl SavedFilter {
             max_size: self.max_size,
             newer_than: self.newer_than,
             older_than: self.older_than,
+            picks: self
+                .picks
+                .into_iter()
+                .map(|p| gannet_api::v1::Pick {
+                    path: p.path,
+                    ticked: p.ticked,
+                })
+                .collect(),
         }
     }
 }
@@ -764,6 +789,10 @@ mod tests {
             exclude: vec!["*.txt".into()],
             frame_last: Some(u64::MAX),
             newer_than: Some(-5),
+            picks: vec![gannet_api::v1::Pick {
+                path: "reel1/old".into(),
+                ticked: false,
+            }],
             ..Default::default()
         };
         for (token, state) in [("live", SentState::Copying), ("done", SentState::Done)] {
@@ -796,6 +825,7 @@ mod tests {
         assert_eq!(kept.exclude, filter.exclude);
         assert_eq!(kept.frame_last, Some(i64::MAX.unsigned_abs()));
         assert_eq!(kept.newer_than, filter.newer_than);
+        assert_eq!(kept.picks, filter.picks);
     }
 
     #[test]

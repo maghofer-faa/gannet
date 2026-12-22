@@ -1010,6 +1010,10 @@ pub fn setup_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
     ];
     let f = r.filter.clone().unwrap_or_default();
     let mut filters = Vec::new();
+    let picks = gannet_api::copy::picks_of(f.picks.clone());
+    if !picks.is_empty() {
+        filters.push(picks.to_string());
+    }
     if !f.include.is_empty() {
         filters.push(format!("only {}", f.include.join(", ")));
     }

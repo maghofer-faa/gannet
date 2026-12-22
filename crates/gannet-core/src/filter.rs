@@ -6,6 +6,7 @@
 //! counted ([`ReceiveReport::filtered`](crate::receiver::ReceiveReport)) but
 //! never touched: not fetched, not deleted, not journalled.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +34,125 @@ pub struct Filter {
     pub newer_than: Option<UnixNanos>,
     /// Keep only files modified before this time.
     pub older_than: Option<UnixNanos>,
+    /// Files and folders ticked or unticked by hand. Every other rule
+    /// still applies to what is ticked.
+    pub picks: Picks,
+}
+
+/// Files and folders of a job ticked or unticked one by one, by their path
+/// inside the job (`reel1`, `reel1/f_0001.dpx`; `""` is the whole job).
+///
+/// The nearest entry at or above a file decides; without one the file is
+/// copied. So a folder can be unticked with one file in it ticked again,
+/// and files that appear later in an unticked folder stay out.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Picks(BTreeMap<String, bool>);
+
+impl Picks {
+    /// The picks `entries` name: a path, and whether it is ticked.
+    pub fn new(entries: impl IntoIterator<Item = (String, bool)>) -> Self {
+        let mut entries: Vec<_> = entries
+            .into_iter()
+            .map(|(p, ticked)| (p.trim_matches('/').to_owned(), ticked))
+            .collect();
+        // Folders before what is in them: setting a folder clears it.
+        entries.sort();
+        let mut picks = Self::default();
+        for (path, ticked) in entries {
+            picks.set(&path, ticked);
+        }
+        picks
+    }
+
+    /// Whether everything is ticked.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Whether the file or folder at `path` is ticked.
+    pub fn ticked(&self, path: &str) -> bool {
+        let mut p = path;
+        loop {
+            if let Some(&ticked) = self.0.get(p) {
+                return ticked;
+            }
+            match p.rfind('/') {
+                Some(i) => p = &p[..i],
+                None if p.is_empty() => return true,
+                None => p = "",
+            }
+        }
+    }
+
+    /// Tick or untick `path` and everything in it.
+    pub fn set(&mut self, path: &str, ticked: bool) {
+        let below: Vec<String> = self.below(path).map(|(p, _)| p.to_owned()).collect();
+        for p in below {
+            self.0.remove(&p);
+        }
+        self.0.remove(path);
+        if self.ticked(path) != ticked {
+            self.0.insert(path.to_owned(), ticked);
+        }
+    }
+
+    /// Whether something inside the folder `path` is ticked differently
+    /// from the folder itself.
+    pub fn mixed(&self, path: &str) -> bool {
+        self.below(path).next().is_some()
+    }
+
+    /// Whether nothing at all is ticked.
+    pub fn none_ticked(&self) -> bool {
+        !self.ticked("") && !self.0.values().any(|t| *t)
+    }
+
+    /// The entries, by path.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, bool)> {
+        self.0.iter().map(|(p, t)| (p.as_str(), *t))
+    }
+
+    /// The entries strictly inside `path`.
+    fn below(&self, path: &str) -> impl Iterator<Item = (&str, bool)> {
+        let prefix = if path.is_empty() {
+            String::new()
+        } else {
+            format!("{path}/")
+        };
+        self.0
+            .range(prefix.clone()..)
+            .take_while(move |(p, _)| p.starts_with(&prefix))
+            .filter(|(p, _)| !p.is_empty())
+            .map(|(p, t)| (p.as_str(), *t))
+    }
+}
+
+impl fmt::Display for Picks {
+    /// `without reel1, notes.txt and 3 more`; empty when all is ticked.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        const NAMED: usize = 3;
+        let list = |ticked: bool| {
+            let names: Vec<&str> = self
+                .iter()
+                .filter(|(p, t)| *t == ticked && !p.is_empty())
+                .map(|(p, _)| p)
+                .collect();
+            let mut text = names[..names.len().min(NAMED)].join(", ");
+            if names.len() > NAMED {
+                text.push_str(&format!(" and {} more", names.len() - NAMED));
+            }
+            text
+        };
+        let (with, without) = (list(true), list(false));
+        match (self.ticked(""), with.is_empty(), without.is_empty()) {
+            (true, _, true) => Ok(()),
+            (true, true, false) => write!(f, "without {without}"),
+            (true, false, false) => write!(f, "without {without}, but with {with}"),
+            (false, true, _) => f.write_str("nothing ticked"),
+            (false, false, true) => write!(f, "only {with}"),
+            (false, false, false) => write!(f, "only {with}, without {without}"),
+        }
+    }
 }
 
 impl Filter {
@@ -45,6 +165,7 @@ impl Filter {
             && self.max_size.is_none()
             && self.newer_than.is_none()
             && self.older_than.is_none()
+            && self.picks.is_empty()
     }
 
     /// Whether `e` is copied.
@@ -55,6 +176,9 @@ impl Filter {
     /// Why the file at `path` (with `size` and `mtime`) is left out, or
     /// `None` when it is copied.
     pub fn left_out(&self, path: &str, size: u64, mtime: UnixNanos) -> Option<LeftOut> {
+        if !self.picks.ticked(path) {
+            return Some(LeftOut::NotTicked);
+        }
         if !self.include.is_empty() && !self.include.iter().any(|g| g.matches(path)) {
             return Some(LeftOut::NotIncluded);
         }
@@ -89,6 +213,8 @@ impl Filter {
 /// Why a filter leaves a file out: the first rule it fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeftOut {
+    /// It, or a folder it is in, was unticked.
+    NotTicked,
     /// It matches none of the include patterns.
     NotIncluded,
     /// It matches this exclude pattern.
@@ -108,6 +234,7 @@ pub enum LeftOut {
 impl fmt::Display for LeftOut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::NotTicked => f.write_str("not ticked"),
             Self::NotIncluded => f.write_str("matches no include pattern"),
             Self::Excluded(p) => write!(f, "excluded by {p}"),
             Self::FrameOutside(n) => write!(f, "frame {n} is outside the range"),
@@ -144,6 +271,9 @@ impl fmt::Display for Filter {
     /// One line, e.g. `include *.dpx; frames 100-200; min size 1000 B`.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut parts = Vec::new();
+        if !self.picks.is_empty() {
+            parts.push(self.picks.to_string());
+        }
         let list = |v: &[Glob]| v.iter().map(Glob::to_string).collect::<Vec<_>>().join(", ");
         if !self.include.is_empty() {
             parts.push(format!("include {}", list(&self.include)));
@@ -572,6 +702,55 @@ mod tests {
             mtime,
             meta: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_nearest_tick_decides() {
+        let mut p = Picks::default();
+        assert!(p.is_empty() && p.ticked("reel1/a.dpx"));
+        p.set("reel1", false);
+        assert!(!p.ticked("reel1") && !p.ticked("reel1/sub/a.dpx"));
+        // Only that folder, not one that starts like it.
+        assert!(p.ticked("reel10/a.dpx") && p.ticked("reel1-b.dpx"));
+        // One file in it is ticked again; the rest stays out.
+        p.set("reel1/sub/a.dpx", true);
+        assert!(p.ticked("reel1/sub/a.dpx") && !p.ticked("reel1/sub/b.dpx"));
+        assert!(p.mixed("reel1") && p.mixed("reel1/sub") && p.mixed(""));
+        assert!(!p.mixed("reel10") && !p.mixed("reel1/sub/a.dpx"));
+        assert_eq!(p.to_string(), "without reel1, but with reel1/sub/a.dpx");
+        assert_eq!(
+            Picks::new(p.iter().map(|(p, t)| (p.to_owned(), t))),
+            p,
+            "the same picks come back"
+        );
+        // Ticking the folder ticks all of it, and leaves no trace.
+        p.set("reel1", true);
+        assert!(p.is_empty());
+        // Nothing, then only two.
+        p.set("", false);
+        assert!(p.none_ticked() && !p.is_empty() && !p.ticked("x.mov"));
+        p.set("a.mov", true);
+        p.set("b", true);
+        p.set("b/c", false);
+        assert!(!p.none_ticked() && p.ticked("b/x") && !p.ticked("b/c/x"));
+        assert_eq!(p.to_string(), "only a.mov, b, without b/c");
+    }
+
+    #[test]
+    fn a_filter_leaves_out_what_is_not_ticked_and_still_filters_the_rest() {
+        let f = Filter {
+            exclude: vec![Glob::new("*.txt").unwrap()],
+            picks: Picks::new([("proxies [old]".to_owned(), false)]),
+            ..Default::default()
+        };
+        assert!(!f.is_empty());
+        assert_eq!(
+            f.left_out("proxies [old]/a.mov", 1, 0),
+            Some(LeftOut::NotTicked)
+        );
+        assert_eq!(f.left_out("a.mov", 1, 0), None);
+        assert!(f.left_out("a.txt", 1, 0).is_some());
+        assert_eq!(f.to_string(), "without proxies [old]; exclude *.txt");
     }
 
     #[test]

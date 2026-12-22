@@ -2654,11 +2654,29 @@ impl Agent for AgentService {
         let r = req.into_inner();
         let source = self.preview_source(&r.sources, &r.from, &r.root, &r.sub_path)?;
         let filter = to_filter(r.filter.unwrap_or_default()).map_err(Status::invalid_argument)?;
+        // Each source has its own ticks; the rest is the same for all.
+        let mut filters: Vec<Filter> = r
+            .source_picks
+            .into_iter()
+            .map(|p| Filter {
+                picks: gannet_api::copy::picks_of(p.picks),
+                ..filter.clone()
+            })
+            .collect();
+        if filters.is_empty() {
+            filters.push(filter);
+        }
         let listing = self.inner.previews.listing(source);
-        let page =
-            tokio::task::spawn_blocking(move || listing.page(&filter, r.show, r.offset, r.limit))
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?;
+        let ask = crate::preview::Ask {
+            show: r.show,
+            offset: r.offset,
+            limit: r.limit,
+            tree: r.tree,
+            folders: r.folders,
+        };
+        let page = tokio::task::spawn_blocking(move || listing.page(&filters, &ask))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
         Ok(Response::new(page))
     }
 
@@ -3010,6 +3028,7 @@ pub(crate) fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
         max_size: f.max_size,
         newer_than: f.newer_than,
         older_than: f.older_than,
+        picks: gannet_api::copy::picks_of(f.picks),
     })
 }
 

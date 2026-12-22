@@ -150,6 +150,21 @@ message PreviewRequest {
   string from = 6;
   string root = 7;
   string sub_path = 8;
+  // What is ticked in each source, in the order of `sources` (one for
+  // another PC's folder); it replaces the filter's own picks.
+  repeated PickList source_picks = 9;
+  // Also answer with the sources and these folders of them as a tree.
+  bool tree = 10;
+  repeated TreeFolder folders = 11;
+}
+
+message TreeFolder {
+  // Which of the sources, from 0.
+  uint32 source = 1;
+  // The folder inside it; empty: the source itself.
+  string path = 2;
+  // At most this many entries.
+  uint32 limit = 3;
 }
 
 message PreviewPage {
@@ -166,6 +181,31 @@ message PreviewPage {
   uint64 shown = 8;
   // Why listing stopped early, if it did.
   string error = 9;
+  // With `tree`: each source, then the folders asked for. An agent that
+  // does not know `tree` leaves both empty.
+  repeated TreeEntry sources = 10;
+  repeated TreeFolderPage folders = 11;
+}
+
+message TreeFolderPage {
+  uint32 source = 1;
+  string path = 2;
+  // Folders first, then files, by name.
+  repeated TreeEntry entries = 3;
+  // Entries there are, listed here or not.
+  uint64 total = 4;
+}
+
+message TreeEntry {
+  string name = 1;
+  bool dir = 2;
+  // Files in it at any depth (1 for a file), and those copied.
+  uint64 files = 3;
+  uint64 included = 4;
+  uint64 bytes = 5;
+  uint64 included_bytes = 6;
+  // For a file left out: why.
+  string why = 7;
 }
 
 message ExtensionCount {
@@ -699,6 +739,19 @@ message Filter {
   // The frame range applies to image-sequence files only (.dpx, .exr,
   // .tif…); sound, ALE, CDL and other files are kept.
   bool frames_keep_other = 9;
+  // Files and folders ticked or unticked by hand; the nearest one at or
+  // above a file decides, and the other rules still apply.
+  repeated Pick picks = 10;
+}
+
+message Pick {
+  // Path inside the job, "/" between folders; empty: the whole job.
+  string path = 1;
+  bool ticked = 2;
+}
+
+message PickList {
+  repeated Pick picks = 1;
 }
 
 message JobRef {

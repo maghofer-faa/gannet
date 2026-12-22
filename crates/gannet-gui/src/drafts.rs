@@ -51,7 +51,11 @@ struct Saved {
     local_sources: Vec<String>,
     move_sources: bool,
     send_to: Option<crate::copy_form::SendTarget>,
-    frames_keep_other: bool,
+    frames_only: bool,
+    /// Older drafts kept the opposite; it said something only with a range.
+    #[serde(skip_serializing)]
+    frames_keep_other: Option<bool>,
+    picks: std::collections::BTreeMap<String, Vec<(String, bool)>>,
 }
 
 impl Saved {
@@ -68,7 +72,16 @@ impl Saved {
             local_sources: v.local_sources.clone(),
             move_sources: v.move_sources,
             send_to: v.send_to.clone(),
-            frames_keep_other: v.frames_keep_other,
+            frames_only: v.frames_only,
+            frames_keep_other: None,
+            picks: v
+                .picks
+                .iter()
+                .map(|(source, picks)| {
+                    let list = picks.iter().map(|(p, t)| (p.to_owned(), t)).collect();
+                    (source.clone(), list)
+                })
+                .collect(),
         }
     }
 
@@ -85,7 +98,20 @@ impl Saved {
             local_sources: self.local_sources.clone(),
             move_sources: self.move_sources,
             send_to: self.send_to.clone(),
-            frames_keep_other: self.frames_keep_other,
+            frames_only: self.frames_only
+                || self.frames_keep_other == Some(false)
+                    && self
+                        .text
+                        .get(Field::Frames.index())
+                        .is_some_and(|t| !t.trim().is_empty()),
+            picks: self
+                .picks
+                .iter()
+                .map(|(source, list)| {
+                    let picks = gannet_api::copy::Picks::new(list.iter().cloned());
+                    (source.clone(), picks)
+                })
+                .collect(),
             ..FormValues::default()
         };
         for (i, t) in self.text.iter().enumerate().take(v.text.len()) {

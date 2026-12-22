@@ -967,12 +967,14 @@ impl RemoteView {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            let answer = self.link.drop_command(DropCommand::Send(SendDropRequest {
-                path: path.display().to_string(),
-                address: address.clone(),
-                fingerprint: row.fingerprint.clone(),
-                filter: None,
-            }));
+            let answer = self
+                .link
+                .drop_command(DropCommand::Send(Box::new(SendDropRequest {
+                    path: path.display().to_string(),
+                    address: address.clone(),
+                    fingerprint: row.fingerprint.clone(),
+                    filter: None,
+                })));
             let to = row.name.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let result = answer

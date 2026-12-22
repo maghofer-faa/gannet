@@ -363,10 +363,15 @@ impl Agent for FakeAgent {
         &self,
         r: Request<gannet_api::v1::PreviewRequest>,
     ) -> Result<Response<gannet_api::v1::PreviewPage>, Status> {
-        use gannet_api::v1::{ExtensionCount, PreviewFile, PreviewPage};
+        use gannet_api::v1::{ExtensionCount, PreviewFile, PreviewPage, TreeEntry, TreeFolderPage};
         let r = r.into_inner();
         self.previews.lock().unwrap().push(r.clone());
         let f = r.filter.unwrap_or_default();
+        let picks: Vec<_> = r
+            .source_picks
+            .iter()
+            .map(|p| gannet_api::copy::picks_of(p.picks.clone()))
+            .collect();
         // Four frames, a sound and notes; *.txt and frames 1-2 are known.
         let files = [
             ("reel/f_0001.dpx", true),
@@ -380,7 +385,10 @@ impl Agent for FakeAgent {
             .iter()
             .map(|(path, frame)| {
                 let late = path.ends_with("3.dpx") || path.ends_with("4.dpx");
-                let why = if path.ends_with(".txt") && f.exclude.contains(&"*.txt".to_owned()) {
+                let name = path.trim_start_matches("reel/");
+                let why = if picks.first().is_some_and(|p| !p.ticked(name)) {
+                    "not ticked"
+                } else if path.ends_with(".txt") && f.exclude.contains(&"*.txt".to_owned()) {
                     "excluded by *.txt"
                 } else if f.frame_last == Some(2) && *frame && late {
                     "frame is outside the range"
@@ -398,6 +406,41 @@ impl Agent for FakeAgent {
             })
             .collect();
         let included = entries.iter().filter(|e| e.included).count() as u64;
+        // The first source holds them; the others are empty. An older agent
+        // knows no tree.
+        let tree = r.tree && !self.old.load(std::sync::atomic::Ordering::Relaxed);
+        let sources = (0..r.sources.len().max(1))
+            .filter(|_| tree)
+            .map(|ix| TreeEntry {
+                name: format!("source {ix}"),
+                dir: true,
+                files: if ix == 0 { 6 } else { 0 },
+                included: if ix == 0 { included } else { 0 },
+                ..Default::default()
+            })
+            .collect();
+        let folders = r
+            .folders
+            .iter()
+            .filter(|_| tree)
+            .map(|folder| TreeFolderPage {
+                source: folder.source,
+                path: folder.path.clone(),
+                entries: entries
+                    .iter()
+                    .filter(|_| folder.source == 0)
+                    .map(|e| TreeEntry {
+                        name: e.path.trim_start_matches("reel/").into(),
+                        files: 1,
+                        bytes: e.size,
+                        included: u64::from(e.included),
+                        why: e.why.clone(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                total: 6,
+            })
+            .collect();
         let shown: Vec<PreviewFile> = entries
             .into_iter()
             .filter(|e| match r.show {
@@ -432,6 +475,8 @@ impl Agent for FakeAgent {
             shown: shown.len() as u64,
             entries: shown,
             error: String::new(),
+            sources,
+            folders,
         }))
     }
 
@@ -1042,7 +1087,9 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
                 d.set(Field::Exclude, "*_old*");
                 d.set(Field::Frames, "1000-1999");
                 d.set(Field::MinSize, "1M");
-                d.set(Field::OlderThan, "2026-12-01");
+                // `gannet copy` takes dates as UTC, the form this PC's.
+                d.set(Field::OlderThan, "2026-12-01T00:00Z");
+                d.frames_only = true;
             });
         });
     })
@@ -1197,12 +1244,11 @@ async fn files_and_filters_shows_what_a_filter_leaves_out_and_applies_it(cx: &mu
     wait_until(cx, "the files", |cx| {
         cx.read(|cx| dialog.read(cx).page().is_some())
     });
-    assert!(shown(cx, handle, "files-row-5"));
+    assert!(shown(cx, handle, "files-tick-0:"));
 
-    // Leave out .txt with its chip, set a frame range, keep the sound.
+    // Leave out .txt with its chip and set a frame range: the sound stays.
     click(cx, handle, "files-type-txt");
     type_into(cx, handle, "files-7".into(), "1-2");
-    click(cx, handle, "files-keep-other");
     wait_until(cx, "the filtered counts", |cx| {
         cx.read(|cx| dialog.read(cx).page().is_some_and(|p| p.included == 3))
     });
@@ -1229,10 +1275,148 @@ async fn files_and_filters_shows_what_a_filter_leaves_out_and_applies_it(cx: &mu
         let d = view.read(cx).new_copy_form().read(cx).values().clone();
         assert_eq!(d.get(Field::Exclude), "*.txt");
         assert_eq!(d.get(Field::Frames), "1-2");
-        assert!(d.frames_keep_other);
+        assert!(!d.frames_only);
         assert_eq!(d.filters_set(), 2);
     });
     assert!(!shown(cx, handle, "files-dialog"), "Apply closes it");
+}
+
+#[gpui_kit::test]
+async fn files_are_ticked_in_a_tree_and_each_source_goes_with_its_own(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "files-tree", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let (a, b, dest) = if cfg!(windows) {
+        (r"C:\scans\reel", r"C:\scans\reel2", r"D:\incoming")
+    } else {
+        ("/scans/reel", "/scans/reel2", "/incoming")
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.copy_here(vec![a.into(), b.into()], window, cx);
+        });
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    let open_dialog = |cx: &mut TestAppContext| {
+        click(cx, handle, &format!("chip-more-{draft}"));
+        let dialog = cx.read(|cx| view.read(cx).files_dialog().unwrap().clone());
+        wait_until(cx, "the tree", |cx| shown(cx, handle, "files-tick-0:"));
+        dialog
+    };
+    let dialog = open_dialog(cx);
+    // Several sources start closed; the arrow keys open the first.
+    assert!(!shown(cx, handle, "files-tick-0:sound.wav"));
+    click(cx, handle, "files-tick-0:");
+    wait_until(cx, "nothing of the first source", |cx| {
+        cx.read(|cx| dialog.read(cx).page().is_some_and(|p| p.included == 0))
+    });
+    click(cx, handle, "files-tick-0:");
+    let tree = cx.read(|cx| dialog.read(cx).tree().clone());
+    cx.update_window(handle, |_, window, cx| {
+        tree.update(cx, |t, cx| t.focus(window, cx));
+        window.render_frame(cx);
+        window.press("down", cx);
+        window.press("right", cx);
+    })
+    .unwrap();
+    wait_until(cx, "its files", |cx| {
+        shown(cx, handle, "files-tick-0:sound.wav")
+    });
+
+    // One file is clicked away, the next with Space.
+    click(cx, handle, "files-tick-0:notes.txt");
+    cx.update_window(handle, |_, window, cx| {
+        tree.update(cx, |t, cx| {
+            let ix = t.index_of(&"0:f_0001.dpx".into());
+            t.set_selected_index(ix, cx);
+            t.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("space", cx);
+    })
+    .unwrap();
+    // The other source is not copied at all.
+    click(cx, handle, "files-tick-1:");
+    wait_until(cx, "the counts without them", |cx| {
+        cx.read(|cx| dialog.read(cx).page().is_some_and(|p| p.included == 4))
+    });
+    // Presets, without typing.
+    click(
+        cx,
+        handle,
+        &format!("files-size-{}-10M", Field::MinSize.index()),
+    );
+    click(cx, handle, "files-age-7d");
+    click(cx, handle, "files-apply");
+    settle(cx);
+    cx.read(|cx| {
+        let d = view.read(cx).new_copy_form().read(cx).values().clone();
+        assert_eq!(d.get(Field::MinSize), "10M");
+        assert_eq!(d.get(Field::NewerThan), "7d");
+        assert_eq!(d.filters_set(), 3);
+        let picks: Vec<_> = d.source_picks().iter().map(ToString::to_string).collect();
+        assert_eq!(picks, ["without f_0001.dpx, notes.txt", "nothing ticked"]);
+    });
+
+    // The days a file was changed, on this PC's clock and both included.
+    let dialog = open_dialog(cx);
+    let day = jiff::civil::date(2026, 12, 20);
+    cx.update_window(handle, |_, window, cx| {
+        dialog.update(cx, |d, cx| {
+            d.set_day(Field::NewerThan, Some(day), window, cx);
+            d.set_day(Field::OlderThan, Some(day), window, cx);
+        });
+    })
+    .unwrap();
+    click(cx, handle, "files-apply");
+    settle(cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_draft(draft, window, cx, |d| d.set(Field::Dest, dest));
+        });
+    })
+    .unwrap();
+    settle(cx);
+    click(cx, handle, "new-copy-start");
+    pump(cx, &view, |_| !agent.submitted.lock().unwrap().is_empty());
+    settle(cx);
+    let submitted = agent.submitted.lock().unwrap().clone();
+    assert_eq!(submitted.len(), 1, "nothing of the second is ticked");
+    assert_eq!(submitted[0].local_source, a);
+    let f = submitted[0].filter.clone().unwrap();
+    assert_eq!(
+        gannet_api::copy::picks_of(f.picks).to_string(),
+        "without f_0001.dpx, notes.txt"
+    );
+    assert_eq!(f.min_size, Some(10_000_000));
+    let midnight = |d: jiff::civil::Date| {
+        let at = d.to_zoned_datetime(jiff::tz::TimeZone::system()).unwrap();
+        i64::try_from(at.timestamp().as_nanosecond()).unwrap()
+    };
+    assert_eq!(f.newer_than, Some(midnight(day)));
+    assert_eq!(f.older_than, Some(midnight(day.tomorrow().unwrap())));
+}
+
+#[gpui_kit::test]
+async fn an_older_agent_lists_the_files_without_a_tree(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "files-old", RecentPeers::load(None)).await;
+    agent.old.store(true, std::sync::atomic::Ordering::Relaxed);
+    pump(cx, &view, |v| v.has_jobs());
+    let a = if cfg!(windows) {
+        r"C:\scans\reel"
+    } else {
+        "/scans/reel"
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.copy_here(vec![a.into()], window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    click(cx, handle, &format!("chip-more-{draft}"));
+    wait_until(cx, "the files", |cx| shown(cx, handle, "files-row-5"));
+    assert!(!shown(cx, handle, "files-tree"));
 }
 
 #[gpui_kit::test]

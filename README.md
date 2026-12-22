@@ -68,9 +68,11 @@ not copy, such as files skipped because they were already there, stay.
 
 `gannet-gui` shows the same jobs in a window. **New transfer** adds a draft
 card with a Source and a Target tile, each either this PC or a device, and
-the `gannet copy` options laid out below them. **Files & Filters** lists the
-files and leaves some out, also when the target is a device: the other PC is
-then offered only the rest. Files dragged onto a tile go to that tile.
+the `gannet copy` options laid out below them. **Files & Filters** shows the
+folders as a tree to tick, and leaves files out by type, frame range, size or
+date (days on this PC's clock; `gannet copy` takes UTC), also when the target is
+a device: the other PC is then offered only the rest. Files dragged onto a tile
+go to that tile.
 To try the newest work on Windows, `scripts\try-latest.ps1 [-Pr N | -Branch NAME] [-MyAgent]`
 builds it from GitHub into `%USERPROFILE%\gannet-test\latest` and opens the window on a test agent
 (or, with `-MyAgent`, on the agent you normally run).
