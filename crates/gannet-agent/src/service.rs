@@ -3227,7 +3227,7 @@ fn run_job(
             },
             read_back: job.request.verify_read_back,
             key: key.clone(),
-            // A share as destination: each file writes one block at a
+            // A share as destination: small files write one block at a
             // time, so start with more files in flight (measured over
             // 2.5GbE: 192 MB/s with 2 streams, 267 with 8).
             // A local copy, or a share as destination: small files spend

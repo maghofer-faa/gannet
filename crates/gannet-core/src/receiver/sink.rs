@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use gannet_sys::aligned::{ALIGN, AlignedBuf};
 use gannet_sys::direct::{DirectFile, VolumeFlush};
 
+use super::several::{self, Ahead, Gaps, SeveralWrites};
 use crate::hash::{Digest, Hasher};
 use crate::scan::join_rel;
 
@@ -74,6 +75,17 @@ pub struct DirectSink {
     last_grouped: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
     /// Folders already checked: whether each is on the root's volume.
     on_root_volume: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, bool>>>,
+    /// Windows, a share: large files get several writes at a time.
+    several: Option<Several>,
+}
+
+/// When a file gets several writes at a time.
+#[derive(Debug, Clone)]
+struct Several {
+    min_size: u64,
+    ahead: Ahead,
+    /// Whether the server fills gaps: then none does.
+    gaps: std::sync::Arc<Gaps>,
 }
 
 impl DirectSink {
@@ -87,13 +99,20 @@ impl DirectSink {
         // one, 0.9 s not at all). Windows, local disk: one flush per group
         // (`deferred`). Elsewhere a flush of the whole file system per
         // group where allowed (Linux), else per file.
-        let deferred = cfg!(windows) && !gannet_sys::direct::is_network_path(&root);
+        let share = gannet_sys::direct::is_network_path(&root);
+        let deferred = cfg!(windows) && !share;
         let volume = if deferred {
             gannet_sys::direct::volume_of(&root)
         } else {
             None
         };
+        let several = (cfg!(windows) && share).then(|| Several {
+            min_size: several::MIN_SIZE,
+            ahead: Ahead::default(),
+            gaps: Default::default(),
+        });
         Self {
+            several,
             volume,
             last_grouped: Default::default(),
             on_root_volume: Default::default(),
@@ -142,6 +161,27 @@ impl DirectSink {
         same
     }
 
+    /// Several writes at a time to `file` (at `path`), if it is large.
+    fn several_for(
+        &self,
+        file: &DirectFile,
+        path: &std::path::Path,
+        size: u64,
+        at: u64,
+    ) -> io::Result<Option<SeveralWrites>> {
+        let Some(several) = &self.several else {
+            return Ok(None);
+        };
+        if size - at < several.min_size
+            || several.gaps.filled()
+            || file.mode() != gannet_sys::direct::IoMode::Unbuffered
+        {
+            return Ok(None);
+        }
+        let gaps = std::sync::Arc::clone(&several.gaps);
+        SeveralWrites::new(path, size, at, self.block, several.ahead, gaps).map(Some)
+    }
+
     /// Whether finished files are flushed in groups, not one by one.
     pub fn flushes_in_groups(&self) -> bool {
         self.group.is_some() || self.deferred
@@ -171,6 +211,7 @@ impl PartialSink for DirectSink {
             .block
             .min(usize::try_from(size).unwrap_or(usize::MAX).max(1));
         Ok(Box::new(DirectWriter {
+            several: self.several_for(&file, &path, size, 0)?,
             file,
             buf: AlignedBuf::new(cap),
             offset: 0,
@@ -213,6 +254,7 @@ impl PartialSink for DirectSink {
         }
         let file = DirectFile::open_write(&path)?;
         Ok(Box::new(DirectWriter {
+            several: self.several_for(&file, &path, size, at)?,
             file,
             buf: AlignedBuf::new(self.block),
             offset: at,
@@ -266,6 +308,8 @@ impl PartialSink for DirectSink {
 
 struct DirectWriter {
     file: DirectFile,
+    /// Several writes at a time, for a large file on a share.
+    several: Option<SeveralWrites>,
     buf: AlignedBuf,
     /// Bytes already written to the file (always aligned until `finish`).
     offset: u64,
@@ -279,20 +323,32 @@ impl PartialWriter for DirectWriter {
             let n = self.buf.extend_from(data);
             data = &data[n..];
             if self.buf.len() == self.buf.capacity() {
-                self.file.write_at(&mut self.buf, self.offset)?;
+                let at = self.offset;
                 self.offset += self.buf.capacity() as u64;
-                self.buf.set_len(0);
+                if let Some(several) = &mut self.several {
+                    let full = std::mem::replace(&mut self.buf, AlignedBuf::new(ALIGN));
+                    self.buf = several.write(&self.file, full, at)?;
+                } else {
+                    self.file.write_at(&mut self.buf, at)?;
+                    self.buf.set_len(0);
+                }
             }
         }
         Ok(())
     }
 
     fn checkpoint(&mut self) -> io::Result<u64> {
+        if let Some(several) = &mut self.several {
+            several.drain()?;
+        }
         self.file.sync()?;
         Ok(self.offset)
     }
 
     fn finish(mut self: Box<Self>) -> io::Result<u64> {
+        if let Some(mut several) = self.several.take() {
+            several.drain()?;
+        }
         let tail = self.buf.len();
         if tail > 0 {
             // Zero-padded to the alignment; `finish` truncates the padding.
@@ -332,6 +388,164 @@ mod tests {
             let got = std::fs::read(join_rel(tmp.path(), &rel)).unwrap();
             assert!(got == data, "size {size}");
         }
+    }
+
+    /// A sink that writes every file with several writes at a time, with
+    /// blocks ahead as `ahead` says.
+    fn several_sink(root: &std::path::Path, ahead: Ahead) -> DirectSink {
+        let mut sink = DirectSink::new(root, 8192);
+        sink.several = Some(Several {
+            min_size: 0,
+            ahead,
+            gaps: Default::default(),
+        });
+        sink
+    }
+
+    /// Whether `sink` found that the server fills gaps.
+    fn fills_gaps(sink: &DirectSink) -> bool {
+        sink.several.as_ref().unwrap().gaps.filled()
+    }
+
+    fn numbered(size: usize) -> Vec<u8> {
+        (0..size).map(|j| (j / 7 + j * 13) as u8).collect()
+    }
+
+    /// Writes `data` as `rel` in uneven pieces and compares the file.
+    fn write_and_compare(sink: &DirectSink, root: &std::path::Path, rel: &str, data: &[u8]) {
+        let mut w = sink.create(rel, data.len() as u64).unwrap();
+        for piece in data.chunks(30_001) {
+            w.write(piece).unwrap();
+        }
+        assert_eq!(w.finish().unwrap(), data.len() as u64);
+        let got = std::fs::read(join_rel(root, rel)).unwrap();
+        assert!(got == data, "{rel}, {} bytes", data.len());
+    }
+
+    /// Blocks ahead that never count as slow.
+    const FREE: Ahead = Ahead {
+        by: 100_000,
+        slow: std::time::Duration::MAX,
+        write: DirectFile::write_at,
+    };
+
+    #[test]
+    fn several_writes_give_the_exact_bytes() {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let sink = several_sink(tmp.path(), FREE);
+        for size in [0, 1, 8191, 8192, 8193, 100_000, 106_496, 1_000_001, 3 << 20] {
+            write_and_compare(&sink, tmp.path(), &format!("f{size}"), &numbered(size));
+        }
+        assert!(!fills_gaps(&sink));
+    }
+
+    /// Stands in for a server that fills the gap before a block with zeros,
+    /// which takes its time: given up after a few, for all files.
+    #[test]
+    fn a_server_that_fills_gaps_gets_one_write_at_a_time() {
+        use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        static FILLED: AtomicU64 = AtomicU64::new(0);
+        fn filling(file: &DirectFile, buf: &mut AlignedBuf, at: u64) -> io::Result<()> {
+            ASKED.fetch_add(1, Ordering::Relaxed);
+            let mut zeros = AlignedBuf::new(ALIGN);
+            zeros.extend_from(&[0; ALIGN]);
+            let from = FILLED.swap(at + ALIGN as u64, Ordering::Relaxed);
+            for gap in (from..at).step_by(ALIGN) {
+                file.write_at(&mut zeros, gap)?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(43));
+            file.write_at(buf, at)
+        }
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let sink = several_sink(
+            tmp.path(),
+            Ahead {
+                by: 100_000,
+                write: filling,
+                ..Ahead::default()
+            },
+        );
+        let data = numbered(1_000_001);
+        write_and_compare(&sink, tmp.path(), "a", &data);
+        assert!(fills_gaps(&sink));
+        write_and_compare(&sink, tmp.path(), "b", &data);
+        assert_eq!(ASKED.load(Ordering::Relaxed), Gaps::SLOW_MAX);
+        // The next file does not even start the threads.
+        let path = join_rel(tmp.path(), "b");
+        let file = DirectFile::open_write(&path).unwrap();
+        assert!(
+            sink.several_for(&file, &path, 1_000_001, 0)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// On a busy link blocks wait their turn. One that did not shows that
+    /// nothing is filled, however many slow ones follow.
+    #[test]
+    fn a_busy_link_keeps_several_writes() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static ASKED: AtomicU32 = AtomicU32::new(0);
+        fn busy(file: &DirectFile, buf: &mut AlignedBuf, at: u64) -> io::Result<()> {
+            // Far apart, so that a loaded test machine changes nothing.
+            if ASKED.fetch_add(1, Ordering::Relaxed) != 1 {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            file.write_at(buf, at)
+        }
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let ahead = Ahead {
+            by: 200_000,
+            slow: std::time::Duration::from_millis(400),
+            write: busy,
+        };
+        let sink = several_sink(tmp.path(), ahead);
+        write_and_compare(&sink, tmp.path(), "a", &numbered(1_000_001));
+        assert!(ASKED.load(Ordering::Relaxed) > Gaps::SLOW_MAX);
+        assert!(!fills_gaps(&sink));
+    }
+
+    /// What a checkpoint counts is in the file, and a later run goes on from
+    /// there over the block written ahead.
+    #[test]
+    fn several_writes_resume_after_a_checkpoint() {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let sink = several_sink(tmp.path(), FREE);
+        let data = numbered(500_000);
+        let mut w = sink.create("f.partial", data.len() as u64).unwrap();
+        w.write(&data[..203_000]).unwrap();
+        let at = w.checkpoint().unwrap();
+        assert_eq!(at, 203_000 / 8192 * 8192);
+        let there = std::fs::read(join_rel(tmp.path(), "f.partial")).unwrap();
+        assert!(there[..at as usize] == data[..at as usize]);
+        // It goes on a little, then stops.
+        w.write(&data[203_000..260_000]).unwrap();
+        drop(w);
+        let mut h = Hasher::default();
+        let mut w = sink
+            .resume("f.partial", data.len() as u64, at, &mut h)
+            .unwrap();
+        w.write(&data[at as usize..]).unwrap();
+        assert_eq!(w.finish().unwrap(), data.len() as u64);
+        let got = std::fs::read(join_rel(tmp.path(), "f.partial")).unwrap();
+        assert!(got == data);
+    }
+
+    /// The block ahead failing (a full disk, a lost share) fails the file.
+    #[test]
+    fn an_error_ahead_is_reported() {
+        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let sink = several_sink(
+            tmp.path(),
+            Ahead {
+                write: |_, _, _| Err(io::ErrorKind::StorageFull.into()),
+                ..FREE
+            },
+        );
+        let mut w = sink.create("f", 500_000).unwrap();
+        let e = w.write(&numbered(500_000)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::StorageFull);
     }
 
     #[test]

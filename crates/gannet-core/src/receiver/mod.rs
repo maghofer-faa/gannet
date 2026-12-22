@@ -5,6 +5,7 @@
 pub mod browse;
 mod commit;
 mod net;
+mod several;
 mod sink;
 mod tune;
 
