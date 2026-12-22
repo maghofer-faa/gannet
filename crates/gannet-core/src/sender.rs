@@ -291,6 +291,18 @@ impl Job {
         let e = entries.get(usize::try_from(id).ok()?)?;
         (e.id == id).then(|| e.clone())
     }
+
+    /// Take over the size and time just reported in a [`Msg::Changed`], so
+    /// that the receiver can ask for the file as it is now.
+    fn refresh(&self, id: FileId, size: u64, mtime: UnixNanos) {
+        let mut entries = self.entries.write().unwrap_or_else(|p| p.into_inner());
+        if let Some(e) = usize::try_from(id).ok().and_then(|i| entries.get_mut(i))
+            && e.id == id
+        {
+            e.size = size;
+            e.mtime = mtime;
+        }
+    }
 }
 
 /// Stops a [`Sender::listen_until`] loop from another thread. Cheap to
@@ -1164,14 +1176,17 @@ impl<S: Read + Write> Stream<S> {
                 Ok(Err(Refusal::Error(code, msg))) => {
                     send_error(&mut self.conn, Some(r.req), code, msg)?
                 }
-                Ok(Err(Refusal::Changed { size, mtime })) => write_msg(
-                    &mut self.conn,
-                    &Msg::Changed {
-                        req: r.req,
-                        size,
-                        mtime,
-                    },
-                )?,
+                Ok(Err(Refusal::Changed { size, mtime })) => {
+                    job.refresh(r.file, size, mtime);
+                    write_msg(
+                        &mut self.conn,
+                        &Msg::Changed {
+                            req: r.req,
+                            size,
+                            mtime,
+                        },
+                    )?
+                }
                 Ok(Err(Refusal::Cancelled)) => {}
                 Err(StopOr::Stop) => return Ok(()),
                 Err(StopOr::Proto(e)) => return Err(e),

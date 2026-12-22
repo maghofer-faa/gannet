@@ -242,7 +242,38 @@ fn hello_v6(agent: &str) -> Msg {
     }
 }
 
-/// Scripted sender: file 0 → Changed, file 1 → data whose hash does not
+/// Windows lists a hard link with the size and time it had when it was last
+/// opened through that folder, not with what the file has now.
+#[test]
+fn a_hard_link_changed_through_its_other_name_is_copied_as_it_is_now() {
+    let e = env(&[("a/x.bin", 5000), ("b/other.bin", 10)]);
+    let (a, b) = (e.src.join("a/x.bin"), e.src.join("b/x.bin"));
+    std::fs::hard_link(&a, &b).unwrap();
+    write_src(&e.src, "a/x.bin", 90_000);
+    let progress = Arc::new(Progress::default());
+    let cfg = ReceiveConfig {
+        streams: 2,
+        progress: Some(Arc::clone(&progress)),
+        ..Default::default()
+    };
+    let r = receive(
+        &e.remote(),
+        &mut MemJournal::default(),
+        &mut StdFs::new(&e.dst),
+        &DirectSink::new(&e.dst, 8192),
+        &cfg,
+    )
+    .unwrap();
+    assert!(r.flagged.is_empty() && r.failed.is_empty(), "{r:?}");
+    assert_eq!(r.verified, 3);
+    e.assert_mirrored();
+    let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    assert_eq!(get(&progress.bytes_total), 180_010);
+    assert_eq!(get(&progress.bytes_done), 180_010);
+    assert_eq!(get(&progress.files_done), 3);
+}
+
+/// Scripted sender: file 0 → Changed every time, file 1 → data whose hash does not
 /// match, file 2 → error, file 3 → correct.
 fn fake_sender() -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -314,15 +345,11 @@ fn fake_sender() -> SocketAddr {
                     };
                     let data = [file as u8; 10];
                     match file {
-                        0 => write_msg(
-                            &mut conn,
-                            &Msg::Changed {
-                                req,
-                                size: 11,
-                                mtime: 1,
-                            },
-                        )
-                        .unwrap(),
+                        0 => {
+                            proto::write_data(&mut conn, req, file, 0, &data).unwrap();
+                            let (size, mtime) = (11, 1);
+                            write_msg(&mut conn, &Msg::Changed { req, size, mtime }).unwrap();
+                        }
                         1 => {
                             proto::write_data(&mut conn, req, file, 0, &data).unwrap();
                             let wrong = Hasher::digest(b"not this");

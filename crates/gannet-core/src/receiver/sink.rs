@@ -150,10 +150,17 @@ impl DirectSink {
 impl PartialSink for DirectSink {
     fn create(&self, rel: &str, size: u64) -> io::Result<Box<dyn PartialWriter>> {
         let path = join_rel(&self.root, rel);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let file = DirectFile::create(&path, size)?;
+        // The folder is nearly always there: checking it for each file cost
+        // a share more time than creating the file.
+        let file = match DirectFile::create(&path, size) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                DirectFile::create(&path, size)?
+            }
+            r => r?,
+        };
         let grouped = self.grouped_for(&file, &path);
         if grouped && self.deferred {
             *self.last_grouped.lock().unwrap_or_else(|p| p.into_inner()) = Some(path.clone());

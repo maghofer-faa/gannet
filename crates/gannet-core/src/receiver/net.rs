@@ -341,6 +341,8 @@ struct Work {
     entry: ManifestEntry,
     /// Continue the `.partial` from here (0: start over).
     resume_at: u64,
+    /// It was not as listed, and is being fetched as it is now.
+    again: bool,
 }
 
 /// Worker → coordinator.
@@ -364,6 +366,9 @@ enum Event {
         reason: String,
         flag: bool,
     },
+    /// The source is not as listed; the stream fetches it as it is now,
+    /// with this size and time.
+    Relisted(ManifestEntry),
     /// The stream broke while fetching; another worker should retry.
     Retry { work: Work },
     /// The first `offset` bytes of the file's `.partial` are durable.
@@ -713,7 +718,8 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         while workers > 0 || listing.load(Ordering::Relaxed) {
             if auto && window_start.elapsed() >= cfg.tune_window {
                 let now = progress.bytes_done.load(Ordering::Relaxed);
-                let rate = (now - window_bytes) as f64 / window_start.elapsed().as_secs_f64();
+                let rate =
+                    now.saturating_sub(window_bytes) as f64 / window_start.elapsed().as_secs_f64();
                 let queued = lock(queue).len();
                 let action = if queued == 0 || progress.is_cancelled() {
                     Action::Hold
@@ -818,6 +824,10 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                     } else {
                         report.failed.push((work.entry.rel_path, reason));
                     }
+                }
+                Event::Relisted(entry) => {
+                    checkpoints.remove(&entry.id);
+                    journal.reset_entry(&entry)?;
                 }
                 Event::Retry { mut work } => {
                     progress.gave_back(work.local);
@@ -1307,6 +1317,7 @@ fn plan_batch<J: Journal>(
                     ..m.clone()
                 },
                 resume_at,
+                again: false,
             }),
             // recover() leaves only Pending, Committed or Failed.
             other => {
@@ -1558,6 +1569,8 @@ enum WriteCmd {
     End(Digest),
     /// The sender refused the file; `true` if the source changed.
     Refuse(String, bool),
+    /// The open file starts over later: drop it, without a report.
+    Drop,
     /// The stream broke: give the file back to the queue.
     Retry,
 }
@@ -1752,6 +1765,46 @@ impl NetLoop<'_> {
                         return self.abort("whole-file read ended without hash");
                     };
                     self.finish_front(WriteCmd::End(Digest(hash)));
+                }
+                // It changed since it was listed, or the listing was out of
+                // date (Windows does not update a hard link's folder entry
+                // when the file is changed through another of its names):
+                // fetch it as it is now. On this stream, because the sender
+                // forgets the job once every stream has ended.
+                Ok(Frame::Control(Msg::Changed {
+                    req: r,
+                    size: s,
+                    mtime,
+                })) if r == front_req && !front.again => {
+                    let (at, _) = (front.resume_at, self.wtx.send(WriteCmd::Drop));
+                    let Some((_, mut work)) = self.inflight.pop_front() else {
+                        unreachable!("it has a front")
+                    };
+                    self.active = false;
+                    self.progress.set_current(self.stream, None);
+                    self.progress.gave_back(work.local);
+                    // What was there or arrived of it no longer counts.
+                    let less = |n: &AtomicU64, by| n.fetch_sub(by, Ordering::Relaxed);
+                    less(&self.progress.bytes_done, got);
+                    less(&self.progress.bytes_skipped, at);
+                    Progress::add(&self.progress.bytes_total, s);
+                    less(&self.progress.bytes_total, size);
+                    work.entry.size = s;
+                    work.entry.mtime = mtime;
+                    work.resume_at = 0;
+                    work.again = true;
+                    let _ = self.tx.send(Event::Relisted(work.entry.clone()));
+                    req += 1;
+                    let read = Msg::Read {
+                        req,
+                        file: work.remote,
+                        offset: 0,
+                        len: s,
+                    };
+                    self.inflight.push_back((req, work));
+                    if let Err(e) = self.conn.send(&read) {
+                        return self.abort(e);
+                    }
                 }
                 Ok(Frame::Control(Msg::Changed {
                     req: r, size: s, ..
@@ -1965,6 +2018,7 @@ fn write_loop<P: PartialSink>(
                 };
                 let _ = tx.send(ev);
             }
+            WriteCmd::Drop => cur = None,
             WriteCmd::Retry => {
                 let Some((work, writer, _, err)) = cur.take() else {
                     continue;
