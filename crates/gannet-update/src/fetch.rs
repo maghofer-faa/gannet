@@ -8,11 +8,13 @@ use std::time::Duration;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::{Release, release::Asset, web};
+use crate::{Release, release::Asset, signature, web};
 
 /// The release's file with the SHA-256 sums of the others.
 const SUMS: &str = "SHA256SUMS.txt";
-const MAX_SUMS: u64 = 1024 * 1024;
+/// And its signature.
+const SIGNATURE: &str = "SHA256SUMS.txt.minisig";
+const MAX_TEXT: u64 = 1024 * 1024;
 
 /// How far a download is. Shared with whoever shows it, who can also stop it.
 #[derive(Debug, Default)]
@@ -44,7 +46,8 @@ impl Progress {
 
 impl Release {
     /// Download the release's file `name` to `to`. It is there afterwards
-    /// only if it has the size and the SHA-256 sum that the release lists.
+    /// only if it has the size and the SHA-256 sum that the release lists,
+    /// and the list is signed.
     /// The error is a sentence's end; that of a stopped download says little.
     pub fn fetch(&self, name: &str, to: &Path, progress: &Progress) -> Result<(), String> {
         let asset = self.asset(name)?;
@@ -65,16 +68,27 @@ impl Release {
     }
 
     fn sum_of(&self, name: &str) -> Result<[u8; 32], String> {
-        let url = &self.asset(SUMS)?.url;
-        let sums = web::client(self.https_only)
+        let sums = self.text(SUMS)?;
+        // One that is there without it is not one of gannet's.
+        let signature = self
+            .asset(SIGNATURE)
+            .map_err(|_| "the release is not signed".to_owned())
+            .and_then(|_| self.text(SIGNATURE))?;
+        signature::check(&self.key, &sums, &signature)?;
+        listed(&sums, name).ok_or_else(|| format!("{SUMS} has no checksum for {name}"))
+    }
+
+    /// The release's small text file `name`.
+    fn text(&self, name: &str) -> Result<String, String> {
+        let url = &self.asset(name)?.url;
+        web::client(self.https_only)
             .get(url)
             .config()
             .timeout_global(Some(Duration::from_secs(60)))
             .build()
             .call()
-            .and_then(|mut a| a.body_mut().with_config().limit(MAX_SUMS).read_to_string())
-            .map_err(|e| web::explain(url, &e))?;
-        listed(&sums, name).ok_or_else(|| format!("{SUMS} has no checksum for {name}"))
+            .and_then(|mut a| a.body_mut().with_config().limit(MAX_TEXT).read_to_string())
+            .map_err(|e| web::explain(url, &e))
     }
 
     fn fetch_checked(
@@ -149,7 +163,7 @@ fn listed(sums: &str, name: &str) -> Option<[u8; 32]> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Site, scratch};
+    use crate::testing::{Site, TestKey, scratch};
 
     const NAME: &str = "gannet-v0.4.0-setup.exe";
 
@@ -199,6 +213,16 @@ mod tests {
         refused(&changed, "does not match");
         let (_site, unlisted) = release(&content, "none");
         refused(&unlisted, "no checksum");
+        // The file and its checksum changed together, as someone could who
+        // got into the release but does not have the key.
+        let sums = format!("{}  {NAME}\n", sum(&content));
+        let forged = TestKey::new().sign(&sums);
+        for signature in [Some(&forged), None] {
+            let mut files = vec![(NAME, &content[..]), (SUMS, sums.as_bytes())];
+            files.extend(signature.map(|s| (SIGNATURE, s.as_bytes())));
+            let site = Site::unsigned(&files);
+            refused(&site.source().latest().unwrap(), "not signed");
+        }
         let (_site, mut short) = release(&content, &sum(&content));
         for asset in &mut short.assets {
             asset.size += u64::from(asset.name == NAME);

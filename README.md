@@ -40,8 +40,10 @@ Get it from the [releases page](https://github.com/maghofer-faa/gannet/releases)
 | Linux (x64) | `.AppImage`, or the `.tar.gz` |
 | macOS (Apple silicon) | `.dmg` or `.tar.gz`, when the release has them |
 
-The builds are not signed, so Windows and macOS may warn the first time you
-open them. `SHA256SUMS.txt` on each release lists the checksums.
+The builds are not signed for Windows and macOS, so these may warn the first time
+you open them. `SHA256SUMS.txt` on each release lists the checksums, and
+`SHA256SUMS.txt.minisig` is its signature by gannet's own key, which **Update** checks
+([how to check it yourself](docs/guide.md)).
 
 Once a day, the window asks GitHub which release is the newest, and says so if it
 is newer than yours. It sends nothing about you or your files, stays quiet when
