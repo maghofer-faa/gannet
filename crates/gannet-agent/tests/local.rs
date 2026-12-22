@@ -110,6 +110,12 @@ async fn a_local_folder_lands_in_the_destination_under_its_name_and_resumes() {
             .all(|f| f.state == "done" && f.size >= 50_000),
         "{page:?}"
     );
+    // Each with the hash of what is on disk now.
+    for f in &page.files {
+        let data = std::fs::read(dest.join("reel1").join(&f.path)).unwrap();
+        let hash = format!("{:032x}", xxhash_rust::xxh3::xxh3_128(&data));
+        assert_eq!(f.hash, hash, "{}", f.path);
+    }
     let problems = c
         .list_job_files(JobFilesRequest {
             job: s.id,

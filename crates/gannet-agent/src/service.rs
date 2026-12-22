@@ -1871,6 +1871,10 @@ fn job_files(
             size: rec.entry.size,
             state: state.to_owned(),
             note: note.to_owned(),
+            hash: rec
+                .expected
+                .map(|d| d.0.iter().map(|b| format!("{b:02x}")).collect())
+                .unwrap_or_default(),
         }
     });
     let problem =

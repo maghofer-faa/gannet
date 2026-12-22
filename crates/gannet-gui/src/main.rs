@@ -1,7 +1,9 @@
 //! `gannet-gui`: the gannet desktop window.
 #![forbid(unsafe_code)]
-// No console window behind the GUI in release builds on Windows.
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// No console window behind the GUI on Windows, in debug builds either: they
+// are opened from Explorer too. To read a debug build's messages, redirect
+// them: `gannet-gui 2> log.txt`.
+#![windows_subsystem = "windows"]
 
 use gannet_api::Endpoint;
 use gannet_gui::agent_link::AgentLink;

@@ -606,6 +606,11 @@ impl Agent for FakeAgent {
             size: 1_000,
             state: state.into(),
             note: note.into(),
+            hash: if state == "done" {
+                "0123456789abcdef".repeat(2)
+            } else {
+                String::new()
+            },
         };
         let all = vec![
             file("r/a.dpx", "conflict", ""),
@@ -2028,6 +2033,11 @@ async fn the_files_and_log_tabs_show_the_jobs_files_and_events(cx: &mut TestAppC
     });
     assert!(shown(cx, handle, "files-count"));
     cx.read(|cx| assert_eq!(detail.read(cx).files().0[2].note, "read error"));
+    // Only the copied file has the check and its hash.
+    assert!(shown(cx, handle, "file-copied-r/d.dpx"));
+    assert!(shown(cx, handle, "file-hash-r/d.dpx"));
+    assert!(!shown(cx, handle, "file-copied-r/c.dpx"));
+    assert!(!shown(cx, handle, "file-hash-r/c.dpx"));
     cx.update_window(handle, |_, window, cx| {
         let at = window.find_by_label("Needs a look").bounds().center();
         window.pointer_down(at, MouseButton::Left, cx);
