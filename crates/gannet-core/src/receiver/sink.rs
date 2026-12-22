@@ -27,7 +27,8 @@ pub trait PartialSink: Sync {
     ) -> io::Result<Box<dyn PartialWriter>>;
     /// Read the finished file at `rel` back from the disk (bypassing the
     /// cache where the platform allows) and return its length and hash.
-    fn read_back(&self, rel: &str) -> io::Result<(u64, Digest)>;
+    /// `read` hears how many bytes were read so far, now and then.
+    fn read_back(&self, rel: &str, read: &mut dyn FnMut(u64)) -> io::Result<(u64, Digest)>;
     /// Make every file finished since the last call durable; `last` is
     /// one of them. Only needed when [`PartialWriter::finish`] leaves that
     /// to the group: the default does nothing.
@@ -246,7 +247,7 @@ impl PartialSink for DirectSink {
         }
     }
 
-    fn read_back(&self, rel: &str) -> io::Result<(u64, Digest)> {
+    fn read_back(&self, rel: &str, read: &mut dyn FnMut(u64)) -> io::Result<(u64, Digest)> {
         let file = DirectFile::open_read(&join_rel(&self.root, rel))?;
         let mut buf = AlignedBuf::new(self.block);
         let mut h = Hasher::default();
@@ -255,6 +256,7 @@ impl PartialSink for DirectSink {
             let n = file.read_at(&mut buf, len)?;
             h.update(buf.as_slice());
             len += n as u64;
+            read(len);
             if n < buf.capacity() {
                 return Ok((len, h.finish()));
             }
@@ -353,10 +355,13 @@ mod tests {
         assert_eq!(h.finish(), Hasher::digest(&data));
         let got = std::fs::read(join_rel(tmp.path(), "f.partial")).unwrap();
         assert!(got == data);
+        let mut seen = Vec::new();
         assert_eq!(
-            sink.read_back("f.partial").unwrap(),
+            sink.read_back("f.partial", &mut |n| seen.push(n)).unwrap(),
             (data.len() as u64, Hasher::digest(&data))
         );
+        assert!(seen.len() > 1 && seen.is_sorted(), "{seen:?}");
+        assert_eq!(seen.last(), Some(&(data.len() as u64)));
         // Unaligned points and missing bytes are refused.
         let mut h = Hasher::default();
         assert!(sink.resume("f.partial", 50_000, 100, &mut h).is_err());

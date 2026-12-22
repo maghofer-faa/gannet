@@ -287,6 +287,7 @@ pub fn mark(card: &Card, cx: &App) -> AnyElement {
     let (icon, color): (Icon, Hsla) = match card.row.status {
         RowStatus::Running if card.outbound.is_some() => (Asset::ArrowUp.into(), sem.outbound),
         RowStatus::Running if card.sent.is_some() => (Asset::ArrowUp.into(), sem.outbound),
+        RowStatus::Running if card.row.reading_back => (IconName::Play.into(), sem.done),
         RowStatus::Running => (IconName::Play.into(), cx.theme().link),
         RowStatus::Cancelling => (IconName::Play.into(), dim),
         RowStatus::Done => (IconName::Check.into(), sem.done),
@@ -317,18 +318,23 @@ fn progress(card: &Card, cx: &App) -> AnyElement {
     let percent = format!("{:.0}%", row.percent.floor());
     let known = card.bytes() > 0 || card.files().1 > 0;
     let shown = match row.status {
+        RowStatus::Running if row.reading_back => {
+            let text = format!("Reading back {percent}");
+            crate::ui::bar(share, text, sem.reading_back, cx).into_any_element()
+        }
         RowStatus::Running if known && row.show_bar => {
             let color = if card.outbound.is_some() {
                 sem.outbound.opacity(0.55)
             } else {
                 cx.theme().progress_bar
             };
-            bar(share, percent, color, cx).into_any_element()
+            crate::ui::bar(share, percent, color, cx).into_any_element()
         }
         RowStatus::Cancelling | RowStatus::Paused | RowStatus::Interrupted
             if known && row.show_bar =>
         {
-            bar(share, format!("{} {percent}", row.state), sem.idle, cx).into_any_element()
+            crate::ui::bar(share, format!("{} {percent}", row.state), sem.idle, cx)
+                .into_any_element()
         }
         status => {
             let word = match status {
@@ -358,39 +364,6 @@ fn progress(card: &Card, cx: &App) -> AnyElement {
         .min_w_0()
         .child(shown)
         .into_any_element()
-}
-
-/// A flat bar with `text` on it.
-pub fn bar(share: f32, text: String, color: Hsla, cx: &App) -> impl IntoElement {
-    let sem = crate::palette::semantic(cx);
-    div()
-        .relative()
-        .w_full()
-        .h(px(15.))
-        .bg(sem.track)
-        .border_1()
-        .border_color(cx.theme().border)
-        .child(
-            div()
-                .absolute()
-                .left_0()
-                .top_0()
-                .bottom_0()
-                .w(gpui_kit::relative(share.clamp(0., 1.)))
-                .bg(color),
-        )
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.5))
-                .line_height(px(13.))
-                .text_color(gpui_kit::white())
-                .child(text),
-        )
 }
 
 #[cfg(test)]

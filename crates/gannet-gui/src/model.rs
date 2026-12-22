@@ -161,8 +161,11 @@ impl Snapshot {
             self.pace
                 .entry(id)
                 .or_default()
-                .sample(job.elapsed_ms, job.bytes_done);
-            self.graphs.entry(id).or_default().sample(&job);
+                .sample(job.elapsed_ms, bytes_moved(&job));
+            // The graph is of the copy, not of the read back after it.
+            if read_back_share(&job).is_none() {
+                self.graphs.entry(id).or_default().sample(&job);
+            }
         } else {
             if let Some(graph) = self.graphs.get_mut(&id) {
                 graph.finish(&job);
@@ -394,6 +397,8 @@ pub struct JobRow {
     pub bytes: String,
     /// Completed share, 0–100.
     pub percent: f32,
+    /// All of it arrived, and the files are read back: `percent` is of that.
+    pub reading_back: bool,
     /// Whether a bar tells anything: not for a job that ended before it
     /// knew what to copy.
     pub show_bar: bool,
@@ -420,7 +425,10 @@ impl JobRow {
     /// Format one job; `pace` is its recent speed, when followed.
     pub fn with_pace(job: &JobStatus, cancelling: bool, pace: Option<&Pace>) -> Self {
         let running = is_running(job);
-        let percent = if job.bytes_total > 0 {
+        let read_back = read_back_share(job);
+        let percent = if let Some(share) = read_back {
+            share * 100.0
+        } else if job.bytes_total > 0 {
             (job.bytes_done as f64 / job.bytes_total as f64 * 100.0) as f32
         } else if job.files_total > 0 {
             (job.files_done as f64 / job.files_total as f64 * 100.0) as f32
@@ -461,6 +469,11 @@ impl JobRow {
             format!("{} {}", thousands(n), if n == 1 { one } else { many })
         };
         let speed_now = pace.and_then(Pace::speed);
+        let left = || match (pace, time_left_with(job, speed_now)) {
+            (Some(p), _) if p.stalled() => "Stalled".to_owned(),
+            (_, Some(secs)) => time_left_text(secs),
+            _ => "Calculating time left…".to_owned(),
+        };
         let progress = match status {
             RowStatus::Draft => String::new(),
             RowStatus::Queued => match disk_of(&job.dest) {
@@ -478,13 +491,14 @@ impl JobRow {
                 }
                 text
             }
+            RowStatus::Running if read_back.is_some() => format!(
+                "Reading back {pct} · {} / {} · {}",
+                human_bytes(job.bytes_read_back),
+                human_bytes(job.bytes_to_read_back),
+                left()
+            ),
             RowStatus::Running | RowStatus::Cancelling => {
-                let left = match (pace, time_left_with(job, speed_now)) {
-                    (Some(p), _) if p.stalled() => "Stalled".to_owned(),
-                    (_, Some(secs)) => time_left_text(secs),
-                    _ => "Calculating time left…".to_owned(),
-                };
-                format!("{pct} · {short_data} · {left}")
+                format!("{pct} · {short_data} · {}", left())
             }
             _ if !job.error.is_empty() => job.error.clone(),
             RowStatus::Paused => format!("Paused at {pct} · {short_data}"),
@@ -540,6 +554,9 @@ impl JobRow {
             RowStatus::Running | RowStatus::Cancelling => {
                 if pace.is_some_and(Pace::stalled) {
                     "0 B/s".to_owned()
+                } else if read_back.is_some() {
+                    // Not the average of the copy before it.
+                    speed_now.map_or_else(String::new, |s| format!("{}/s", human_bytes(s)))
                 } else {
                     format!("{}/s", human_bytes(speed_now.unwrap_or_else(|| rate(job))))
                 }
@@ -571,6 +588,7 @@ impl JobRow {
             files: format!("{}/{}", job.files_done, job.files_total),
             bytes: short_data,
             percent: percent.clamp(0.0, 100.0),
+            reading_back: read_back.is_some(),
             speed,
             streams: if running {
                 job.streams.to_string()
@@ -775,17 +793,25 @@ pub fn live_summary(snapshot: &Snapshot) -> Option<String> {
         return None;
     }
     let pace = |j: &JobStatus| snapshot.pace.get(&j.id);
-    let speed: u64 = running
+    // A read back has no speed until it is measured: the average is of the
+    // copy before it.
+    let speeds: Vec<u64> = running
         .iter()
-        .map(|j| pace(j).and_then(Pace::speed).unwrap_or_else(|| rate(j)))
-        .sum();
+        .filter_map(|j| {
+            let average = || read_back_share(j).is_none().then(|| rate(j));
+            pace(j).and_then(Pace::speed).or_else(average)
+        })
+        .collect();
     let left = running
         .iter()
         .map(|j| time_left_with(j, pace(j).and_then(Pace::speed)))
         .collect::<Option<Vec<u64>>>()
         .and_then(|v| v.into_iter().max());
     let n = running.len();
-    let mut line = format!("{}/s · {n} running", human_bytes(speed));
+    let mut line = format!("{n} running");
+    if !speeds.is_empty() {
+        line = format!("{}/s · {line}", human_bytes(speeds.iter().sum()));
+    }
     if let Some(secs) = left {
         line += &format!(" · {}", time_left_text(secs));
     }
@@ -834,8 +860,12 @@ const PACE_SETTLE_MS: u64 = 2_000;
 const STALL_MS: u64 = 4_000;
 
 impl Pace {
-    /// Take a status of the job (its elapsed time and bytes done).
+    /// Take a status of the job (its elapsed time and bytes done). Fewer
+    /// bytes than before start over: the job reads back what it copied.
     pub fn sample(&mut self, elapsed_ms: u64, bytes_done: u64) {
+        if self.samples.back().is_some_and(|&(_, b)| bytes_done < b) {
+            self.samples.clear();
+        }
         match self.samples.back() {
             Some(&(t, _)) if elapsed_ms <= t => return,
             Some(&(_, b)) if bytes_done > b => self.moved_at = elapsed_ms,
@@ -959,6 +989,37 @@ impl SpeedGraph {
     }
 }
 
+/// How much was read back, 0 to 1, of a copy whose files all arrived and
+/// that still reads them back; `None` for every other job, and from an agent
+/// that does not count this.
+pub fn read_back_share(job: &JobStatus) -> Option<f32> {
+    (is_running(job)
+        && job.bytes_total > 0
+        && job.bytes_done >= job.bytes_total
+        && job.bytes_read_back < job.bytes_to_read_back)
+        .then(|| (job.bytes_read_back as f64 / job.bytes_to_read_back as f64) as f32)
+}
+
+/// The bytes that tell how fast `job` is now: copied, or read back.
+fn bytes_moved(job: &JobStatus) -> u64 {
+    match read_back_share(job) {
+        Some(_) => job.bytes_read_back,
+        None => job.bytes_done,
+    }
+}
+
+/// How far a file being copied is, 0 to 1, and whether that is of reading
+/// it back; `None` from an agent that does not say.
+pub fn file_share(f: &gannet_api::v1::JobFile) -> Option<(f32, bool)> {
+    let bytes = f.bytes.filter(|_| f.state == "copying")?;
+    let share = if f.size == 0 {
+        1.0
+    } else {
+        (bytes as f64 / f.size as f64).min(1.0) as f32
+    };
+    Some((share, f.reading_back))
+}
+
 /// How much of `job`'s data is at the target, 0 to 1.
 fn share_done(job: &JobStatus) -> f32 {
     if job.bytes_total == 0 {
@@ -973,6 +1034,10 @@ fn share_done(job: &JobStatus) -> f32 {
 pub fn time_left_with(job: &JobStatus, speed: Option<u64>) -> Option<u64> {
     if !is_running(job) || job.bytes_total == 0 {
         return None;
+    }
+    if read_back_share(job).is_some() {
+        let left = job.bytes_to_read_back.saturating_sub(job.bytes_read_back);
+        return speed.filter(|s| *s > 0).map(|s| left.div_ceil(s));
     }
     let rate = match speed {
         Some(s) => s,
@@ -1808,6 +1873,78 @@ mod tests {
         let done = JobRow::new(&job(1, JobState::Done, 10_000_000_000, 9000), false);
         assert_eq!(done.progress, "10 files · 10.0 GB · Verified");
         assert!(!done.show_bar);
+    }
+
+    /// Once everything arrived, a copy that reads its files back says so,
+    /// with the speed and the time left of that.
+    #[test]
+    fn the_read_back_after_a_copy_has_its_own_progress() {
+        let copied = JobStatus {
+            bytes_total: 10_000_000_000,
+            bytes_to_read_back: 9_000_000_000,
+            bytes_read_back: 4_000_000_000,
+            ..job(1, JobState::Running, 9_999_999_999, 10_000)
+        };
+        // Files are read back while others still arrive.
+        assert!(!JobRow::new(&copied, false).reading_back);
+        let mut s = Snapshot::default();
+        s.merge(copied.clone());
+        for t in 0..=3u64 {
+            s.merge(JobStatus {
+                bytes_done: 10_000_000_000,
+                bytes_to_read_back: 10_000_000_000,
+                bytes_read_back: 4_000_000_000 + t * 1_000_000_000,
+                elapsed_ms: 11_000 + t * 1000,
+                ..copied.clone()
+            });
+        }
+        let row = JobRow::with_pace(&s.jobs[&1], false, s.pace.get(&1));
+        assert!(row.reading_back && row.show_bar);
+        assert_eq!(row.percent, 70.);
+        assert_eq!(row.speed, "1.0 GB/s");
+        assert_eq!(
+            row.progress,
+            "Reading back 70% · 7.0 GB / 10.0 GB · less than a minute left"
+        );
+        assert_eq!(
+            live_summary(&s).unwrap(),
+            "1.0 GB/s · 1 running · less than a minute left"
+        );
+        s.pace.clear();
+        assert_eq!(live_summary(&s).unwrap(), "1 running");
+        // An agent that does not count it: as before.
+        let old = JobStatus {
+            bytes_to_read_back: 0,
+            bytes_read_back: 0,
+            ..s.jobs[&1].clone()
+        };
+        assert!(!JobRow::new(&old, false).reading_back);
+        assert_eq!(JobRow::new(&old, false).percent, 100.);
+    }
+
+    #[test]
+    fn a_file_being_copied_says_how_far_it_is() {
+        let file = |state: &str, size, bytes, reading_back| gannet_api::v1::JobFile {
+            state: state.into(),
+            size,
+            bytes,
+            reading_back,
+            ..Default::default()
+        };
+        assert_eq!(
+            file_share(&file("copying", 200, Some(50), false)),
+            Some((0.25, false))
+        );
+        assert_eq!(
+            file_share(&file("copying", 200, Some(100), true)),
+            Some((0.5, true))
+        );
+        assert_eq!(
+            file_share(&file("copying", 0, Some(0), false)),
+            Some((1., false))
+        );
+        assert_eq!(file_share(&file("copying", 200, None, false)), None);
+        assert_eq!(file_share(&file("done", 200, Some(200), false)), None);
     }
 
     /// Time left follows the recent speed, not the whole run's average; a

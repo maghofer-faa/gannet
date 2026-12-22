@@ -491,6 +491,8 @@ fn progress_counts_and_cancel() {
     a.ended.sort_unstable();
     let all: Vec<u64> = j.records().unwrap().iter().map(|r| r.entry.id).collect();
     assert_eq!((a.receiving, a.arrived, a.ended), (vec![], vec![], all));
+    assert!(a.amounts.is_empty());
+    assert_eq!(progress.bytes_to_read_back.load(Ordering::Relaxed), 0);
     e.assert_mirrored();
 
     // A resume counts the files already there as done, and as skipped so the
@@ -551,8 +553,8 @@ impl PartialSink for FlakySink {
     ) -> std::io::Result<Box<dyn PartialWriter>> {
         self.inner.resume(rel, size, at, hasher)
     }
-    fn read_back(&self, rel: &str) -> std::io::Result<(u64, Digest)> {
-        self.inner.read_back(rel)
+    fn read_back(&self, rel: &str, read: &mut dyn FnMut(u64)) -> std::io::Result<(u64, Digest)> {
+        self.inner.read_back(rel, read)
     }
 }
 
@@ -565,9 +567,12 @@ fn local_write_failure_fails_that_file_and_others_still_arrive() {
         inner: DirectSink::new(&e.dst, 8192),
         bad,
     };
+    let progress = Arc::new(Progress::default());
     let cfg = ReceiveConfig {
         streams: 3,
         window: 20_000,
+        read_back: true,
+        progress: Some(Arc::clone(&progress)),
         ..Default::default()
     };
     let mut journal = MemJournal::default();
@@ -587,6 +592,13 @@ fn local_write_failure_fails_that_file_and_others_still_arrive() {
         report.failed
     );
     assert_eq!(report.verified, 29);
+    // Nothing is left to read back, though that file never was.
+    let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    assert!(get(&progress.bytes_to_read_back) > 0);
+    assert_eq!(
+        get(&progress.bytes_read_back),
+        get(&progress.bytes_to_read_back)
+    );
     assert!(!join_rel(&e.dst, bad).exists());
     assert!(!join_rel(&e.dst, &format!("{bad}.partial")).exists());
 
@@ -1607,14 +1619,16 @@ impl PartialSink for RottingSink {
     ) -> std::io::Result<Box<dyn PartialWriter>> {
         self.inner.resume(rel, size, at, hasher)
     }
-    fn read_back(&self, rel: &str) -> std::io::Result<(u64, Digest)> {
-        self.inner.read_back(rel)
+    fn read_back(&self, rel: &str, read: &mut dyn FnMut(u64)) -> std::io::Result<(u64, Digest)> {
+        self.inner.read_back(rel, read)
     }
 }
 
 fn run_read_back(e: &Env, dst: &Path, read_back: bool) -> ReceiveReport {
     fs::create_dir_all(dst).unwrap();
+    let progress = Arc::new(Progress::default());
     let cfg = ReceiveConfig {
+        progress: Some(Arc::clone(&progress)),
         streams: 2,
         read_back,
         ..Default::default()
@@ -1624,14 +1638,24 @@ fn run_read_back(e: &Env, dst: &Path, read_back: bool) -> ReceiveReport {
         root: dst.to_path_buf(),
         bad: "reel0/f_0003.dpx",
     };
-    receive(
+    let report = receive(
         &e.remote(),
         &mut MemJournal::default(),
         &mut StdFs::new(dst),
         &sink,
         &cfg,
     )
-    .unwrap()
+    .unwrap();
+    // What is to be read back is what arrived, and all of that was read.
+    let get = |n: &AtomicU64| n.load(Ordering::Relaxed);
+    let all = if read_back {
+        get(&progress.bytes_total)
+    } else {
+        0
+    };
+    assert_eq!(get(&progress.bytes_to_read_back), all);
+    assert_eq!(get(&progress.bytes_read_back), all);
+    report
 }
 
 #[test]
@@ -1789,18 +1813,36 @@ fn current_files_follow_each_stream() {
 #[test]
 fn a_file_is_received_arrives_and_ends_or_is_given_back() {
     let p = Progress::default();
-    [3, 1, 2, 4].iter().for_each(|f| p.began(*f));
+    [3, 1, 2, 4].iter().for_each(|f| p.began(*f, 0));
     p.gave_back(1);
     p.arrived(2);
     p.arrived(4);
     p.ended(2);
-    p.began(1);
+    p.began(1, 4096);
+    p.received(3, 10);
+    p.read_back(4, 5);
+    p.read_back(4, 7);
     let a = p.activity();
+    let amount = |received, read_back| Amount {
+        received,
+        read_back,
+    };
+    assert_eq!(
+        a.amounts,
+        [
+            (3, amount(10, None)),
+            (1, amount(4096, None)),
+            (4, amount(0, Some(7)))
+        ]
+        .into()
+    );
+    assert_eq!(p.bytes_read_back.load(Ordering::Relaxed), 7);
     assert_eq!(a.receiving, [3, 1]);
     assert_eq!(a.arrived, [4]);
     assert_eq!(a.ended, [2]);
     p.gave_back(4);
     assert!(p.activity().arrived.is_empty());
+    assert_eq!(p.activity().amounts.len(), 2);
 }
 
 #[test]

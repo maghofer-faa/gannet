@@ -56,11 +56,28 @@ pub struct Progress {
     pub bytes_skipped: AtomicU64,
     /// Files that failed so far.
     pub files_failed: AtomicU64,
+    /// With [`ReceiveConfig::read_back`]: bytes of the files that arrived in
+    /// this run, all to be read back, and how many of those were.
+    pub bytes_to_read_back: AtomicU64,
+    /// See [`bytes_to_read_back`](Self::bytes_to_read_back).
+    pub bytes_read_back: AtomicU64,
     cancel: AtomicBool,
     /// The file each stream is receiving now, by stream.
     current: Mutex<Vec<(u64, String)>>,
     next_stream: AtomicU64,
     activity: Mutex<Activity>,
+    /// Apart from `activity`, whose lists can be long to copy: this one
+    /// changes with every block.
+    amounts: Mutex<HashMap<FileId, Amount>>,
+}
+
+/// How far one file is.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Amount {
+    /// Bytes of it that arrived, with those an earlier run left.
+    pub received: u64,
+    /// Bytes of it read back from disk, once that began.
+    pub read_back: Option<u64>,
 }
 
 /// What a running job did with its files so far, by journal ID.
@@ -72,6 +89,8 @@ pub struct Activity {
     pub arrived: Vec<FileId>,
     /// Put in place or failed in this run, in the order they ended.
     pub ended: Vec<FileId>,
+    /// How far the files in `receiving` and `arrived` are.
+    pub amounts: HashMap<FileId, Amount>,
 }
 
 impl Progress {
@@ -106,12 +125,30 @@ impl Progress {
 
     /// The files this run is copying and the ones it is through with.
     pub fn activity(&self) -> Activity {
-        lock(&self.activity).clone()
+        let mut a = lock(&self.activity).clone();
+        a.amounts.clone_from(&lock(&self.amounts));
+        a
     }
 
-    fn began(&self, file: FileId) {
-        let mut a = lock(&self.activity);
-        a.receiving.push(file);
+    /// `file` is being received; `at` bytes of it were there before.
+    fn began(&self, file: FileId, at: u64) {
+        lock(&self.activity).receiving.push(file);
+        self.received(file, at);
+    }
+
+    /// `bytes` of `file` arrived so far.
+    fn received(&self, file: FileId, bytes: u64) {
+        lock(&self.amounts).entry(file).or_default().received = bytes;
+    }
+
+    /// `bytes` of `file` were read back so far.
+    fn read_back(&self, file: FileId, bytes: u64) {
+        let before = {
+            let mut amounts = lock(&self.amounts);
+            let amount = amounts.entry(file).or_default();
+            amount.read_back.replace(bytes).unwrap_or(0)
+        };
+        Self::add(&self.bytes_read_back, bytes.saturating_sub(before));
     }
 
     fn arrived(&self, file: FileId) {
@@ -125,6 +162,7 @@ impl Progress {
         let mut a = lock(&self.activity);
         a.arrived.retain(|f| *f != file);
         a.ended.push(file);
+        lock(&self.amounts).remove(&file);
     }
 
     /// `file` goes back to the queue.
@@ -132,6 +170,7 @@ impl Progress {
         let mut a = lock(&self.activity);
         a.receiving.retain(|f| *f != file);
         a.arrived.retain(|f| *f != file);
+        lock(&self.amounts).remove(&file);
     }
 
     fn set_current(&self, stream: u64, path: Option<&str>) {
@@ -1598,7 +1637,7 @@ fn worker<P: PartialSink>(
     let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
     let error = std::thread::scope(|s| {
         let broken = &broken;
-        s.spawn(move || write_loop(sink, ckpt, wrx, &pool_tx, tx, broken));
+        s.spawn(move || write_loop(sink, ckpt, wrx, &pool_tx, tx, broken, progress));
         let mut net = NetLoop {
             conn: &mut conn,
             window: window.max(1),
@@ -1613,6 +1652,7 @@ fn worker<P: PartialSink>(
             retiring: false,
             listing,
             stream: progress.next_stream.fetch_add(1, Ordering::Relaxed),
+            read_back: ckpt.read_back,
         };
         let error = net.run(queue);
         let retired = net.retiring;
@@ -1656,6 +1696,8 @@ struct NetLoop<'a> {
     listing: &'a AtomicBool,
     /// This stream, for [`Progress::current_files`].
     stream: u64,
+    /// Finished files are read back from disk.
+    read_back: bool,
 }
 
 impl NetLoop<'_> {
@@ -1710,14 +1752,15 @@ impl NetLoop<'_> {
                 let _ = self.conn.send(&Msg::Bye);
                 return None;
             };
-            let (front_req, remote, size) = (*front_req, front.remote, front.entry.size);
+            let (front_req, remote, local, size) =
+                (*front_req, front.remote, front.local, front.entry.size);
             if !self.active {
                 if self.wtx.send(WriteCmd::Open(front.clone())).is_err() {
                     return self.abort("writer stopped");
                 }
                 self.progress
                     .set_current(self.stream, Some(&front.entry.rel_path));
-                self.progress.began(front.local);
+                self.progress.began(front.local, front.resume_at);
                 self.active = true;
                 got = front.resume_at;
             }
@@ -1744,6 +1787,7 @@ impl NetLoop<'_> {
                         return self.abort("writer stopped");
                     }
                     got += n;
+                    self.progress.received(local, got);
                     outstanding -= n;
                     self.conn.got_data = true;
                     Progress::add(&self.progress.bytes_done, n);
@@ -1768,6 +1812,9 @@ impl NetLoop<'_> {
                     let Some(hash) = hash else {
                         return self.abort("whole-file read ended without hash");
                     };
+                    if self.read_back {
+                        Progress::add(&self.progress.bytes_to_read_back, size);
+                    }
                     self.finish_front(WriteCmd::End(Digest(hash)));
                 }
                 // It changed since it was listed, or the listing was out of
@@ -1900,6 +1947,7 @@ fn write_loop<P: PartialSink>(
     pool: &mpsc::Sender<Vec<u8>>,
     tx: &mpsc::Sender<Event>,
     broken: &Mutex<Option<String>>,
+    progress: &Progress,
 ) {
     let fail = |why: String| {
         let mut b = broken.lock().unwrap_or_else(|p| p.into_inner());
@@ -1964,13 +2012,15 @@ fn write_loop<P: PartialSink>(
                 let Some((work, writer, hasher, err)) = cur.take() else {
                     continue;
                 };
+                let (local, size) = (work.local, work.entry.size);
                 let ev = match (err, writer) {
                     (FileErr::None, Some(w)) => match w.finish() {
                         Ok(len) => {
                             let got = hasher.finish();
                             // Only worth reading back what arrived intact.
                             let on_disk = (ckpt.read_back && got == expected).then(|| {
-                                sink.read_back(&work.entry.partial_path())
+                                let mut read = |n| progress.read_back(work.local, n);
+                                sink.read_back(&work.entry.partial_path(), &mut read)
                                     .map(|(_, d)| d)
                                     .map_err(|e| e.to_string())
                             });
@@ -2000,6 +2050,11 @@ fn write_loop<P: PartialSink>(
                     },
                     _ => Event::Retry { work },
                 };
+                // Also when it was not worth reading or could not be read:
+                // nothing of it is left to read back.
+                if ckpt.read_back {
+                    progress.read_back(local, size);
+                }
                 let _ = tx.send(ev);
             }
             WriteCmd::Refuse(why, flag) => {

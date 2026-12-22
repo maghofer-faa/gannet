@@ -151,6 +151,8 @@ pub struct Semantic {
     pub failed: Hsla,
     /// Done (the mark only).
     pub done: Hsla,
+    /// The bar of files that arrived and are read back.
+    pub reading_back: Hsla,
     /// The empty part of a bar or graph.
     pub track: Hsla,
     /// A bar that stands still.
@@ -166,6 +168,7 @@ pub fn semantic(cx: &App) -> Semantic {
         attention: rgb(0xe0a84a).into(),
         failed: rgb(0xe06c6c).into(),
         done: rgb(0x5cb87a).into(),
+        reading_back: rgb(0x2e6b44).into(),
         track: rgb(0x1a1b1d).into(),
         idle: rgb(0x4b4d52).into(),
     }

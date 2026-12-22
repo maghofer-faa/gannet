@@ -929,7 +929,7 @@ impl JobDetail {
 /// The columns of the Files tab beside the file's path.
 const FILE_MARK: gpui_kit::Pixels = px(26.);
 const FILE_SIZE: gpui_kit::Pixels = px(84.);
-const FILE_STATE: gpui_kit::Pixels = px(92.);
+const FILE_STATE: gpui_kit::Pixels = px(148.);
 const FILE_HASH: gpui_kit::Pixels = px(240.);
 const FILE_ROW: gpui_kit::Pixels = px(23.);
 
@@ -979,6 +979,9 @@ fn file_row(
         "kept" => ("Kept", dim),
         _ => ("", dim),
     };
+    // How far it is, from an agent that says so.
+    let share = crate::model::file_share(f);
+    let reading_back = share.is_some_and(|(_, back)| back);
     let mark = |id: &str, icon: IconName, color| {
         div()
             .id(SharedString::from(format!("{id}-{}", f.path)))
@@ -1002,7 +1005,8 @@ fn file_row(
                             this.child(mark("file-copied", IconName::Check, sem.done))
                         })
                         .when(copying, |this| {
-                            this.child(mark("file-copying", IconName::Play, theme.link))
+                            let color = if reading_back { sem.done } else { theme.link };
+                            this.child(mark("file-copying", IconName::Play, color))
                         }),
                 )
                 .child(
@@ -1025,8 +1029,25 @@ fn file_row(
                         .flex_none()
                         .w(FILE_STATE)
                         .pl_4()
+                        .pr_3()
                         .text_color(color)
-                        .child(label),
+                        .child(match share {
+                            None => label.into_any_element(),
+                            Some((share, back)) => {
+                                let percent = format!("{:.0}%", (share * 100.).floor());
+                                let (id, text, color) = if back {
+                                    let text = format!("Reading back {percent}");
+                                    ("file-reading", text, sem.reading_back)
+                                } else {
+                                    ("file-bar", percent, theme.progress_bar)
+                                };
+                                div()
+                                    .id(SharedString::from(format!("{id}-{}", f.path)))
+                                    .test_support()
+                                    .child(crate::ui::bar(share, text, color, cx))
+                                    .into_any_element()
+                            }
+                        }),
                 )
                 .child(
                     div()

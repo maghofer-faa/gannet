@@ -7,8 +7,8 @@ use gpui_kit::component::{
     input::{InputState, Position},
 };
 use gpui_kit::{
-    AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, TestSupportExt as _, Window, div,
+    AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, TestSupportExt as _, Window, div, px,
 };
 
 /// A field's error under it: the danger color and an icon, as the form
@@ -62,4 +62,37 @@ pub fn online_dot(online: bool, cx: &App) -> impl IntoElement + use<> {
         .size_2()
         .rounded_full()
         .bg(if online { sem.done } else { sem.idle })
+}
+
+/// A flat bar with `text` on it.
+pub fn bar(share: f32, text: String, color: Hsla, cx: &App) -> impl IntoElement {
+    let sem = crate::palette::semantic(cx);
+    div()
+        .relative()
+        .w_full()
+        .h(px(15.))
+        .bg(sem.track)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(gpui_kit::relative(share.clamp(0., 1.)))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .line_height(px(13.))
+                .text_color(gpui_kit::white())
+                .child(text),
+        )
 }

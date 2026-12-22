@@ -124,6 +124,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
         o.path.rsplit('/').next().unwrap_or(&o.path).to_owned()
     };
     let row = JobRow {
+        reading_back: false,
         id: outbound_id(o.id),
         status,
         state: word,
@@ -166,6 +167,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
 /// A card for an offer from another PC, waiting for this PC's answer.
 pub fn offer_card(o: &crate::remote_view::OfferCard) -> Card {
     let row = JobRow {
+        reading_back: false,
         id: OFFER_BASE | (o.id & (OFFER_BASE - 1)),
         status: RowStatus::NeedsDecision,
         state: "Wants to send",
@@ -234,6 +236,7 @@ pub fn sent_card(d: &SentDrop) -> Card {
         )
     };
     let row = JobRow {
+        reading_back: false,
         id,
         status,
         state: word,

@@ -114,12 +114,20 @@ impl JobsView {
             .min_h(px(24.));
         if let Some(job) = card.job.as_ref().filter(|j| running && j.bytes_total > 0) {
             let speed = card.pace.as_ref().and_then(Pace::speed);
-            let mut facts = vec![format!(
-                "{} of {}",
-                human_bytes(job.bytes_done),
-                human_bytes(job.bytes_total)
-            )];
-            facts.push(row.speed.clone());
+            let mut facts = vec![if row.reading_back {
+                format!(
+                    "{} of {} read back",
+                    human_bytes(job.bytes_read_back),
+                    human_bytes(job.bytes_to_read_back)
+                )
+            } else {
+                format!(
+                    "{} of {}",
+                    human_bytes(job.bytes_done),
+                    human_bytes(job.bytes_total)
+                )
+            }];
+            facts.extend(Some(row.speed.clone()).filter(|s| !s.is_empty()));
             facts.extend(time_left_with(job, speed).map(time_left_text));
             let mut how = Vec::new();
             if job.streams > 0 {
@@ -422,12 +430,7 @@ fn facts_pane(
         .when(card.row.running && card.row.show_bar, |this| {
             let color = crate::palette::semantic(cx).outbound.opacity(0.55);
             let percent = format!("{:.0}%", card.row.percent.floor());
-            this.child(super::table::bar(
-                card.row.percent / 100.,
-                percent,
-                color,
-                cx,
-            ))
+            this.child(crate::ui::bar(card.row.percent / 100., percent, color, cx))
         })
         .when(!buttons.is_empty(), |this| {
             this.child(h_flex().pt_1().gap_1p5().children(buttons))
