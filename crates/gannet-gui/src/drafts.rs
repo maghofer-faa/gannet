@@ -198,6 +198,35 @@ pub fn missing(v: &FormValues) -> Option<&'static str> {
     }
 }
 
+/// Where what `v` copies ends up: "Arrives as …\out\reel1". `None` while the
+/// source or the target is open, or another PC decides.
+pub fn landing(v: &FormValues) -> Option<String> {
+    let dest = v.get(Field::Dest).trim();
+    if dest.is_empty() || v.send_to.is_some() {
+        return None;
+    }
+    if !v.local {
+        // A shared folder's contents go into the target itself.
+        return (!v.get(Field::Export).trim().is_empty())
+            .then(|| format!("Its contents arrive directly in {}", short_path(dest)));
+    }
+    match v.local_sources.as_slice() {
+        [] => None,
+        [one] => {
+            let path = std::path::Path::new(dest).join(file_name(one));
+            Some(format!(
+                "Arrives as {}",
+                short_path(&path.to_string_lossy())
+            ))
+        }
+        many => Some(format!(
+            "{} items arrive in {}",
+            many.len(),
+            short_path(dest)
+        )),
+    }
+}
+
 /// A draft's row in the list.
 pub fn row(d: &Draft) -> JobRow {
     let v = &d.values;

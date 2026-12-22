@@ -318,6 +318,22 @@ impl RowStatus {
         }
     }
 
+    /// Its place in the list: decisions (0), copies not finished (1), what
+    /// is being set up (2), then what has ended (3).
+    pub fn rank(self) -> u8 {
+        match self {
+            Self::NeedsDecision => 0,
+            Self::Running
+            | Self::Cancelling
+            | Self::Queued
+            | Self::Waiting
+            | Self::Paused
+            | Self::Interrupted => 1,
+            Self::Draft => 2,
+            Self::Done | Self::DoneWithErrors | Self::Failed | Self::Cancelled => 3,
+        }
+    }
+
     /// The word shown with the state's icon.
     pub fn label(self) -> &'static str {
         match self {
@@ -566,44 +582,120 @@ pub fn time_left_text_short(secs: u64) -> String {
     }
 }
 
-/// What to do about a copy that failed, by its error, when that is clear.
-pub fn failure_hint(error: &str) -> Option<&'static str> {
+/// Why a copy failed, for people: the cause and what to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailureHelp {
+    /// One or two sentences.
+    pub text: String,
+    /// Another target would help.
+    pub change_target: bool,
+}
+
+/// What `error`, which ended a copy into `dest`, means and what to do. An
+/// error gannet does not know is told as it is, without its technical ends.
+pub fn failure_help(error: &str, dest: &str) -> FailureHelp {
     let e = error.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|w| e.contains(w));
+    let dest = dest.trim_end_matches(['/', '\\']).to_ascii_lowercase();
+    // "cannot create Q:\Archive\Documents: …" and the like: about the target
+    // when it names it, and more than a drive.
+    let on_target = e.starts_with("destination ") || (dest.len() > 2 && e.contains(&dest));
+    let help = |text: &str, change_target| FailureHelp {
+        text: text.to_owned(),
+        change_target,
+    };
     if has(&[
         "no space",
         "disk full",
         "not enough space",
-        "os error 112",
-        "os error 28",
+        "os error 112)",
+        "os error 28)",
     ]) {
-        Some("The target disk is full: free some space, then Resume")
+        help(
+            "The target disk is full. Free some space and retry, or change the target.",
+            true,
+        )
     } else if has(&[
         "access is denied",
         "permission denied",
         "os error 5)",
-        "os error 13",
+        "os error 13)",
     ]) {
-        Some("No permission to write there: pick another folder or check its rights")
+        if on_target {
+            help(
+                "No permission to write to the target. Change the target, or check the rights \
+                 of its folder.",
+                true,
+            )
+        } else {
+            help(
+                "Access was denied. Check the rights of the source and the target.",
+                true,
+            )
+        }
     } else if has(&["stopped by the sending pc"]) {
-        Some("The other PC stopped sending it")
+        help("The other PC stopped sending it.", false)
     } else if has(&["not exported", "no such root"]) {
-        Some("The other PC no longer shares that folder")
+        help("The other PC no longer shares that folder.", false)
     } else if has(&[
         "connection refused",
+        "actively refused",
         "timed out",
         "unreachable",
         "forcibly closed",
         "connection reset",
-        "os error 10060",
-        "os error 10061",
-        "os error 10054",
+        "os error 10060)",
+        "os error 10061)",
+        "os error 10054)",
     ]) {
-        Some("The other PC could not be reached: check it is on and visible, then Resume")
+        help(
+            "The other PC could not be reached. Check that it is on and visible, then retry.",
+            false,
+        )
     } else if has(&["fingerprint", "key does not match", "not the device"]) {
-        Some("A different PC answered at that address")
+        help("A different PC answered at that address.", false)
+    } else if has(&[
+        "cannot find the",
+        "no such file or directory",
+        "device is not ready",
+        "network path was not found",
+        "network name cannot be found",
+    ]) {
+        if on_target {
+            help(
+                "The target can't be reached. Connect its drive and retry, or change the \
+                 target.",
+                true,
+            )
+        } else {
+            help(
+                "A file or folder it needs isn't there. Check that the source and the target \
+                 are still in place, then retry.",
+                true,
+            )
+        }
     } else {
-        None
+        help(&plain_error(error), on_target)
+    }
+}
+
+/// `error` as a sentence: without the part of gannet it came from and
+/// without the system's error number.
+fn plain_error(error: &str) -> String {
+    let mut e = error.trim();
+    for prefix in ["transfer error: ", "destination I/O error: ", "io: "] {
+        e = e.strip_prefix(prefix).unwrap_or(e);
+    }
+    if let Some((before, number)) = e.rsplit_once(" (os error ")
+        && number.trim_end_matches(')').parse::<i64>().is_ok()
+    {
+        e = before;
+    }
+    let mut chars = e.chars();
+    match chars.next() {
+        // A path keeps its case.
+        Some(c) if !e.contains(['/', '\\']) => c.to_uppercase().chain(chars).collect(),
+        _ => e.to_owned(),
     }
 }
 
@@ -1341,17 +1433,27 @@ mod tests {
 
     #[test]
     fn a_failure_says_what_to_do_first() {
+        let help = |e: &str| failure_help(e, r"Q:\Archive\Documents");
+        let full =
+            help("destination I/O error: There is not enough space on the disk. (os error 112)");
+        assert!(full.text.starts_with("The target disk is full"));
+        assert!(full.change_target);
+        let away = help("transfer error: io: No connection could be made (os error 10061)");
+        assert!(away.text.contains("could not be reached") && !away.change_target);
+        // The target's drive is gone: another target helps.
+        let gone = help(
+            r"cannot create Q:\Archive\Documents: The system cannot find the path specified. (os error 3)",
+        );
+        assert!(gone.text.starts_with("The target can't be reached"));
+        assert!(gone.change_target);
+        // The same about something else is not blamed on the target.
+        let other = help(r"C:\in\a.txt: The system cannot find the file specified. (os error 2)");
+        assert!(!other.text.contains("The target can't"));
+        // One it does not know is told plainly.
         assert_eq!(
-            failure_hint(
-                "destination I/O error: There is not enough space on the disk. (os error 112)"
-            ),
-            Some("The target disk is full: free some space, then Resume")
+            help("transfer error: something else (os error 7)").text,
+            "Something else"
         );
-        assert!(
-            failure_hint("transfer error: io: No connection could be made (os error 10061)")
-                .is_some_and(|h| h.contains("could not be reached"))
-        );
-        assert_eq!(failure_hint("something else"), None);
     }
 
     #[test]

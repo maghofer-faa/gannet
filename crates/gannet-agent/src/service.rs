@@ -2664,14 +2664,20 @@ impl Agent for AgentService {
         if !path.is_absolute() {
             return Err(Status::invalid_argument("give a full path"));
         }
-        let (free, total) =
-            tokio::task::spawn_blocking(move || gannet_sys::direct::disk_space(&path))
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?
-                .map_err(|e| Status::not_found(e.to_string()))?;
+        let ((free, total), new_folder) = tokio::task::spawn_blocking(move || {
+            gannet_sys::direct::disk_space(&path).map(|space| (space, !path.exists()))
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))?
+        // Not found: no disk there now, so nothing could be copied to it.
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::PermissionDenied => Status::permission_denied(e.to_string()),
+            _ => Status::not_found(e.to_string()),
+        })?;
         Ok(Response::new(gannet_api::v1::DiskSpaceReply {
             free,
             total,
+            new_folder,
         }))
     }
 

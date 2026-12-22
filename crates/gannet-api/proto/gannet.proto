@@ -199,6 +199,8 @@ message DiskSpaceReply {
   // Bytes this account may still write, and the disk's size.
   uint64 free = 1;
   uint64 total = 2;
+  // The folder is not there yet; a copy into it makes it.
+  bool new_folder = 3;
 }
 
 message ListOutboundRequest {}

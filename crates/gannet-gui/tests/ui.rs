@@ -53,6 +53,8 @@ struct FakeAgent {
     previews: Arc<Mutex<Vec<gannet_api::v1::PreviewRequest>>>,
     /// An agent from before drops had filters.
     old: Arc<std::sync::atomic::AtomicBool>,
+    /// Also has a copy that failed: its target drive was gone.
+    broken: Arc<std::sync::atomic::AtomicBool>,
     /// A fresh install: no job, offer or sent item yet.
     fresh: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -62,6 +64,34 @@ const NOT_A_FOLDER: &str = "export scans: /scans is not a folder";
 const NO_SUCH_ACCOUNT: &str = "allowed_users[1]: no such account";
 /// Why the fake agent's accepted save needs a restart.
 const LISTEN_LATER: &str = "Listening on 0.0.0.0:7701 starts after a restart (now none).";
+
+/// Two copies on this PC that have ended: one failed, one done later.
+fn ended_jobs() -> [JobStatus; 2] {
+    let (source, dest) = if cfg!(windows) {
+        (r"C:\in\Documents", r"Q:\Archive\Documents")
+    } else {
+        ("/in/Documents", "/gone/Documents")
+    };
+    let failed = JobStatus {
+        id: 8,
+        state: JobState::Failed as i32,
+        from: "local".into(),
+        source: source.into(),
+        dest: dest.into(),
+        started_unix: 1_797_000_000,
+        elapsed_ms: 1_000,
+        error: format!("{dest}: The system cannot find the path specified. (os error 3)"),
+        ..Default::default()
+    };
+    let done = JobStatus {
+        id: 7,
+        state: JobState::Done as i32,
+        started_unix: 1_797_000_500,
+        error: String::new(),
+        ..failed.clone()
+    };
+    [failed, done]
+}
 
 impl FakeAgent {
     fn is_fresh(&self) -> bool {
@@ -228,7 +258,11 @@ impl Agent for FakeAgent {
             jobs: if self.is_fresh() {
                 Vec::new()
             } else {
-                vec![self.job(), self.done_job()]
+                let mut jobs = vec![self.job(), self.done_job()];
+                if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
+                    jobs.extend(ended_jobs());
+                }
+                jobs
             },
         }))
     }
@@ -472,11 +506,22 @@ impl Agent for FakeAgent {
 
     async fn disk_space(
         &self,
-        _: Request<gannet_api::v1::DiskSpaceRequest>,
+        r: Request<gannet_api::v1::DiskSpaceRequest>,
     ) -> Result<Response<gannet_api::v1::DiskSpaceReply>, Status> {
+        // Folders are told apart by name: on a drive that is gone, on a
+        // small disk, not made yet.
+        let path = r.into_inner().path;
+        if path.contains("gone") {
+            return Err(Status::not_found("no such disk"));
+        }
         Ok(Response::new(gannet_api::v1::DiskSpaceReply {
-            free: 1_900_000_000_000,
+            free: if path.contains("small") {
+                1_000
+            } else {
+                1_900_000_000_000
+            },
             total: 4_000_000_000_000,
+            new_folder: path.contains("new"),
         }))
     }
 
@@ -913,6 +958,27 @@ fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.click(SharedString::from(id.to_owned()), cx);
+    })
+    .unwrap();
+    settle(cx);
+}
+
+/// Open Devices & Exports by its tab, once the request to pair it counts
+/// has arrived.
+fn open_devices_tab(cx: &mut TestAppContext, handle: AnyWindowHandle, view: &Entity<JobsView>) {
+    pump(cx, view, |_| true);
+    let remote = cx.read(|cx| view.read(cx).remote_view().clone());
+    wait_until(cx, "the request to pair", |cx| {
+        cx.read(|cx| remote.read(cx).waiting_count() == 1)
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = window
+            .find_by_label("Devices & Exports (1)")
+            .bounds()
+            .center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
     })
     .unwrap();
     settle(cx);
@@ -1524,16 +1590,7 @@ async fn this_pc_is_renamed_and_its_exports_changed_in_place(cx: &mut TestAppCon
     let (handle, view, agent) = open(cx, "exports", RecentPeers::load(None)).await;
     pump(cx, &view, |v| v.has_jobs());
     let remote = cx.read(|cx| view.read(cx).remote_view().clone());
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let at = window
-            .find_by_label("Devices & Exports (1)")
-            .bounds()
-            .center();
-        window.pointer_down(at, MouseButton::Left, cx);
-        window.pointer_up(at, MouseButton::Left, cx);
-    })
-    .unwrap();
+    open_devices_tab(cx, handle, &view);
     wait_until(cx, "the settings", |cx| {
         cx.read(|cx| remote.read(cx).exports().is_some())
     });
@@ -1818,16 +1875,7 @@ async fn a_lost_agent_keeps_the_last_list_and_says_how_to_start_it(cx: &mut Test
 #[gpui_kit::test]
 async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAppContext) {
     let (handle, view, agent) = open(cx, "remote", RecentPeers::load(None)).await;
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let at = window
-            .find_by_label("Devices & Exports (1)")
-            .bounds()
-            .center();
-        window.pointer_down(at, MouseButton::Left, cx);
-        window.pointer_up(at, MouseButton::Left, cx);
-    })
-    .unwrap();
+    open_devices_tab(cx, handle, &view);
     settle(cx);
     cx.read(|cx| {
         assert_eq!(
@@ -2100,18 +2148,19 @@ async fn cards_are_selected_decided_and_started_in_place(cx: &mut TestAppContext
     use gannet_api::v1::ConflictPolicy;
     let (handle, view, agent) = open(cx, "cards", RecentPeers::default()).await;
     pump(cx, &view, |v| v.has_jobs());
-    // An offer, what this PC sent and what is copied from it come first,
-    // then the jobs.
+    // What waits for a decision (the offer, then job 5's conflicts) comes
+    // before what is under way: what this PC sent, what is copied from it
+    // and the running job.
     let ids = cx.read(|cx| view.read(cx).card_ids());
     assert_eq!(ids.len(), 5);
-    assert_eq!(ids[3..], [5, 1]);
+    assert_eq!((ids[1], ids[4]), (5, 1));
     press(cx, handle, "down");
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(ids[0])));
+    press(cx, handle, "down");
+    cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(5)));
     for _ in 0..3 {
         press(cx, handle, "down");
     }
-    cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(5)));
-    press(cx, handle, "down");
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(1)));
     press(cx, handle, "down");
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(1), "stays on the last"));
@@ -2547,19 +2596,7 @@ async fn a_device_row_sends_and_copies_from(cx: &mut TestAppContext) {
         cx.read(|cx| !remote.read(cx).rows().is_empty())
     });
     let row = cx.read(|cx| remote.read(cx).rows()[0].clone());
-    let to_devices = |cx: &mut TestAppContext| {
-        cx.update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            let at = window
-                .find_by_label("Devices & Exports (1)")
-                .bounds()
-                .center();
-            window.pointer_down(at, MouseButton::Left, cx);
-            window.pointer_up(at, MouseButton::Left, cx);
-        })
-        .unwrap();
-        settle(cx);
-    };
+    let to_devices = |cx: &mut TestAppContext| open_devices_tab(cx, handle, &view);
 
     to_devices(cx);
     click(cx, handle, &format!("send-{}", row.key));
@@ -2594,4 +2631,138 @@ async fn a_device_row_sends_and_copies_from(cx: &mut TestAppContext) {
     click(cx, handle, "add-device-cancel");
     settle(cx);
     assert!(!shown(cx, handle, "add-address"));
+}
+
+/// The Target tile says where the files will be, and what is wrong with the
+/// target before Start: a drive that is gone stops it, too little room only
+/// warns.
+#[gpui_kit::test]
+async fn the_target_is_checked_before_start(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "target", RecentPeers::default()).await;
+    let (source, base) = if cfg!(windows) {
+        (r"C:\scans\reel1", r"D:\")
+    } else {
+        ("/scans/reel1", "/")
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.copy_here(vec![source.into()], window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    let aim = |cx: &mut TestAppContext, folder: &str| {
+        let dest = format!("{base}{folder}");
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| v.set_target_folder(draft, dest, window, cx));
+        })
+        .unwrap();
+        settle(cx);
+    };
+    let problem = format!("target-problem-{draft}");
+    let landing = format!("target-landing-{draft}");
+
+    aim(cx, "gone");
+    wait_until(cx, "the missing drive", |cx| shown(cx, handle, &problem));
+    assert!(shown(cx, handle, "draft-missing"));
+    assert!(!shown(cx, handle, &landing));
+    // Neither the button nor Ctrl+Enter starts it.
+    click(cx, handle, "new-copy-start");
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.start_draft(draft, window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    assert!(agent.submitted.lock().unwrap().is_empty());
+
+    aim(cx, "small");
+    wait_until(cx, "too little room", |cx| shown(cx, handle, &problem));
+    assert!(!shown(cx, handle, "draft-missing"), "it only warns");
+
+    aim(cx, "new");
+    wait_until(cx, "where it lands", |cx| shown(cx, handle, &landing));
+    assert!(!shown(cx, handle, &problem));
+    click(cx, handle, "new-copy-start");
+    pump(cx, &view, |v| v.drafts().is_empty());
+    assert_eq!(agent.submitted.lock().unwrap().len(), 1);
+}
+
+/// What has ended comes last, the latest first and with its time; one draft
+/// is shown in full and the others in a line; a copy that failed for its
+/// target offers another one.
+#[gpui_kit::test]
+async fn the_list_is_ordered_by_what_needs_you(cx: &mut TestAppContext) {
+    let agent = FakeAgent::default();
+    agent
+        .broken
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (handle, view, _agent) = open_on(cx, "order", RecentPeers::default(), agent).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let new_draft = |cx: &mut TestAppContext| {
+        click(cx, handle, "new-copy");
+        cx.read(|cx| view.read(cx).shown_draft().unwrap())
+    };
+    let first = new_draft(cx);
+    let second = new_draft(cx);
+    let ids = cx.read(|cx| view.read(cx).card_ids());
+    assert_eq!(ids[1], 5, "a decision");
+    assert_eq!(ids[4..], [1, second, first, 7, 8]);
+    assert!(shown(cx, handle, "ended-7"));
+    assert!(!shown(cx, handle, "ended-1"), "still running");
+
+    // The newest is open; a click on the other's line opens that instead.
+    let line = |id: u64| format!("draft-open-{id}");
+    assert!(!shown(cx, handle, &line(second)));
+    click(cx, handle, &line(first));
+    assert!(!shown(cx, handle, &line(first)));
+    assert!(shown(cx, handle, &line(second)));
+    cx.read(|cx| assert_eq!(view.read(cx).card_ids(), ids, "nothing moves"));
+
+    // Why it failed, in words, and Change target… beside Retry.
+    assert!(shown(cx, handle, "failure-8"));
+    assert!(shown(cx, handle, "resume-8"));
+    assert!(!shown(cx, handle, "change-target-7"));
+    click(cx, handle, "change-target-8");
+    settle(cx);
+    cx.read(|cx| {
+        let v = view.read(cx);
+        let draft = v.drafts().iter().find(|d| Some(d.id) == v.shown_draft());
+        let sources = &draft.unwrap().values.local_sources;
+        assert!(sources[0].ends_with("Documents"), "{sources:?}");
+    });
+}
+
+/// With an agent that can be started from here, its button does it.
+#[gpui_kit::test]
+async fn a_stopped_agent_is_started_with_a_button(cx: &mut TestAppContext) {
+    let endpoint = test_endpoint("startagent");
+    cx.executor().allow_parking();
+    let link = AgentLink::start(endpoint.clone()).unwrap();
+    cx.update(gpui_kit::init);
+    let (handle, view) = cx
+        .update(|cx| {
+            gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                cx.new(|cx| JobsView::with_recent(link, RecentPeers::load(None), window, cx))
+            })
+        })
+        .await
+        .expect("open test window");
+    pump(cx, &view, |v| {
+        *v.connection() == Connection::AgentNotRunning
+    });
+    assert!(
+        !shown(cx, handle, "start-agent"),
+        "nothing to start it with"
+    );
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            v.set_agent_starter(Arc::new(move || {
+                serve(endpoint.clone(), FakeAgent::default());
+                true
+            }));
+            cx.notify();
+        });
+    });
+    click(cx, handle, "start-agent");
+    pump(cx, &view, |v| v.has_jobs());
+    assert!(!shown(cx, handle, "start-agent"));
 }
