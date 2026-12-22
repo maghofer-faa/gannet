@@ -18,7 +18,7 @@ use crate::v1::{ConflictPolicy as ApiConflict, Filter, Pick, SubmitJobRequest};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct CopySpec {
     /// Files or folders on the agent's own machine (absolute paths): a
-    /// local copy, one job each. Empty for a copy from a sender.
+    /// local copy, one job for all of them. Empty for a copy from a sender.
     pub local_sources: Vec<PathBuf>,
     /// Sender agent, `host:port`.
     pub from: String,
@@ -75,28 +75,58 @@ pub struct FilterSpec {
 }
 
 impl CopySpec {
-    /// The requests that start this copy: one for a copy from a sender,
-    /// one per source for a local copy (without those that have nothing
-    /// ticked).
+    /// The requests that start this copy: one, except that a source with
+    /// the same name as an earlier one gets its own (they could not be told
+    /// apart in one job), and so does a whole drive, which has no name. A
+    /// source with nothing ticked is left out.
     pub fn requests(&self) -> Vec<SubmitJobRequest> {
         if self.local_sources.is_empty() {
             return vec![self.request()];
         }
-        self.local_sources
-            .iter()
-            .enumerate()
-            .map(|(ix, s)| (s, self.source_picks.get(ix).unwrap_or(&self.filter.picks)))
-            .filter(|(_, picks)| !picks.none_ticked())
-            .map(|(s, picks)| SubmitJobRequest {
-                filter: self.filter.with_picks(picks).to_api(),
-                from: String::new(),
-                root: String::new(),
-                sub_path: String::new(),
-                local_source: s.to_string_lossy().into_owned(),
-                r#move: self.move_sources,
-                ..self.request()
-            })
-            .collect()
+        let mut names = std::collections::HashSet::new();
+        let (mut together, mut alone) = (Vec::new(), Vec::new());
+        for (ix, path) in self.local_sources.iter().enumerate() {
+            let picks = self.source_picks.get(ix).unwrap_or(&self.filter.picks);
+            if picks.none_ticked() {
+                continue;
+            }
+            let name = source_name(path);
+            match name.filter(|n| names.insert(n.to_lowercase())) {
+                Some(name) => together.push((name, path, picks)),
+                None => alone.push((path, picks)),
+            }
+        }
+        if let [(_, path, picks)] = together[..] {
+            alone.insert(0, (path, picks));
+            together.clear();
+        }
+        let local = |picks: &Picks| SubmitJobRequest {
+            filter: self.filter.with_picks(picks).to_api(),
+            from: String::new(),
+            root: String::new(),
+            sub_path: String::new(),
+            r#move: self.move_sources,
+            ..self.request()
+        };
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let mut requests = Vec::new();
+        if !together.is_empty() {
+            let picks = Picks::new(together.iter().flat_map(|(name, _, picks)| {
+                picks.iter().map(move |(path, ticked)| match path {
+                    "" => ((*name).to_owned(), ticked),
+                    _ => (format!("{name}/{path}"), ticked),
+                })
+            }));
+            requests.push(SubmitJobRequest {
+                local_sources: together.iter().map(|(_, path, _)| text(path)).collect(),
+                ..local(&picks)
+            });
+        }
+        requests.extend(alone.into_iter().map(|(path, picks)| SubmitJobRequest {
+            local_source: text(path),
+            ..local(picks)
+        }));
+        requests
     }
 
     /// The request that starts this copy (from a sender).
@@ -118,11 +148,34 @@ impl CopySpec {
             auto_resume: self.no_auto_resume.then_some(false),
             expect_fingerprint: String::new(),
             local_source: String::new(),
+            local_sources: Vec::new(),
             r#move: false,
             sent_item: String::new(),
             sent_by: String::new(),
         }
     }
+}
+
+/// The name `path` has in a job with several sources, if it can be in one.
+pub fn source_name(path: &Path) -> Option<&str> {
+    path.file_name()?
+        .to_str()
+        .filter(|n| gannet_core::scan::validate_rel_path(n).is_ok())
+}
+
+/// The part of a job's picks that is about its source `name`, as when that
+/// is copied alone.
+pub fn picks_in(picks: &Picks, name: &str) -> Picks {
+    let inside = picks.iter().filter_map(|(path, ticked)| {
+        let rest = path.strip_prefix(name)?;
+        let rest = match rest.strip_prefix('/') {
+            Some(inside) => inside,
+            None if rest.is_empty() => "",
+            None => return None,
+        };
+        Some((rest.to_owned(), ticked))
+    });
+    Picks::new(inside)
 }
 
 /// Picks as the API carries them.

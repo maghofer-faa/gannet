@@ -1210,7 +1210,7 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn files_dropped_on_the_window_become_one_local_job_each(cx: &mut TestAppContext) {
+async fn files_dropped_on_the_window_become_one_local_job(cx: &mut TestAppContext) {
     let (handle, view, agent) = open(cx, "local", RecentPeers::load(None)).await;
     let (a, b, dest) = if cfg!(windows) {
         (r"C:\scans\reel1", r"C:\scans\take2.mov", r"D:\incoming")
@@ -1240,7 +1240,8 @@ async fn files_dropped_on_the_window_become_one_local_job_each(cx: &mut TestAppC
     click(cx, handle, &format!("dest-edit-{draft}"));
     type_into(cx, handle, field_id(Field::Dest), dest);
     click(cx, handle, "new-copy-start");
-    pump(cx, &view, |_| agent.submitted.lock().unwrap().len() == 2);
+    pump(cx, &view, |_| !agent.submitted.lock().unwrap().is_empty());
+    settle(cx);
     let expected = gannet_cli::parse_copy(["gannet", "copy", a, b, "--dest", dest])
         .unwrap()
         .requests();
@@ -1248,6 +1249,8 @@ async fn files_dropped_on_the_window_become_one_local_job_each(cx: &mut TestAppC
         agent.submitted.lock().unwrap().as_slice(),
         expected.as_slice()
     );
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].local_sources, [a, b]);
 
     // Removing a source, and back to a copy from another PC.
     cx.update_window(handle, |_, window, cx| {

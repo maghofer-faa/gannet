@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gannet_core::journal::{Journal, SqliteJournal};
 use gannet_core::lifecycle::FileState;
 use gannet_core::scan::join_rel;
+use gannet_core::sources::Source;
 
 /// What a move did with the originals.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,25 +26,28 @@ pub struct Moved {
 
 impl Moved {
     /// Nothing deleted under `source`, for one reason.
-    pub fn kept_all(source: &Path, why: &str) -> Self {
+    pub fn kept_all(source: &Source, why: &str) -> Self {
         Self {
             deleted: 0,
-            left: vec![(source.display().to_string(), why.to_owned())],
+            left: source
+                .paths()
+                .iter()
+                .map(|p| (p.display().to_string(), why.to_owned()))
+                .collect(),
         }
     }
 }
 
 /// Delete the originals of a finished local copy of `source` into `dest`
-/// (the folder the files landed in: for a folder, `dest` already ends in
-/// its name), going by the copy's journal at `journal`.
-pub fn delete_originals(source: &Path, dest: &Path, journal: &Path) -> Moved {
+/// (the folder the files landed in: for a single folder, `dest` already
+/// ends in its name), going by the copy's journal at `journal`.
+pub fn delete_originals(source: &Source, dest: &Path, journal: &Path) -> Moved {
     let records = match SqliteJournal::open(journal).and_then(|mut j| j.records()) {
         Ok(r) => r,
         Err(e) => {
             return Moved::kept_all(source, &format!("cannot read the copy's journal: {e}"));
         }
     };
-    let single_file = source.is_file();
     let mut moved = Moved::default();
     let mut keep = |rel: &str, why: String| moved.left.push((rel.to_owned(), why));
     let mut deleted = 0;
@@ -58,10 +62,9 @@ pub fn delete_originals(source: &Path, dest: &Path, journal: &Path) -> Moved {
             );
             continue;
         }
-        let original = if single_file {
-            source.to_path_buf()
-        } else {
-            join_rel(source, rel)
+        let Some(original) = source.file(rel) else {
+            keep(rel, "it is in none of the sources".into());
+            continue;
         };
         let copy = join_rel(dest, rel);
         let Ok(meta) = std::fs::symlink_metadata(&original) else {
@@ -95,9 +98,7 @@ pub fn delete_originals(source: &Path, dest: &Path, journal: &Path) -> Moved {
         }
     }
     moved.deleted = deleted;
-    if !single_file {
-        remove_emptied(source, emptied);
-    }
+    remove_emptied(&source.paths(), emptied);
     moved
 }
 
@@ -116,16 +117,20 @@ fn remove_file(path: &Path) -> std::io::Result<()> {
 }
 
 /// Remove the folders in `emptied` that are empty now, deepest first, and
-/// their parents up to `source` (included) as they become empty. Folders
-/// that were empty before the move, or hold anything, stay.
-fn remove_emptied(source: &Path, emptied: std::collections::BTreeSet<std::path::PathBuf>) {
+/// their parents up to the source they are in (included) as they become
+/// empty. Folders that were empty before the move, or hold anything, stay,
+/// and so does the folder a single file was in.
+fn remove_emptied(sources: &[&Path], emptied: std::collections::BTreeSet<std::path::PathBuf>) {
     let mut dirs: Vec<_> = emptied.into_iter().collect();
     // Deepest first, so a parent is tried after its children.
     dirs.sort_by_key(|d| std::cmp::Reverse(d.components().count()));
     for dir in dirs {
         let mut d = dir.as_path();
-        while d.starts_with(source) && std::fs::remove_dir(d).is_ok() {
-            if d == source {
+        let Some(source) = sources.iter().find(|s| d.starts_with(s)) else {
+            continue;
+        };
+        while std::fs::remove_dir(d).is_ok() {
+            if d == *source {
                 break;
             }
             match d.parent() {
@@ -209,7 +214,7 @@ mod tests {
             .set_modified(later)
             .unwrap();
 
-        let moved = delete_originals(&src, &dest, &journal);
+        let moved = delete_originals(&src.clone().into(), &dest, &journal);
         assert_eq!(moved.deleted, 1);
         let reasons: Vec<(&str, &str)> = moved
             .left

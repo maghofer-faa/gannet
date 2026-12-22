@@ -18,6 +18,7 @@ pub mod proto;
 pub mod receiver;
 pub mod scan;
 pub mod sender;
+pub mod sources;
 
 #[cfg(test)]
 mod sim;
