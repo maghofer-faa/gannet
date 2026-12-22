@@ -2481,6 +2481,7 @@ version = "0.3.0"
 dependencies = [
  "gannet-api",
  "gannet-cli",
+ "gannet-sys",
  "gpui-kit",
  "jiff 1.1.1",
  "raw-window-handle",

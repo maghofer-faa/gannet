@@ -7,6 +7,7 @@
 
 use gannet_api::Endpoint;
 use gannet_gui::agent_link::AgentLink;
+use gannet_gui::agent_update::AgentUpdater;
 use gannet_gui::jobs_view::{AgentStarter, JobsView};
 use gannet_gui::prefs::{self, DEFAULT_SIZE, MIN_SIZE, Prefs};
 use gpui_kit::{
@@ -42,6 +43,7 @@ fn main() {
         let endpoint = endpoint.clone();
         std::sync::Arc::new(move || gannet_gui::autostart::ensure_agent(&endpoint)) as AgentStarter
     });
+    let updater = agent_updater(&endpoint);
     let link = match AgentLink::start(endpoint) {
         Ok(link) => link,
         Err(e) => {
@@ -85,9 +87,31 @@ fn main() {
                     if let Some(starter) = starter {
                         view.set_agent_starter(starter);
                     }
+                    if let Some(updater) = updater {
+                        view.set_agent_updater(updater);
+                    }
                     view
                 })
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// Replaces an older agent on `endpoint`: from an AppImage, and only the
+/// user's own agent, as with starting one.
+#[cfg(target_os = "linux")]
+fn agent_updater(endpoint: &Endpoint) -> Option<AgentUpdater> {
+    if *endpoint != Endpoint::default_for_user() {
+        return None;
+    }
+    let agent = gannet_gui::agent_update::AppImageAgent::of_this_window()?;
+    let endpoint = endpoint.clone();
+    Some(std::sync::Arc::new(move |listen: &str| {
+        agent.update(&endpoint, listen)
+    }))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn agent_updater(_: &Endpoint) -> Option<AgentUpdater> {
+    None
 }
