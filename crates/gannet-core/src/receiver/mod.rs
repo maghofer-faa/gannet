@@ -10,7 +10,7 @@ mod tune;
 
 pub use commit::{FileOutcome, JobReport, Source, recover, run_job, transfer_file};
 pub use net::{
-    Activity, Amount, ConflictDetail, MetaOptions, Progress, ReceiveConfig, ReceiveReport, Remote,
-    receive,
+    Activity, Amount, ConflictDetail, FinishedFile, MetaOptions, OnFinished, Progress,
+    ReceiveConfig, ReceiveReport, Remote, receive,
 };
 pub use sink::{DirectSink, PartialSink, PartialWriter};

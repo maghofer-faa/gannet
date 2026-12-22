@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 use gannet_api::SettingField;
+use gannet_api::text::{duration, human_bytes, thousands};
 use gannet_api::tonic::{self, Request, Response, Status};
 use gannet_api::v1::agent_server::Agent;
 use gannet_api::v1::{
@@ -30,7 +31,7 @@ use gannet_core::destfs::StdFs;
 use gannet_core::filter::{Filter, FrameRange, Glob};
 use gannet_core::journal::SqliteJournal;
 use gannet_core::receiver::{
-    DirectSink, MetaOptions, Progress, ReceiveConfig, ReceiveReport, Remote, receive,
+    DirectSink, MetaOptions, OnFinished, Progress, ReceiveConfig, ReceiveReport, Remote, receive,
 };
 use gannet_core::sender::{Sender, StopListening};
 use gannet_core::sources::{Several, Source};
@@ -38,6 +39,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::discovery::{self, Announcement, Discovery};
 use crate::drops::{Drops, OfferState, SentState};
+use crate::file_log::{FileLog, rate};
 use crate::history::{self, JobStart, PastJob};
 use crate::identity::Identity;
 use crate::report::{self, FileNote, JobReport};
@@ -527,6 +529,8 @@ struct Job {
     moved: Mutex<Option<crate::moving::Moved>>,
     /// What happened to the job, oldest first.
     log: Mutex<Vec<crate::report::LogNote>>,
+    /// What the log says about its files.
+    file_log: Mutex<FileLog>,
     /// The report file, once written.
     report_path: Mutex<Option<String>>,
     /// The job's filter as text, for the report (empty: every file).
@@ -587,8 +591,9 @@ fn nothing_delivered(r: &ReceiveReport) -> Option<String> {
     })
 }
 
-/// Most log lines kept for one job (the first ones and the end).
-const LOG_MAX: usize = 200;
+/// Most log lines kept for one job. Lines about its files stay well below
+/// (see [`FileLog`]), so that its end is always told.
+const LOG_MAX: usize = 400;
 
 impl Job {
     /// Add a line to the job's log.
@@ -610,8 +615,13 @@ impl Job {
         });
     }
 
-    /// Note how the job ended.
-    fn note_end(&self, outcome: &Outcome) {
+    /// Note how the job ended, after `elapsed` ms.
+    fn note_end(&self, outcome: &Outcome, elapsed: u64) {
+        let rest = lock(&self.file_log).rest();
+        if let Some(line) = rest {
+            self.note("info", line);
+        }
+        let took = duration(elapsed);
         match outcome {
             Outcome::Done(r) => {
                 for (path, why) in r.failed.iter().take(50) {
@@ -629,23 +639,44 @@ impl Job {
                         ),
                     );
                 }
+                let moved = lock(&self.moved).clone();
+                if let Some(m) = moved {
+                    self.note(
+                        if m.left.is_empty() { "info" } else { "warn" },
+                        format!(
+                            "{} originals deleted, {} left in place",
+                            thousands(m.deleted),
+                            thousands(m.left.len() as u64)
+                        ),
+                    );
+                }
+                let mut end = format!(
+                    "Finished in {took}: {} verified, {} skipped, {} failed",
+                    thousands(r.verified),
+                    thousands(r.skipped),
+                    thousands(r.failed.len() as u64)
+                );
+                if r.bytes > 0 && elapsed >= 1000 {
+                    end += &format!(
+                        " · {} at {}/s on average",
+                        human_bytes(r.bytes),
+                        human_bytes(rate(r.bytes, elapsed))
+                    );
+                }
                 self.note(
                     if r.failed.is_empty() && r.flagged.is_empty() {
                         "info"
                     } else {
                         "warn"
                     },
-                    format!(
-                        "Finished: {} verified, {} skipped, {} failed",
-                        r.verified,
-                        r.skipped,
-                        r.failed.len()
-                    ),
+                    end,
                 );
             }
-            Outcome::Failed { why, .. } => self.note("error", format!("Failed: {why}")),
-            Outcome::Cancelled => self.note("warn", "Cancelled"),
-            Outcome::Paused => self.note("info", "Paused"),
+            Outcome::Failed { why, .. } => {
+                self.note("error", format!("Failed after {took}: {why}"));
+            }
+            Outcome::Cancelled => self.note("warn", format!("Cancelled after {took}")),
+            Outcome::Paused => self.note("info", format!("Paused after {took}")),
         }
     }
 
@@ -1591,6 +1622,7 @@ impl AgentService {
             pausing: Default::default(),
             moved: Mutex::new(None),
             log: Mutex::new(Vec::new()),
+            file_log: Mutex::default(),
             report_path: Mutex::new(None),
             filter: filter.to_string(),
             on_conflict,
@@ -1676,7 +1708,6 @@ impl AgentService {
                 Outcome::Cancelled if job.pausing.load(Ordering::Relaxed) => Outcome::Paused,
                 o => o,
             };
-            job.note_end(&outcome);
             // A move: the originals go once their copies are verified.
             if let (Outcome::Done(report), Some(source), true) =
                 (&outcome, &job.served, job.request.r#move)
@@ -1692,6 +1723,7 @@ impl AgentService {
                 *lock(&job.moved) = Some(moved);
             }
             let elapsed = job.elapsed_ms();
+            job.note_end(&outcome, elapsed);
             let failure = outcome.failure();
             if let Some(why) = &failure {
                 inner.on_error.report(&format!(
@@ -3148,7 +3180,7 @@ pub(crate) fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
 
 #[allow(clippy::too_many_arguments)]
 fn run_job(
-    job: &Job,
+    job: &Arc<Job>,
     key: Option<Arc<LocalKey>>,
     expect: Option<[u8; 32]>,
     from: &str,
@@ -3218,6 +3250,15 @@ fn run_job(
                     gannet_core::auth::Expect::Anyone,
                     gannet_core::auth::Expect::Device,
                 ),
+            on_finished: Some({
+                let job = Arc::clone(job);
+                OnFinished(Arc::new(move |f| {
+                    let line = lock(&job.file_log).finished(f, Instant::now());
+                    if let Some(line) = line {
+                        job.note("info", line);
+                    }
+                }))
+            }),
             ..Default::default()
         };
         receive(

@@ -128,8 +128,15 @@ async fn a_local_folder_lands_in_the_destination_under_its_name_and_resumes() {
     assert_eq!(problems.total, 0);
     let log: Vec<&str> = s.log.iter().map(|l| l.text.as_str()).collect();
     assert!(log[0].starts_with("Started: "), "{log:?}");
+    // The frames together, then the whole run, with the time they took.
+    assert_eq!(log.len(), 3, "{log:?}");
     assert!(
-        log.last().unwrap().starts_with("Finished: 20 verified"),
+        log[1].starts_with("20 files, sub0/f_000.dpx to sub2/f_017.dpx: 1.2 MB in "),
+        "{log:?}"
+    );
+    let end = log.last().unwrap();
+    assert!(
+        end.starts_with("Finished in ") && end.contains(" s: 20 verified"),
         "{log:?}"
     );
     assert!(s.log.iter().all(|l| l.unix_ms > 1_700_000_000_000));
@@ -149,6 +156,10 @@ async fn a_local_file_lands_directly_in_the_destination() {
     let mut c = agent(tmp.path()).await;
     let s = run(&mut c, &file, &dest).await;
     assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert!(
+        s.log[1].text.starts_with("take_01.mov: 123.5 KB in "),
+        "{s:?}"
+    );
     assert_eq!(
         std::fs::read(dest.join("take_01.mov")).unwrap().len(),
         123_456

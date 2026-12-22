@@ -12,6 +12,7 @@ pub mod busy;
 pub mod copy;
 pub mod identity;
 pub mod settings;
+pub mod text;
 mod transport;
 
 pub use access::{ACCESS_DENIED, Access, is_access_denied};

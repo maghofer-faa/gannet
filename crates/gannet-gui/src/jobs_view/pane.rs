@@ -192,14 +192,18 @@ impl JobsView {
             .child(text)
             .children(ended_time(card, cx))
             .child(div().flex_1())
-            .when(!row.speed.is_empty(), |this| {
-                this.child(
-                    div()
-                        .flex_none()
-                        .text_color(dim)
-                        .child(format!("{} on average", row.speed)),
-                )
-            })
+            .child(
+                div().flex_none().text_color(dim).child(
+                    [
+                        card.job.as_ref().and_then(crate::model::took),
+                        (!row.speed.is_empty()).then(|| format!("{} on average", row.speed)),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+                ),
+            )
             .when(row.status == RowStatus::Waiting, |this| {
                 this.child(
                     small_button(format!("stop-trying-{id}"), "Stop trying")

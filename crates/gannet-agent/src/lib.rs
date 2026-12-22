@@ -4,6 +4,7 @@
 
 pub mod discovery;
 pub mod drops;
+mod file_log;
 pub mod history;
 pub mod identity;
 pub mod moving;
