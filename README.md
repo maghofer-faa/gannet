@@ -45,7 +45,10 @@ open them. `SHA256SUMS.txt` on each release lists the checksums.
 
 Once a day, the window asks GitHub which release is the newest, and says so if it
 is newer than yours. It sends nothing about you or your files, stays quiet when
-the PC is offline, and can be switched off in **Settings**.
+the PC is offline, and can be switched off in **Settings**. **Update** then
+installs it, if gannet came with the Windows installer (for one account) or as an
+AppImage. It never interrupts a copy. Any other gannet shows a link to the
+download.
 
 ## Use
 

@@ -12,9 +12,9 @@ fn host(url: &str) -> &str {
     rest.split('/').next().unwrap_or(rest)
 }
 
-/// An HTTP client for `url`. From an https address it goes to no other kind,
-/// redirects included; only a stand-in for tests is http.
-pub(crate) fn client(url: &str) -> Agent {
+/// An HTTP client. With `https_only`, it goes to no other address, redirects
+/// included.
+pub(crate) fn client(https_only: bool) -> Agent {
     // Deprecated for having no key exchange that is safe from quantum
     // computers. What is fetched here is public.
     #[allow(deprecated)]
@@ -24,12 +24,14 @@ pub(crate) fn client(url: &str) -> Agent {
         .unversioned_rustls_crypto_provider(Arc::new(provider))
         .build();
     Agent::config_builder()
-        .https_only(!url.starts_with("http://"))
+        .https_only(https_only)
         .tls_config(tls)
         // GitHub wants a name. It gets no more than that.
         .user_agent("gannet")
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(30)))
+        // A download may take long, but not stand still.
+        .timeout_per_read(Some(Duration::from_secs(30)))
         .build()
         .new_agent()
 }

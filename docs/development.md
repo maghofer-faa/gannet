@@ -7,7 +7,7 @@
 | `gannet-core` | lib | Scan, plan, protocol, journal, file lifecycle, transfer engines. No `unsafe`. |
 | `gannet-sys` | lib | All platform and `unsafe` code: aligned buffers, unbuffered I/O, IOCP / io_uring. |
 | `gannet-api` | lib | Local control API (gRPC over named pipe / Unix socket). |
-| `gannet-update` | lib | Finds newer releases on GitHub. No `unsafe`. |
+| `gannet-update` | lib | Finds newer releases on GitHub, checks and installs them. No `unsafe`. |
 | `gannet-agent` | bin | Daemon / service; sender and/or receiver. |
 | `gannet-cli` | bin (`gannet`) | Thin client of the local API. |
 | `gannet-gui` | bin | GPUI + GPUI Kit client. |
@@ -56,8 +56,20 @@ builds it from GitHub into `%USERPROFILE%\gannet-test\latest` and opens the wind
 The window asks GitHub's API for the newest release (`gannet-update`). To try it
 without publishing one, build the window with `GANNET_RELEASES_URL` set to
 another address, such as `http://127.0.0.1:8000/latest.json`, and serve a file
-there that looks like GitHub's answer; `{"tag_name": "v99.0.0"}` is enough. The
-address is fixed when building, so an installed gannet can't be pointed elsewhere.
+there that looks like GitHub's answer; `{"tag_name": "v99.0.0"}` is enough for the
+notice. The address is fixed when building, so an installed gannet can't be pointed
+elsewhere.
+
+For **Update** to work, the answer also needs `assets`, each with `name`, `size` and
+`browser_download_url`: the installer or AppImage, named as the release workflow
+names it, and `SHA256SUMS.txt`. The window then has to run from an
+installation or an AppImage. To keep a test away from an installed gannet, change
+the `AppId` in both `installer/windows/gannet.iss` and
+`crates/gannet-update/src/setup.rs`, and the agent's default pipe in
+`crates/gannet-api/src/transport.rs`.
+
+The file names and the `AppId` are what installed versions look for. If they
+change, those versions can no longer update themselves.
 
 ## Release
 

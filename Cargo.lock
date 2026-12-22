@@ -2511,10 +2511,13 @@ dependencies = [
 name = "gannet-update"
 version = "0.3.0"
 dependencies = [
+ "rustix",
  "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "ureq",
+ "windows-registry 0.101.0",
 ]
 
 [[package]]

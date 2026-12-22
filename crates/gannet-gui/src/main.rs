@@ -10,7 +10,7 @@ use gannet_gui::agent_link::AgentLink;
 use gannet_gui::agent_update::AgentUpdater;
 use gannet_gui::jobs_view::{AgentStarter, JobsView};
 use gannet_gui::prefs::{self, DEFAULT_SIZE, MIN_SIZE, Prefs};
-use gannet_gui::updates;
+use gannet_gui::updates::{self, Updater};
 use gpui_kit::{
     AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
@@ -45,6 +45,7 @@ fn main() {
         std::sync::Arc::new(move || gannet_gui::autostart::ensure_agent(&endpoint)) as AgentStarter
     });
     let updater = agent_updater(&endpoint);
+    let installer = installer(&endpoint);
     let link = match AgentLink::start(endpoint) {
         Ok(link) => link,
         Err(e) => {
@@ -91,12 +92,21 @@ fn main() {
                     if let Some(updater) = updater {
                         view.set_agent_updater(updater);
                     }
-                    view.look_for_updates(updates::published(), cx);
+                    view.look_for_updates(updates::published(), installer, cx);
                     view
                 })
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// Updates this gannet. As with the agent, only from the user's own window.
+fn installer(endpoint: &Endpoint) -> Updater {
+    if *endpoint != Endpoint::default_for_user() {
+        return Err("This window was opened for another agent, with --api.");
+    }
+    let prefs = prefs::default_path().ok_or("There is no folder for downloads.")?;
+    gannet_update::installer(&prefs.with_file_name("updates"))
 }
 
 /// Replaces an older agent on `endpoint`: from an AppImage, and only the

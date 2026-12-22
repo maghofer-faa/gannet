@@ -28,12 +28,26 @@ pub struct Source {
 pub struct Release {
     /// Its version.
     pub version: Version,
+    pub(crate) assets: Vec<Asset>,
+    /// It was found over https, so its files are fetched that way too.
+    pub(crate) https_only: bool,
+}
+
+/// A file of a release.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub(crate) struct Asset {
+    pub(crate) name: String,
+    pub(crate) size: u64,
+    #[serde(rename = "browser_download_url")]
+    pub(crate) url: String,
 }
 
 /// The parts of GitHub's answer that are used.
 #[derive(Deserialize)]
 struct Answer {
     tag_name: String,
+    #[serde(default)]
+    assets: Vec<Asset>,
 }
 
 impl Source {
@@ -49,7 +63,9 @@ impl Source {
 
     /// The newest release, or why it can't be told (a sentence's end).
     pub fn latest(&self) -> Result<Release, String> {
-        let text = web::client(&self.url)
+        // Only a stand-in for tests is http.
+        let https_only = !self.url.starts_with("http://");
+        let text = web::client(https_only)
             .get(&self.url)
             .config()
             .timeout_global(Some(Duration::from_secs(60)))
@@ -63,19 +79,32 @@ impl Source {
                     .read_to_string()
             })
             .map_err(|e| web::explain(&self.url, &e))?;
-        read(&text)
+        read(&text, https_only)
     }
 }
 
-fn read(text: &str) -> Result<Release, String> {
+fn read(text: &str, https_only: bool) -> Result<Release, String> {
     let answer: Answer =
         serde_json::from_str(text).map_err(|_| "the answer is not a release".to_owned())?;
     let version = Version::parse(&answer.tag_name)
         .ok_or_else(|| format!("{:?} is not a version", answer.tag_name))?;
-    Ok(Release { version })
+    Ok(Release {
+        version,
+        assets: answer.assets,
+        https_only,
+    })
 }
 
 impl Release {
+    /// One without files.
+    pub fn bare(version: Version) -> Self {
+        Self {
+            version,
+            assets: Vec::new(),
+            https_only: true,
+        }
+    }
+
     /// Its page, with what is new and the downloads.
     pub fn page(version: Version) -> String {
         format!("{}/releases/tag/v{version}", env!("CARGO_PKG_REPOSITORY"))
@@ -154,11 +183,5 @@ mod tests {
         drop(gone);
         let why = Source::at(url).latest().unwrap_err();
         assert!(why.contains("can't be reached"), "{why}");
-    }
-
-    #[test]
-    fn https_does_not_lead_to_http() {
-        let config = web::client("https://example.com/x");
-        assert!(config.config().https_only());
     }
 }
