@@ -12,6 +12,8 @@ pub mod direct;
 #[cfg(windows)]
 mod lsa;
 pub mod meta;
+#[cfg(unix)]
+pub mod process;
 #[cfg(windows)]
 pub mod service;
 

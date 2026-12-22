@@ -59,6 +59,8 @@ struct FakeAgent {
     broken: Arc<std::sync::atomic::AtomicBool>,
     /// A fresh install: no job, offer or sent item yet.
     fresh: Arc<std::sync::atomic::AtomicBool>,
+    /// Its version, when it is one started beside a window (else a service).
+    version: Arc<Mutex<Option<String>>>,
 }
 
 /// What the fake agent says about a second export.
@@ -299,15 +301,19 @@ impl Agent for FakeAgent {
         &self,
         _: Request<GetAgentInfoRequest>,
     ) -> Result<Response<AgentInfo>, Status> {
+        let version = self.version.lock().unwrap().clone();
         Ok(Response::new(AgentInfo {
-            version: "9.9.9".into(),
+            service: match version {
+                Some(_) => String::new(),
+                None => "gannet-agent".into(),
+            },
+            version: version.unwrap_or("9.9.9".into()),
             hostname: "fake-host".into(),
             exports: vec![Export {
                 name: "reel".into(),
                 path: "/reel".into(),
                 ..Default::default()
             }],
-            service: "gannet-agent".into(),
             account: "SYSTEM".into(),
             device_name: "Wise Cherry".into(),
             device_words: "Wise Cherry".into(),
@@ -3019,4 +3025,59 @@ async fn a_stopped_agent_is_started_with_a_button(cx: &mut TestAppContext) {
     click(cx, handle, "start-agent");
     pump(cx, &view, |v| v.has_jobs());
     assert!(!shown(cx, handle, "start-agent"));
+}
+
+/// An older agent is replaced by itself, but not while it copies or another
+/// PC is connected to it.
+#[gpui_kit::test]
+async fn an_older_agent_is_replaced_once_nothing_is_copied(cx: &mut TestAppContext) {
+    use gannet_gui::agent_update::Outcome;
+    let agent = FakeAgent::default();
+    *agent.version.lock().unwrap() = Some("0.0.1".into());
+    let (handle, view, agent) = open_on(cx, "oldagent", RecentPeers::default(), agent).await;
+    let tries = Arc::new(Mutex::new(Vec::<Instant>::new()));
+    cx.update(|cx| {
+        view.update(cx, |v, _| {
+            let (tries, version) = (tries.clone(), agent.version.clone());
+            v.set_agent_updater(Arc::new(move |_| {
+                let mut tries = tries.lock().unwrap();
+                tries.push(Instant::now());
+                if tries.len() == 1 {
+                    return Outcome::Busy;
+                }
+                *version.lock().unwrap() = Some("9.9.9".into());
+                Outcome::Updated
+            }));
+        });
+    });
+    pump(cx, &view, |v| v.has_jobs());
+    let until = Instant::now() + Duration::from_secs(5);
+    pump(cx, &view, |_| Instant::now() > until);
+    assert!(shown(cx, handle, "old-agent"));
+    assert!(tries.lock().unwrap().is_empty(), "job 1 still runs");
+
+    // Nothing runs or waits any more, the request to pair included.
+    agent
+        .fresh
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    agent.paired.lock().unwrap().push(("7f3a".into(), true));
+    pump(cx, &view, |_| tries.lock().unwrap().len() == 2);
+    pump(cx, &view, |v| v.agent_is_current());
+    settle(cx);
+    assert!(!shown(cx, handle, "old-agent"));
+}
+
+/// Without a way to replace it (here a service), the window says so and
+/// leaves it alone.
+#[gpui_kit::test]
+async fn an_older_agent_started_elsewhere_is_left_alone(cx: &mut TestAppContext) {
+    let agent = FakeAgent::default();
+    agent
+        .fresh
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    *agent.version.lock().unwrap() = Some("0.0.1".into());
+    let (handle, view, _agent) = open_on(cx, "oldother", RecentPeers::default(), agent).await;
+    pump(cx, &view, |v| !v.agent_is_current());
+    settle(cx);
+    assert!(shown(cx, handle, "old-agent"));
 }

@@ -41,7 +41,10 @@ To get one AppImage with the window, the agent and `gannet` (x86_64), run
 (`--branch NAME`, `--pr N` or `--here` for others) and puts
 `gannet-x86_64.AppImage` in `~/gannet-appimage`. Opening it starts the agent
 if none is running; `./gannet-x86_64.AppImage gannet jobs` runs the command
-line.
+line. The agent keeps running when the window closes. After an update, the
+new window replaces an older agent that an AppImage started, once nothing is
+copied to or from this PC; an agent started any other way is left alone, and
+the window says that it is older.
 
 To try the newest work on Windows, `scripts\try-latest.ps1 [-Pr N | -Branch NAME] [-MyAgent]`
 builds it from GitHub into `%USERPROFILE%\gannet-test\latest` and opens the window on a test agent

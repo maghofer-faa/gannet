@@ -6,7 +6,8 @@
 //! window and detached from the window, so copies keep running after the
 //! window closes. An agent run as a service or a systemd unit answers, and
 //! is left alone. The AppImage starts its agent itself (from a copy outside
-//! the image), so this does nothing there.
+//! the image), so this does nothing there. An older agent that still runs
+//! answers too: see [`crate::agent_update`].
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -56,11 +57,29 @@ pub fn bundled_agent() -> Option<PathBuf> {
 /// Start `agent` in the background: no console window, its own process
 /// group, so it outlives the window and the terminal it came from.
 fn spawn(agent: &Path) -> std::io::Result<()> {
+    use std::process::Stdio;
+    spawn_with_output(agent, Stdio::null(), Stdio::null())
+}
+
+/// The same, adding what it says to `agent.log` beside it, as the AppImage's
+/// start script does.
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_logging(agent: &Path) -> std::io::Result<()> {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(agent.with_file_name("agent.log"))?;
+    spawn_with_output(agent, log.try_clone()?.into(), log.into())
+}
+
+fn spawn_with_output(
+    agent: &Path,
+    stdout: std::process::Stdio,
+    stderr: std::process::Stdio,
+) -> std::io::Result<()> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(agent);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+    cmd.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;

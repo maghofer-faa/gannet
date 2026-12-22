@@ -199,6 +199,13 @@ impl AgentLink {
         let _ = self.commands.send(Command::Cancel(id));
     }
 
+    /// Another agent has taken over: what is known is the old one's.
+    pub fn forget_info(&self) {
+        let mut s = lock(&self.snapshot);
+        s.info = None;
+        s.revision += 1;
+    }
+
     /// Show `message` where the link's own errors show, until the next one.
     pub fn set_error(&self, message: String) {
         let mut s = lock(&self.snapshot);
@@ -481,6 +488,8 @@ async fn serve(
         let mut s = lock(snapshot);
         s.jobs.clear();
         s.cancelling.clear();
+        // It may also be another version.
+        s.info = None;
         s.revision += 1;
     }
     let watched = Arc::new(Mutex::new(BTreeSet::<u64>::new()));

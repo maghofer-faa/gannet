@@ -31,6 +31,7 @@ use gpui_kit::{
 use gpui_kit::{AnyElement, ClipboardItem};
 
 use crate::agent_link::AgentLink;
+use crate::agent_update::{self, AgentUpdater, Outcome};
 use crate::copy_form::FormValues;
 use crate::job_detail::{DetailEvent, JobDetail};
 use crate::model::{
@@ -85,6 +86,35 @@ struct SpaceAsked {
 
 /// How often a shown target folder is asked about again.
 const SPACE_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// A running agent that is older than this window.
+#[derive(Debug)]
+struct OldAgent {
+    version: String,
+    /// Where it listens (empty: it does not).
+    listen: String,
+    /// What keeps it from being replaced now, as far as it says.
+    waits_for: Option<&'static str>,
+    state: OldAgentState,
+    /// When to try next, if nothing keeps it.
+    next: std::time::Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum OldAgentState {
+    /// Replaced once nothing keeps it.
+    Waiting,
+    /// Being replaced now.
+    Replacing,
+    /// For the user to restart.
+    ByHand,
+    /// It could not be replaced, and why.
+    Failed(String),
+}
+
+/// How long nothing must be going on before an older agent is replaced, and
+/// how long to wait when another PC was still connected to it.
+const REPLACE_AFTER: Duration = Duration::from_secs(3);
 
 /// A tooltip naming a command's shortcut: `New copy (Ctrl+N)`.
 fn shortcut_hint(command: &str, key: &str) -> String {
@@ -221,6 +251,10 @@ pub struct JobsView {
     draft_open: Option<u64>,
     /// Starts the agent beside the window, where that can be done.
     starter: Option<AgentStarter>,
+    /// Replaces an older agent, where the window can.
+    updater: Option<AgentUpdater>,
+    /// The agent, while it is older than this window.
+    old_agent: Option<OldAgent>,
     starting_agent: bool,
     /// Copies set up but not started, and the one the panel shows.
     drafts: crate::drafts::Drafts,
@@ -433,6 +467,8 @@ impl JobsView {
             draft_open: None,
             starter: None,
             starting_agent: false,
+            updater: None,
+            old_agent: None,
             drafts,
             panel_draft: None,
             _form_events: form_events,
@@ -950,11 +986,13 @@ impl JobsView {
 
     /// Take the link's latest snapshot if it changed since the last look.
     fn refresh(&mut self, cx: &mut Context<'_, Self>) {
+        self.replace_old_agent(cx);
         let revision = self.link.revision();
         if self.seen_revision == Some(revision) {
             return;
         }
         let snapshot = self.link.snapshot();
+        self.note_old_agent(&snapshot);
         self.seen_revision = Some(snapshot.revision);
         self.connection = snapshot.connection.clone();
         self.error = snapshot.error.clone();
@@ -1179,6 +1217,148 @@ impl JobsView {
     /// Let the window start the agent with `starter` when none answers.
     pub fn set_agent_starter(&mut self, starter: AgentStarter) {
         self.starter = Some(starter);
+    }
+
+    /// Let the window replace an older agent with `updater`.
+    pub fn set_agent_updater(&mut self, updater: AgentUpdater) {
+        self.updater = Some(updater);
+    }
+
+    /// Whether the agent is known, and not older than this window.
+    pub fn agent_is_current(&self) -> bool {
+        self.info.is_some() && self.old_agent.is_none()
+    }
+
+    /// Remember whether the agent is older than this window, and what keeps
+    /// it from being replaced.
+    fn note_old_agent(&mut self, snapshot: &crate::model::Snapshot) {
+        let replacing = self
+            .old_agent
+            .as_ref()
+            .is_some_and(|o| o.state == OldAgentState::Replacing);
+        if replacing {
+            // It goes away and another one comes; the updater says how it
+            // went.
+            return;
+        }
+        let Some(info) = snapshot
+            .info
+            .as_ref()
+            .filter(|_| snapshot.connection == Connection::Connected)
+            .filter(|i| agent_update::is_older(&i.version, agent_update::WINDOW_VERSION))
+        else {
+            // A failure stays to be read while no agent answers.
+            if snapshot.connection == Connection::Connected && snapshot.info.is_some() {
+                self.old_agent = None;
+            }
+            return;
+        };
+        let waits_for = agent_update::waits_for(snapshot);
+        let soon = std::time::Instant::now() + REPLACE_AFTER;
+        match self
+            .old_agent
+            .as_mut()
+            .filter(|o| o.version == info.version)
+        {
+            Some(old) => {
+                old.listen.clone_from(&info.listen);
+                if old.waits_for.is_some() && waits_for.is_none() {
+                    old.next = soon;
+                }
+                old.waits_for = waits_for;
+            }
+            None => {
+                self.old_agent = Some(OldAgent {
+                    version: info.version.clone(),
+                    listen: info.listen.clone(),
+                    waits_for,
+                    // A service is its administrator's.
+                    state: if info.service.is_empty() {
+                        OldAgentState::Waiting
+                    } else {
+                        OldAgentState::ByHand
+                    },
+                    next: soon,
+                });
+            }
+        }
+    }
+
+    /// Replace the older agent once nothing keeps it.
+    fn replace_old_agent(&mut self, cx: &mut Context<'_, Self>) {
+        let (Some(updater), Some(old)) = (self.updater.clone(), self.old_agent.as_mut()) else {
+            return;
+        };
+        if old.state != OldAgentState::Waiting
+            || old.waits_for.is_some()
+            || self.connection != Connection::Connected
+            || std::time::Instant::now() < old.next
+        {
+            return;
+        }
+        old.state = OldAgentState::Replacing;
+        let listen = old.listen.clone();
+        cx.notify();
+        let run = cx
+            .background_executor()
+            .spawn(async move { updater(&listen) });
+        cx.spawn(async move |this, cx| {
+            let outcome = run.await;
+            let _ = this.update(cx, |this, cx| {
+                // Look again at what the agent says now.
+                this.seen_revision = None;
+                match (outcome, this.old_agent.as_mut()) {
+                    (Outcome::Updated, _) => {
+                        this.old_agent = None;
+                        this.link.forget_info();
+                        // Once is enough, whatever the new one says it is.
+                        this.updater = None;
+                    }
+                    (Outcome::Busy, Some(old)) => {
+                        old.state = OldAgentState::Waiting;
+                        old.next = std::time::Instant::now() + REPLACE_AFTER;
+                    }
+                    (Outcome::NotOurs, Some(old)) => old.state = OldAgentState::ByHand,
+                    (Outcome::Failed(why), Some(old)) => {
+                        eprintln!("gannet-gui: cannot update the agent: {why}");
+                        old.state = OldAgentState::Failed(why);
+                    }
+                    (_, None) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// What the window says about an older agent.
+    fn old_agent_notice(&self) -> Option<String> {
+        let old = self.old_agent.as_ref()?;
+        let window = agent_update::WINDOW_VERSION;
+        let older = format!(
+            "This window is gannet {window}, but the background agent is still {}.",
+            old.version
+        );
+        Some(match &old.state {
+            OldAgentState::Waiting if self.updater.is_some() => {
+                let when = old
+                    .waits_for
+                    .unwrap_or("no other PC is connected to this one");
+                format!("{older} It is updated by itself once {when}.")
+            }
+            OldAgentState::Replacing => {
+                format!(
+                    "Updating the background agent from {} to {window}…",
+                    old.version
+                )
+            }
+            OldAgentState::Failed(why) => format!(
+                "{older} It could not be updated: {why}. Restart this PC and open gannet again."
+            ),
+            OldAgentState::Waiting | OldAgentState::ByHand => {
+                format!("{older} Stop it, and start the one that came with this window.")
+            }
+        })
     }
 
     /// Start the agent (the Start agent button).
@@ -1709,6 +1889,16 @@ impl JobsView {
                     )
                 },
             )
+            .when_some(self.old_agent_notice(), |this, notice| {
+                this.child(
+                    div()
+                        .id("old-agent")
+                        .test_support()
+                        .px_4()
+                        .pt_3()
+                        .child(Alert::info("old-agent-notice", notice).small()),
+                )
+            })
             .when(lost, |this| {
                 this.child(
                     v_flex()
