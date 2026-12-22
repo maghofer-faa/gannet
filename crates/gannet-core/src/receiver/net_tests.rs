@@ -760,6 +760,35 @@ fn cancel_interrupts_a_stalled_read() {
     assert!(took < std::time::Duration::from_secs(5), "{took:?}");
 }
 
+/// Also when it comes while the streams connect. On Windows about one in a
+/// hundred of these used to wait for the timeout.
+#[test]
+fn cancel_while_connecting_does_not_hang() {
+    std::thread::scope(|s| {
+        for t in 0..8u64 {
+            s.spawn(move || {
+                for i in 0..40u64 {
+                    let progress = Arc::new(Progress::default());
+                    let cfg = ReceiveConfig {
+                        streams: 1,
+                        idle_timeout: std::time::Duration::from_secs(30),
+                        progress: Some(Arc::clone(&progress)),
+                        ..Default::default()
+                    };
+                    let after = std::time::Duration::from_micros((i * 8 + t) * 100);
+                    std::thread::spawn(move || {
+                        std::thread::sleep(after);
+                        progress.cancel();
+                    });
+                    let (r, took) = stalled_receive(&cfg);
+                    assert!(matches!(r, Err(Error::Cancelled)), "{r:?}");
+                    assert!(took.as_secs() < 20, "cancelled after {after:?}: {took:?}");
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn automatic_streams_add_and_retire_without_losing_files() {
     // A tiny window makes the tuner add and retire streams many times

@@ -663,7 +663,7 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
     let mut ended_well = false;
     let done = AtomicBool::new(false);
     let pool = StreamCount::default();
-    let sockets = Mutex::new(Vec::<TcpStream>::new());
+    let sockets = Mutex::new(Vec::<Arc<TcpStream>>::new());
     // Latest durable point of files being fetched, for retries in this run.
     let mut checkpoints = HashMap::<FileId, u64>::new();
     let ckpt = Checkpoints {
@@ -671,9 +671,7 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         every: cfg.checkpoint_every.max(1),
         read_back: cfg.read_back,
     };
-    if let Ok(sock) = first.stream.try_clone() {
-        lock(&sockets).push(sock);
-    }
+    register(&first.stream, &sockets, &progress);
 
     std::thread::scope(|s| -> Result<()> {
         let queue = &queue;
@@ -714,12 +712,7 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         let mut hash_conn: Option<Conn> = None;
         let mut workers = 0usize;
         let start = |conn: Conn, workers: &mut usize| {
-            if let Ok(sock) = conn.stream.try_clone() {
-                if progress.is_cancelled() {
-                    let _ = sock.shutdown(std::net::Shutdown::Both);
-                }
-                lock(sockets).push(sock);
-            }
+            register(&conn.stream, sockets, progress);
             pool.target.fetch_add(1, Ordering::Relaxed);
             pool.running.fetch_add(1, Ordering::Relaxed);
             progress.streams.fetch_add(1, Ordering::Relaxed);
@@ -1123,12 +1116,28 @@ impl StreamCount {
     }
 }
 
+/// Lets a cancel shut `stream` down while a read waits on it.
+///
+/// The list shares the socket instead of holding a duplicate (`try_clone`):
+/// Windows can refuse to shut a duplicate down that was made right after
+/// connecting ("not connected"), for as long as it exists, and the read then
+/// waited until it timed out.
+fn register(stream: &Arc<TcpStream>, sockets: &Mutex<Vec<Arc<TcpStream>>>, progress: &Progress) {
+    // Looked at with the list locked: a cancel is either seen here or finds
+    // the stream in the list.
+    let mut sockets = lock(sockets);
+    if progress.is_cancelled() {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    sockets.push(Arc::clone(stream));
+}
+
 /// Stops the streams when dropped while armed: nothing more is listed or
 /// queued, and reads in progress end.
 struct Abandon<'a> {
     listing: &'a AtomicBool,
     queue: &'a Mutex<VecDeque<Work>>,
-    sockets: &'a Mutex<Vec<TcpStream>>,
+    sockets: &'a Mutex<Vec<Arc<TcpStream>>>,
     armed: bool,
 }
 
@@ -1373,7 +1382,7 @@ fn plan_batch<J: Journal>(
 
 /// One protocol stream to the sender.
 struct Conn {
-    stream: TcpStream,
+    stream: Arc<TcpStream>,
     fr: FrameReader,
     idle: Duration,
     /// File data has arrived on this connection (so large packets pass).
@@ -1388,7 +1397,7 @@ impl Conn {
     }
 
     /// Open the TCP connection with the job's timeouts.
-    fn dial(addr: SocketAddr, cfg: &ReceiveConfig) -> Result<TcpStream> {
+    fn dial(addr: SocketAddr, cfg: &ReceiveConfig) -> Result<Arc<TcpStream>> {
         let stream = TcpStream::connect_timeout(&addr, cfg.connect_timeout).map_err(|e| {
             let hint = match e.kind() {
                 std::io::ErrorKind::TimedOut => {
@@ -1408,11 +1417,11 @@ impl Conn {
         })?;
         let _ = stream.set_nodelay(true);
         stream.set_read_timeout(Some(cfg.idle_timeout.max(Duration::from_millis(1))))?;
-        Ok(stream)
+        Ok(Arc::new(stream))
     }
 
     /// Exchange `Hello` on a fresh connection.
-    fn handshake(stream: TcpStream, cfg: &ReceiveConfig) -> Result<Self> {
+    fn handshake(stream: Arc<TcpStream>, cfg: &ReceiveConfig) -> Result<Self> {
         let mut c = Self {
             stream,
             fr: FrameReader::new(),
@@ -1434,7 +1443,7 @@ impl Conn {
         }
         if crate::auth::authenticates(c.version) {
             crate::auth::prove_as_receiver(
-                &mut c.stream,
+                &mut &*c.stream,
                 &mut c.fr,
                 cfg.key.as_deref(),
                 cfg.expect,
@@ -1456,16 +1465,11 @@ impl Conn {
         addr: SocketAddr,
         job: u64,
         cfg: &ReceiveConfig,
-        sockets: &Mutex<Vec<TcpStream>>,
+        sockets: &Mutex<Vec<Arc<TcpStream>>>,
         progress: &Progress,
     ) -> Result<Self> {
         let stream = Self::dial(addr, cfg)?;
-        if let Ok(sock) = stream.try_clone() {
-            if progress.is_cancelled() {
-                let _ = sock.shutdown(std::net::Shutdown::Both);
-            }
-            lock(sockets).push(sock);
-        }
+        register(&stream, sockets, progress);
         let mut c = Self::handshake(stream, cfg)?;
         c.send(&Msg::AttachJob { job })?;
         match c.recv_msg()? {
@@ -1475,7 +1479,7 @@ impl Conn {
     }
 
     fn send(&mut self, m: &Msg) -> Result<()> {
-        write_msg(&mut self.stream, m).map_err(net)
+        write_msg(&mut &*self.stream, m).map_err(net)
     }
 
     /// The sender's hash of file `file` (sender numbering), or `None` if
@@ -1500,7 +1504,7 @@ impl Conn {
         let (idle, got_data) = (self.idle, self.got_data);
         match self
             .fr
-            .read(&mut self.stream)
+            .read(&mut &*self.stream)
             .map_err(|e| read_error(&e, idle, got_data))?
         {
             Frame::Control(m) => Ok(m),
@@ -1760,7 +1764,7 @@ impl NetLoop<'_> {
                 self.active = true;
                 got = front.resume_at;
             }
-            match self.conn.fr.read(&mut self.conn.stream) {
+            match self.conn.fr.read(&mut &*self.conn.stream) {
                 Ok(Frame::Data(h, d)) => {
                     if h.req != front_req || h.file != remote || h.offset != got {
                         let why = format!(
