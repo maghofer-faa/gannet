@@ -1030,6 +1030,16 @@ fn shown(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> bool {
     .unwrap()
 }
 
+/// What a part of the window is called for screen readers.
+fn label_of(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) -> String {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let part = window.find(SharedString::from(id.to_owned()));
+        part.label().unwrap_or_default().to_owned()
+    })
+    .unwrap()
+}
+
 fn click(cx: &mut TestAppContext, handle: AnyWindowHandle, id: &str) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
@@ -2145,6 +2155,13 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
             "the fake agent does not listen"
         );
     });
+    // Each part of the page says what it is; this PC's says it is hidden.
+    for part in ["this-pc", "devices", "devices-nearby", "this-pc-exports"] {
+        assert!(shown(cx, handle, part), "{part}");
+    }
+    assert!(!shown(cx, handle, "devices-trusted"), "none is trusted yet");
+    let state = |cx: &mut TestAppContext| label_of(cx, handle, "this-pc-state");
+    assert_eq!(state(cx), "Hidden");
 
     // The switch asks the agent to make this PC visible.
     click(cx, handle, "visible-switch");
@@ -2152,6 +2169,7 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
         cx.read(|cx| remote.read(cx).is_visible())
     });
     assert_eq!(*agent.visible.lock().unwrap(), [true]);
+    assert_ne!(state(cx), "Hidden");
 
     // What another PC sends waits as a card; what this PC sent is listed.
     wait_until(cx, "the offer", |cx| {

@@ -16,6 +16,7 @@ use gannet_api::v1::{
     AgentInfo, Device, DeviceList, DropList, DropState, IncomingOffer, OfferState, PairingList,
     PairingState, SendDropRequest, SentDrop, TrustedList,
 };
+use gpui_kit::assets::IconName as Asset;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
     button::{Button, ButtonVariants as _},
@@ -1203,162 +1204,144 @@ impl RemoteView {
         };
         let loopback = visible && self.is_loopback_only();
         let dim = theme.muted_foreground;
-        let line = || div().flex_none().w(px(1.)).h(px(16.)).bg(theme.border);
+        let sem = crate::palette::semantic(cx);
         let editing = self.editing == Some(Editing::Name);
-        v_flex()
-            .id("this-pc")
-            .gap_1()
-            .pb_2()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                h_flex()
-                    .min_h(px(28.))
-                    .flex_wrap()
-                    .gap_x_3()
-                    .gap_y_1()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().flex_none().text_color(dim).child("This PC"))
-                            .map(|this| {
-                                if editing {
-                                    this.child(
-                                        div().w(px(200.)).child(
-                                            Input::new(&self.edit_input)
-                                                .id("this-pc-name-input")
-                                                .small(),
-                                        ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(dim)
-                                            .child("Enter saves; empty uses its two words"),
-                                    )
-                                } else {
-                                    this.child(div().max_w(px(260.)).truncate().child(name))
-                                        .when(self.settings.is_some(), |this| {
-                                            this.child(
-                                                Button::new("this-pc-rename")
-                                                    .small()
-                                                    .label("Rename…")
-                                                    .tooltip("The name other PCs see for this one")
-                                                    .disabled(self.saving_receive)
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.start_edit(
-                                                                Editing::Name,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    )),
-                                            )
-                                        })
-                                }
-                            }),
-                    )
-                    .child(line())
-                    .child(
-                        Checkbox::new("visible-switch")
-                            .label("Visible on the network")
-                            .checked(visible)
-                            .disabled(self.switching)
-                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
-                                this.set_visible(*checked, window, cx);
-                            })),
-                    )
-                    .when_some(self.receive(), |this, (folder, ask)| {
-                        let folder = if folder.trim().is_empty() {
-                            "Downloads\\gannet".to_owned()
-                        } else {
-                            folder
-                        };
-                        this.child(line()).child(
-                            h_flex()
-                                .id("receive-settings")
-                                .test_support()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(dim)
-                                        .child("Received files go to"),
-                                )
-                                .child(
-                                    div()
-                                        .id("receive-folder")
-                                        .tooltip({
-                                            let whole =
-                                                format!("{folder}, in a folder for each device");
-                                            move |window, cx| {
-                                                Tooltip::new(whole.clone()).build(window, cx)
-                                            }
-                                        })
-                                        .child(crate::model::fit_path(&folder, 32)),
-                                )
-                                .child(
-                                    Button::new("receive-browse")
-                                        .small()
-                                        .label("Change…")
-                                        .disabled(self.saving_receive)
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.browse_receive(window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Checkbox::new("receive-ask")
-                                        .label("Ask every time")
-                                        .tooltip(
-                                            "You pick the folder when you accept a transfer. \
-                                             Otherwise all go to the same one.",
-                                        )
-                                        .checked(ask)
-                                        .disabled(self.saving_receive)
-                                        .on_click(cx.listener(
-                                            |this, checked: &bool, window, cx| {
-                                                let on = *checked;
-                                                this.save_receive(
-                                                    move |s| s.ask_receive_folder = on,
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        )),
-                                ),
-                        )
-                    }),
-            )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .text_xs()
-                    .text_color(dim)
-                    .child(
-                        div()
-                            .id("visible-help")
-                            .test_support()
-                            // Visible in name only: say so in the warning color.
-                            .when(loopback, |this| {
-                                this.text_color(crate::palette::semantic(cx).attention)
-                            })
-                            .child(help),
-                    )
-                    .when(loopback, |this| {
+        let (state, state_color) = match (visible, loopback) {
+            (true, true) => ("Visible to this PC only", sem.attention),
+            (true, false) => ("Visible", sem.done),
+            (false, _) => ("Hidden", sem.idle),
+        };
+        let state = h_flex()
+            .id("this-pc-state")
+            .test_support()
+            .aria_label(state)
+            .flex_none()
+            .gap_1p5()
+            .child(div().flex_none().size_2().rounded_full().bg(state_color))
+            .child(state);
+        let name_row = h_flex().gap_2().min_w_0().map(|this| {
+            if editing {
+                this.child(
+                    div().w(px(200.)).child(
+                        Input::new(&self.edit_input)
+                            .id("this-pc-name-input")
+                            .small(),
+                    ),
+                )
+                .child(
+                    div()
+                        .text_color(dim)
+                        .child("Enter saves; empty uses its two words"),
+                )
+            } else {
+                this.child(div().max_w(px(260.)).truncate().child(name))
+                    .when(self.settings.is_some(), |this| {
                         this.child(
-                            Button::new("visible-fix")
-                                .xsmall()
-                                .label("Network settings…")
-                                .on_click(
-                                    cx.listener(|_, _, _, cx| cx.emit(RemoteEvent::OpenSettings)),
-                                ),
+                            Button::new("this-pc-rename")
+                                .small()
+                                .label("Rename…")
+                                .tooltip("The name other PCs see for this one")
+                                .disabled(self.saving_receive)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.start_edit(Editing::Name, window, cx);
+                                })),
                         )
                     })
-                    .when(!under.is_empty(), |this| {
-                        this.child(div().flex_1())
-                            .child(div().flex_none().child(under))
-                    }),
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(dim)
+                            .child(under),
+                    )
+            }
+        });
+        let network_row = h_flex()
+            .gap_3()
+            .min_w_0()
+            .child(
+                div().flex_none().child(
+                    Checkbox::new("visible-switch")
+                        .label("Visible on the network")
+                        .checked(visible)
+                        .disabled(self.switching)
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            this.set_visible(*checked, window, cx);
+                        })),
+                ),
             )
+            .child(
+                div()
+                    .id("visible-help")
+                    .test_support()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(dim)
+                    // Visible in name only: say so in the warning color.
+                    .when(loopback, |this| this.text_color(sem.attention))
+                    .child(help),
+            )
+            .when(loopback, |this| {
+                this.child(
+                    Button::new("visible-fix")
+                        .xsmall()
+                        .label("Network settings…")
+                        .on_click(cx.listener(|_, _, _, cx| cx.emit(RemoteEvent::OpenSettings))),
+                )
+            });
+        let receive_row = self.receive().map(|(folder, ask)| {
+            let folder = if folder.trim().is_empty() {
+                "Downloads\\gannet".to_owned()
+            } else {
+                folder
+            };
+            h_flex()
+                .id("receive-settings")
+                .test_support()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    div()
+                        .id("receive-folder")
+                        .min_w_0()
+                        .truncate()
+                        .tooltip({
+                            let whole = format!("{folder}, in a folder for each device");
+                            move |window, cx| Tooltip::new(whole.clone()).build(window, cx)
+                        })
+                        .child(crate::model::fit_path(&folder, 60)),
+                )
+                .child(
+                    Button::new("receive-browse")
+                        .small()
+                        .label("Change…")
+                        .disabled(self.saving_receive)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.browse_receive(window, cx);
+                        })),
+                )
+                .child(
+                    Checkbox::new("receive-ask")
+                        .label("Ask every time")
+                        .tooltip(
+                            "You pick the folder when you accept a transfer. \
+                             Otherwise all go to the same one.",
+                        )
+                        .checked(ask)
+                        .disabled(self.saving_receive)
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            let on = *checked;
+                            this.save_receive(move |s| s.ask_receive_folder = on, window, cx);
+                        })),
+                )
+        });
+        let body = v_flex()
+            .px_2()
+            .py_1()
+            .child(setting("Name", name_row, cx))
+            .child(setting("Network", network_row, cx))
+            .children(receive_row.map(|row| setting("Received files", row, cx)))
             .when_some(self.name_error.clone(), |this, e| {
                 this.child(field_error("this-pc-name-error", e, cx))
             })
@@ -1375,15 +1358,21 @@ impl RemoteView {
                     format!("Couldn't change this: {e}."),
                     cx,
                 ))
-            })
-            .into_any_element()
+            });
+        section(
+            "this-pc",
+            Asset::Monitor,
+            "This PC",
+            "How other PCs see this one, and where the files they send go.",
+            state,
+            body,
+            cx,
+        )
     }
 
     fn render_devices(&self, width: f32, cx: &Context<'_, Self>) -> AnyElement {
         let theme = cx.theme();
-        // Trusted ones first, each group by name.
-        let mut rows = self.rows();
-        rows.sort_by_key(|r| !r.trusted);
+        let rows = self.rows();
         let visible = self.is_visible();
         let discovery_error = self
             .devices
@@ -1397,49 +1386,53 @@ impl RemoteView {
         };
         let columns = Columns::fitting(width);
         let head = |text: &'static str| div().flex_none().child(text);
-        v_flex()
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(div().flex_none().child("Devices"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Files dropped onto one are sent to it at once."),
-                    )
-                    .when(!self.adding_open, |this| {
-                        this.child(
-                            Button::new("add-device-open")
-                                .small()
-                                .label("Add by address…")
-                                .tooltip("For a PC on another subnet or over a VPN")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.adding_open = true;
-                                    this.address.update(cx, |i, cx| i.focus(window, cx));
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+        let (trusted, nearby): (Vec<_>, Vec<_>) = rows.into_iter().partition(|r| r.trusted);
+        let add = div().flex_none().when(!self.adding_open, |this| {
+            this.child(
+                Button::new("add-device-open")
+                    .small()
+                    .label("Add by address…")
+                    .tooltip("For a PC on another subnet or over a VPN")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.adding_open = true;
+                        this.address.update(cx, |i, cx| i.focus(window, cx));
+                        cx.notify();
+                    })),
             )
+        });
+        let both = !trusted.is_empty() && !nearby.is_empty();
+        let group = |id: &'static str, title: &str, help: &'static str, rows: Vec<DeviceRow>| {
+            let title = format!("{title} \u{b7} {}", rows.len());
+            (!rows.is_empty()).then(|| {
+                v_flex() // The table's headings end in a line of their own.
+                    .when(both && id == "devices-nearby", |this| {
+                        this.border_t_1().border_color(theme.border)
+                    })
+                    .child(group_head(id, title, help, cx))
+                    .children(
+                        rows.into_iter()
+                            .enumerate()
+                            .map(|(ix, r)| self.render_row(ix, r, visible, columns, cx)),
+                    )
+            })
+        };
+        let body = v_flex()
             .when(self.adding_open, |this| {
-                this.child(self.render_add_address(cx))
+                this.child(div().px_2().py_1p5().child(self.render_add_address(cx)))
             })
             .when_some(discovery_error, |this, e| {
                 this.child(
                     div()
+                        .px_2()
+                        .py_1()
                         .text_xs()
                         .text_color(theme.warning)
                         .child(format!("Not looking on the network: {e}")),
                 )
             })
-            .child(if rows.is_empty() {
+            .child(if trusted.is_empty() && nearby.is_empty() {
                 div()
-                    .py_1()
+                    .p_2()
                     .text_color(theme.muted_foreground)
                     .child(empty)
                     .into_any_element()
@@ -1455,17 +1448,34 @@ impl RemoteView {
                             .child(head("Accept from it").w(TRUST))
                             .child(div().flex_none().w(ACTIONS)),
                     )
-                    .children(
-                        rows.into_iter()
-                            .enumerate()
-                            .map(|(ix, r)| self.render_row(ix, r, visible, columns, cx)),
-                    )
+                    .children(group(
+                        "devices-trusted",
+                        "Trusted",
+                        "Paired with this PC. What they send lands without asking, unless set to ask.",
+                        trusted,
+                    ))
+                    .children(group(
+                        "devices-nearby",
+                        "Nearby",
+                        "On this network, or added by address. You accept what they send first.",
+                        nearby,
+                    ))
                     .into_any_element()
-            })
-            .into_any_element()
+            });
+        section(
+            "devices",
+            Asset::Network,
+            "Devices",
+            "Other PCs to send to or copy from. Files dropped onto one are sent to it at once.",
+            add,
+            body,
+            cx,
+        )
     }
 }
 
+/// The width of the labels in This PC.
+const SETTING: gpui_kit::Pixels = px(110.);
 /// The widths of the tables on this page.
 const MARK: gpui_kit::Pixels = px(24.);
 const SYSTEM: gpui_kit::Pixels = px(84.);
@@ -1489,12 +1499,98 @@ impl Columns {
     }
 }
 
+/// One of the page's parts: a box with a band on top that says what it is
+/// for, with its command or state on the right.
+fn section(
+    id: &'static str,
+    icon: Asset,
+    title: &'static str,
+    help: &'static str,
+    end: impl IntoElement,
+    body: impl IntoElement,
+    cx: &gpui_kit::App,
+) -> AnyElement {
+    let theme = cx.theme();
+    v_flex()
+        .id(id)
+        .test_support()
+        .flex_none()
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .h(px(32.))
+                .px_2()
+                .gap_2()
+                .bg(theme.muted)
+                .border_b_1()
+                .border_color(theme.border)
+                .child(Icon::new(icon).small().flex_none())
+                .child(div().flex_none().font_semibold().child(title))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(help),
+                )
+                .child(end),
+        )
+        .child(body)
+        .into_any_element()
+}
+
+/// A setting of this PC: what it is about, then its value and controls.
+fn setting(label: &'static str, value: impl IntoElement, cx: &gpui_kit::App) -> gpui_kit::Div {
+    h_flex()
+        .min_h(px(30.))
+        .gap_2()
+        .child(
+            div()
+                .flex_none()
+                .w(SETTING)
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(value))
+}
+
+/// The line above a group of devices.
+fn group_head(
+    id: &'static str,
+    title: String,
+    help: &'static str,
+    cx: &gpui_kit::App,
+) -> impl IntoElement + use<> {
+    let theme = cx.theme();
+    h_flex()
+        .id(id)
+        .test_support()
+        .h(px(26.))
+        .px_2()
+        .gap_3()
+        .bg(theme.group_box)
+        .border_b_1()
+        .border_color(theme.border)
+        .child(div().flex_none().font_medium().child(title))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(help),
+        )
+}
+
 /// The headings of a table on this page.
 fn table_head(cx: &gpui_kit::App) -> gpui_kit::Div {
     let theme = cx.theme();
     h_flex()
         .h(px(24.))
-        .px_1()
+        .px_2()
         .gap_2()
         .border_b_1()
         .border_color(theme.border)
@@ -1507,7 +1603,7 @@ fn table_row(id: String, ix: usize, cx: &gpui_kit::App) -> gpui_kit::Stateful<gp
     h_flex()
         .id(SharedString::from(id))
         .min_h(px(30.))
-        .px_1()
+        .px_2()
         .gap_2()
         .when(ix % 2 == 1, |this| this.bg(theme.table_even))
 }
@@ -1711,7 +1807,7 @@ impl RemoteView {
 impl RemoteView {
     /// What this PC shares: add a folder, rename one, point it elsewhere,
     /// choose who sees it, stop sharing it. Each change saves at once.
-    fn render_exports(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+    fn render_exports(&self, cx: &Context<'_, Self>) -> AnyElement {
         use gannet_api::v1::ExportAudience;
         let theme = cx.theme();
         let in_effect = self
@@ -1738,32 +1834,14 @@ impl RemoteView {
             _ => "Trusted PCs",
         };
         let view = cx.entity().downgrade();
-        v_flex()
-            .id("this-pc-exports")
-            .gap_1()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(div().flex_none().child("Exports"))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child("Folders on this PC that others can copy from."),
-                    )
-                    .child(
-                        Button::new("add-export")
-                            .small()
-                            .label("Add folder…")
-                            .disabled(!editable || self.saving_receive)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.add_export(window, cx)),
-                            ),
-                    ),
-            )
+        let add = Button::new("add-export")
+            .small()
+            .label("Add folder…")
+            .disabled(!editable || self.saving_receive)
+            .on_click(cx.listener(|this, _, window, cx| this.add_export(window, cx)));
+        // Known to be hidden, not just not heard of yet.
+        let hidden = self.info.is_some() && !self.is_visible();
+        let body = v_flex()
             .when(!exports.is_empty(), |this| {
                 this.child(
                     table_head(cx)
@@ -1777,7 +1855,7 @@ impl RemoteView {
             .when(exports.is_empty(), |this| {
                 this.child(
                     div()
-                        .py_1()
+                        .p_2()
                         .text_color(theme.muted_foreground)
                         .child("No folders shared. Other PCs can still send to this one."),
                 )
@@ -1913,6 +1991,8 @@ impl RemoteView {
             .when(from_cli, |this| {
                 this.child(
                     div()
+                        .px_2()
+                        .py_1()
                         .text_xs()
                         .text_color(crate::palette::semantic(cx).attention)
                         .child(format!(
@@ -1926,8 +2006,26 @@ impl RemoteView {
                 )
             })
             .when_some(self.exports_note.clone(), |this, note| {
-                this.child(field_error("exports-note", note, cx))
-            })
+                this.child(
+                    div()
+                        .px_2()
+                        .py_1()
+                        .child(field_error("exports-note", note, cx)),
+                )
+            });
+        section(
+            "this-pc-exports",
+            Asset::FolderUp,
+            "Exports",
+            if hidden {
+                "Folders on this PC that other PCs can copy from once it is visible."
+            } else {
+                "Folders on this PC that other PCs can copy from."
+            },
+            add,
+            body,
+            cx,
+        )
     }
 }
 
@@ -2214,9 +2312,8 @@ impl Render for RemoteView {
         v_flex()
             .id("remote")
             .size_full()
-            .gap_4()
-            .px_2()
-            .py_1p5()
+            .gap_3()
+            .p_2()
             .overflow_y_scroll()
             .text_sm()
             .child(self.render_this_pc(cx))
