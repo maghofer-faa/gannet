@@ -112,8 +112,9 @@ mDNS stays within one subnet; `gannet nearby add host:port` adds a PC
 elsewhere and remembers it (`devices.toml` in the state directory).
 `gannet nearby` lists the PCs the agent knows.
 
-In the window, the **Devices & Exports** tab shows this PC's name, the folders
-it shares, the PCs nearby, and a
+In the window, the **Devices & Exports** tab has three parts: **This PC** (its
+name, whether others see it, where received files go), **Devices** (the trusted
+PCs, then the others nearby) and **Exports** (the folders it shares). The
 **Visible on the network** box: on, the agent listens (on `listen`, or
 0.0.0.0:7700) and announces itself; off, it stops listening and keeps the
 address (`visible = false` in settings.toml). Both apply at once, as does a
@@ -148,7 +149,7 @@ for 24 hours, and the other PC gets an offer: `gannet offers` lists it with
 the sender, the number of files and the size, `gannet accept` copies it
 like any job (resumable, verified) and `gannet decline` says no. Accepted
 files go to the receive folder (`receive_folder` in settings.toml, or
-**Received transfers go to** in Devices & Exports; default `Downloads/gannet` in the agent
+**Received files** in Devices & Exports; default `Downloads/gannet` in the agent
 account's home), in a folder named after the sending PC; with
 `ask_receive_folder = true` each accept needs `--dest`. `gannet offers`
 also shows what this PC sent and how it went; `gannet unsend NAME` takes
