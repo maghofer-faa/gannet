@@ -8,8 +8,19 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, TestSupportExt as _, Window, div, px,
+    Pixels, SharedString, Size, Styled as _, TestSupportExt as _, Window, div, px, size,
 };
+
+/// The room for what the window shows: without the shadow around it, which
+/// is part of the window where gannet draws its own frame (Linux).
+pub fn content_size(window: &Window) -> Size<Pixels> {
+    let around = gpui_kit::component::window_paddings(window);
+    let all = window.viewport_size();
+    size(
+        all.width - around.left - around.right,
+        all.height - around.top - around.bottom,
+    )
+}
 
 /// A field's error under it: the danger color and an icon, as the form
 /// field draws its own, so errors never rest on color alone. `id` lets UI

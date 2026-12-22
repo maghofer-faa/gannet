@@ -222,6 +222,10 @@ pub struct JobsView {
     files_over: bool,
     /// The window stays above all others (the title bar's pin).
     pinned: bool,
+    /// The size the window was opened with, until it first changes.
+    opened: Option<gpui_kit::Size<gpui_kit::Pixels>>,
+    /// The height the desktop added to that by itself.
+    added_title_bar: gpui_kit::Pixels,
     /// The selected row, which the toolbar and the pane are about.
     selected_id: Option<u64>,
     /// It as last listed, whatever the filter leaves out.
@@ -442,7 +446,7 @@ impl JobsView {
         let weak = cx.weak_entity();
         let table = cx.new(|cx| {
             let mut rows = table::Transfers::new(weak, link.clone());
-            rows.fit(f32::from(window.viewport_size().width));
+            rows.fit(f32::from(crate::ui::content_size(window).width));
             TableState::new(rows, window, cx)
                 .loop_selection(false)
                 .col_selectable(false)
@@ -509,6 +513,8 @@ impl JobsView {
             starting: None,
             _form_events: form_events,
             _window: watch_window,
+            opened: None,
+            added_title_bar: gpui_kit::px(0.),
             _table: table_events,
             focus,
         };
@@ -516,11 +522,31 @@ impl JobsView {
         view
     }
 
+    /// The window is opened this large.
+    pub fn opened_at(&mut self, size: gpui_kit::Size<gpui_kit::Pixels>) {
+        self.opened = Some(size);
+    }
+
+    /// The height the window has beyond what was asked for, seen at its first
+    /// change of size: COSMIC first plans it with a title bar of its own, and
+    /// leaves it that much higher when gannet draws the bar itself. Remembering
+    /// that height would make the window grow at every start.
+    fn note_added_title_bar(&mut self, now: gpui_kit::Size<gpui_kit::Pixels>) {
+        let Some(asked) = self.opened.filter(|asked| *asked != now) else {
+            return;
+        };
+        self.opened = None;
+        let added = now.height - asked.height;
+        if now.width == asked.width && added > gpui_kit::px(0.) && added <= ADDED_TITLE_BAR {
+            self.added_title_bar = added;
+        }
+    }
+
     /// The window was moved or resized: fit the columns, and remember the
     /// place once it stops changing.
     fn window_moved(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if !self.columns_set {
-            let width = f32::from(window.viewport_size().width);
+            let width = f32::from(crate::ui::content_size(window).width);
             self.table.update(cx, |t, cx| {
                 t.delegate_mut().fit(width);
                 t.refresh(cx);
@@ -533,11 +559,14 @@ impl JobsView {
                 (true, b)
             }
         };
+        if cfg!(target_os = "linux") && !maximized {
+            self.note_added_title_bar(bounds.size);
+        }
         let place = WindowPlace {
             x: f32::from(bounds.origin.x),
             y: f32::from(bounds.origin.y),
             width: f32::from(bounds.size.width),
-            height: f32::from(bounds.size.height),
+            height: f32::from(bounds.size.height - self.added_title_bar),
         };
         let prefs = cx.default_global::<Prefs>();
         prefs.window = Some(place);
@@ -1719,7 +1748,7 @@ impl JobsView {
     /// The toolbar: New transfer, what applies to the selected row, and
     /// which rows show.
     fn render_toolbar(&self, window: &Window, cx: &Context<'_, Self>) -> impl IntoElement {
-        let narrow = window.viewport_size().width < window.rem_size() * NARROW_REMS;
+        let narrow = crate::ui::content_size(window).width < window.rem_size() * NARROW_REMS;
         let connected = self.connection == Connection::Connected;
         let card = self.shown.as_ref().filter(|_| connected);
         let id = card.map_or(0, |c| c.row.id);
@@ -1851,9 +1880,9 @@ impl JobsView {
             )
             .child(
                 resizable_panel()
-                    .size(window.viewport_size().height * PANE_SHARE)
+                    .size(crate::ui::content_size(window).height * PANE_SHARE)
                     .size_range(MIN_PANE..gpui_kit::Pixels::MAX)
-                    .child(self.render_pane(f32::from(window.viewport_size().width), cx)),
+                    .child(self.render_pane(f32::from(crate::ui::content_size(window).width), cx)),
             )
             .into_any_element()
     }
@@ -1941,7 +1970,7 @@ impl JobsView {
             .min_w_0()
             // The library's bar grows with what is in it, and would push the
             // window's own buttons out.
-            .max_w(window.viewport_size().width - TITLE_BAR_KEPT)
+            .max_w(crate::ui::content_size(window).width - TITLE_BAR_KEPT)
             .overflow_hidden()
             .gap_3()
             .pr_2()
@@ -2406,6 +2435,9 @@ const TITLE_BAR_KEPT: gpui_kit::Pixels = gpui_kit::px(120.);
 const PANE_SHARE: f32 = 0.57;
 const MIN_PANE: gpui_kit::Pixels = gpui_kit::px(190.);
 const MIN_TABLE: gpui_kit::Pixels = gpui_kit::px(110.);
+
+/// The most a title bar adds to the window's height.
+const ADDED_TITLE_BAR: gpui_kit::Pixels = gpui_kit::px(48.);
 
 /// How long the window must rest before its place is saved.
 const SAVE_PLACE_AFTER: Duration = Duration::from_millis(500);

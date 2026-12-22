@@ -2308,7 +2308,7 @@ impl RemoteView {
 impl Render for RemoteView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let pairings = self.render_pairings(cx);
-        let width = f32::from(window.viewport_size().width);
+        let width = f32::from(crate::ui::content_size(window).width);
         v_flex()
             .id("remote")
             .size_full()
