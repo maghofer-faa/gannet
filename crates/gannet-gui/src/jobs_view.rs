@@ -46,7 +46,7 @@ use crate::prefs::{self, Prefs, WindowPlace};
 use crate::recent::{self, RecentPeers};
 use crate::remote_view::RemoteView;
 use crate::settings_view::{self, SettingsPanel};
-use crate::updates::{Finder, Updates};
+use crate::updates::{Finder, Updater, Updates};
 use gannet_api::v1::JobStatus;
 
 /// How often the window looks for news from the agent link: at most about
@@ -1132,6 +1132,11 @@ impl JobsView {
         self.remote.update(cx, |r, cx| {
             r.update(&snapshot, cx);
         });
+        // Kept while the agent does not answer: it may just be stopped.
+        if let Some(info) = &snapshot.info {
+            let service = !info.service.is_empty();
+            self.updates.update(cx, |u, cx| u.set_service(service, cx));
+        }
         self.host = snapshot
             .info
             .as_ref()
@@ -1415,9 +1420,16 @@ impl JobsView {
         self.updater = Some(updater);
     }
 
-    /// Look for new versions of gannet with `finder`, now and then.
-    pub fn look_for_updates(&mut self, finder: Finder, cx: &mut Context<'_, Self>) {
-        self.updates.update(cx, |u, cx| u.start(finder, cx));
+    /// Look for new versions of gannet with `finder`, now and then, and
+    /// install them with `updater`.
+    pub fn look_for_updates(
+        &mut self,
+        finder: Finder,
+        updater: Updater,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.updates
+            .update(cx, |u, cx| u.start(finder, updater, cx));
     }
 
     /// Whether the agent is known, and not older than this window.

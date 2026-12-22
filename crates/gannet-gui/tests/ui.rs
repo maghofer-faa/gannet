@@ -3161,11 +3161,7 @@ async fn a_newer_version_is_announced_quietly(cx: &mut TestAppContext) {
     use gannet_gui::prefs;
     use gannet_update::{Release, Version};
     type Answer = Result<Release, String>;
-    let newest = |v: &str| -> Answer {
-        Ok(Release {
-            version: Version::parse(v).unwrap(),
-        })
-    };
+    let newest = |v: &str| -> Answer { Ok(Release::bare(Version::parse(v).unwrap())) };
     let (handle, view, _agent) = open(cx, "updates", RecentPeers::load(None)).await;
     let answer = Arc::new(Mutex::new(Answer::Err(
         "github.com can't be reached".into(),
@@ -3179,7 +3175,7 @@ async fn a_newer_version_is_announced_quietly(cx: &mut TestAppContext) {
                 looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 answer.lock().unwrap().clone()
             });
-            v.look_for_updates(finder, cx);
+            v.look_for_updates(finder, Err("Replace its files."), cx);
         });
     });
     // Offline: nothing is said, and it is tried again later.
@@ -3191,6 +3187,9 @@ async fn a_newer_version_is_announced_quietly(cx: &mut TestAppContext) {
     wait_until(cx, "the notice", |cx| shown(cx, handle, "update-notice"));
     let label = label_of(cx, handle, "update-notice");
     assert!(label.starts_with("gannet 99.0.0 is available"), "{label}");
+    // Not a gannet that updates itself: only the way to its page.
+    assert!(shown(cx, handle, "update-page"));
+    assert!(!shown(cx, handle, "update-start"));
 
     // Known for today.
     cx.executor().advance_clock(Duration::from_secs(31 * 60));
@@ -3235,4 +3234,156 @@ async fn a_newer_version_is_announced_quietly(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_secs(31 * 60));
     settle(cx);
     assert_eq!(count(), looked);
+}
+
+/// Stands in for Setup: busy as told, and noting down what it is asked.
+#[derive(Default)]
+struct FakeInstaller {
+    busy: Mutex<Option<String>>,
+    /// What came of each install, in order; done after that.
+    went: Mutex<Vec<gannet_update::Installed>>,
+    fetched: Mutex<Vec<gannet_update::Version>>,
+    installed: Mutex<Vec<std::path::PathBuf>>,
+}
+
+impl gannet_update::Installer for FakeInstaller {
+    fn fetch(
+        &self,
+        release: &gannet_update::Release,
+        _: &gannet_update::Progress,
+    ) -> Result<std::path::PathBuf, String> {
+        self.fetched.lock().unwrap().push(release.version);
+        if self.fetched.lock().unwrap().len() == 1 {
+            return Err("the download does not match its checksum".into());
+        }
+        Ok("no-such-setup.exe".into())
+    }
+
+    fn busy(&self) -> Result<Option<String>, String> {
+        Ok(self.busy.lock().unwrap().clone())
+    }
+
+    fn install(&self, file: &std::path::Path) -> gannet_update::Installed {
+        self.installed.lock().unwrap().push(file.to_owned());
+        let mut went = self.went.lock().unwrap();
+        if went.is_empty() {
+            gannet_update::Installed::Done
+        } else {
+            went.remove(0)
+        }
+    }
+
+    fn replaces_agent(&self) -> bool {
+        true
+    }
+}
+
+/// Update downloads at once, but installs only when that interrupts nothing,
+/// also when a copy starts at the last moment.
+#[gpui_kit::test]
+async fn an_update_waits_for_copies(cx: &mut TestAppContext) {
+    use gannet_gui::prefs;
+    use gannet_update::{Installed, Release, Version};
+    let v99 = Version::parse("99.0.0").unwrap();
+    let agent = FakeAgent::default();
+    *agent.version.lock().unwrap() = Some("9.9.9".into());
+    let (handle, view, _agent) = open_on(cx, "updateinstall", RecentPeers::load(None), agent).await;
+    let installer = Arc::new(FakeInstaller::default());
+    *installer.busy.lock().unwrap() = Some("gannet is copying files.".into());
+    cx.update(|cx| {
+        // Known since an earlier look.
+        prefs::update(cx, |p| p.update_checked = Some((1, v99)));
+        view.update(cx, |v, cx| {
+            let finder = Arc::new(move || Ok(Release::bare(v99)));
+            v.look_for_updates(finder, Ok(installer.clone()), cx);
+        });
+    });
+    let begun = |cx: &mut TestAppContext| cx.read(|cx| prefs::current(cx).update_begun);
+    let notice = |cx: &mut TestAppContext| label_of(cx, handle, "update-notice");
+
+    // What was downloaded is not used, and said so.
+    click(cx, handle, "update-start");
+    wait_until(cx, "the failure", |cx| {
+        notice(cx)
+            == "gannet 99.0.0 could not be installed: the download does not match its checksum."
+    });
+
+    // It waits for the copy, and can be cancelled meanwhile.
+    click(cx, handle, "update-start");
+    wait_until(cx, "waiting", |cx| {
+        notice(cx).starts_with("gannet is copying files. gannet 99.0.0 is installed as soon as")
+    });
+    cx.executor().advance_clock(Duration::from_secs(60));
+    settle(cx);
+    assert!(installer.installed.lock().unwrap().is_empty());
+    click(cx, handle, "update-cancel");
+    wait_until(cx, "the offer again", |cx| {
+        shown(cx, handle, "update-start")
+    });
+    *installer.busy.lock().unwrap() = None;
+    cx.executor().advance_clock(Duration::from_secs(60));
+    settle(cx);
+    assert!(installer.installed.lock().unwrap().is_empty(), "cancelled");
+
+    // A copy that starts just before Setup looks: it refuses, and is asked
+    // again. Then it fails.
+    *installer.went.lock().unwrap() = vec![
+        Installed::Busy("gannet is busy again.".into()),
+        Installed::Failed("Setup ended with exit code 5".into()),
+    ];
+    click(cx, handle, "update-start");
+    wait_until(cx, "Setup's failure", |cx| {
+        notice(cx) == "gannet 99.0.0 could not be installed: Setup ended with exit code 5."
+    });
+    assert_eq!(installer.installed.lock().unwrap().len(), 2);
+    assert_eq!(begun(cx), None, "this window is still there and says so");
+
+    // It works; the next window learns of it.
+    click(cx, handle, "update-start");
+    wait_until(cx, "the installation", |_| {
+        installer.installed.lock().unwrap().len() == 3
+    });
+    settle(cx);
+    assert_eq!(begun(cx), Some(v99));
+}
+
+/// The window after an update says how it went. One whose agent is a service
+/// does not update it.
+#[gpui_kit::test]
+async fn the_next_window_says_how_the_update_went(cx: &mut TestAppContext) {
+    use gannet_gui::prefs;
+    use gannet_update::{Release, Version};
+    let v99 = Version::parse("99.0.0").unwrap();
+    let this = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    // This fake agent is a service.
+    let (handle, view, _agent) = open(cx, "updatenext", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.info().is_some());
+    let start = |cx: &mut TestAppContext, begun: Version| {
+        cx.update(|cx| {
+            prefs::update(cx, |p| {
+                p.update_begun = Some(begun);
+                p.update_checked = Some((1, v99));
+            });
+            view.update(cx, |v, cx| {
+                let finder = Arc::new(move || Ok(Release::bare(v99)));
+                v.look_for_updates(finder, Ok(Arc::new(FakeInstaller::default())), cx);
+            });
+        });
+        assert!(cx.read(|cx| prefs::current(cx).update_begun.is_none()));
+        settle(cx);
+    };
+    start(cx, v99);
+    let label = label_of(cx, handle, "update-notice");
+    assert!(label.contains("could not be installed"), "{label}");
+    assert!(!shown(cx, handle, "update-start"), "the agent is a service");
+    click(cx, handle, "update-dismiss");
+
+    start(cx, this);
+    let label = label_of(cx, handle, "update-notice");
+    assert_eq!(label, format!("gannet was updated to {this}."));
+    click(cx, handle, "update-dismiss");
+    let label = label_of(cx, handle, "update-notice");
+    assert!(label.starts_with("gannet 99.0.0 is available"), "{label}");
+    assert!(shown(cx, handle, "update-page"));
+    assert!(!shown(cx, handle, "update-start"));
 }

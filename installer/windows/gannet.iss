@@ -12,6 +12,9 @@
 ; copy (or something else, see `gannet agent-busy`), an update offers to wait
 ; and an uninstall asks first. A silent one changes nothing and ends with an
 ; exit code other than 0 (an update: 7), unless it is given /STOPCOPIES.
+;
+; gannet's window updates itself with a silent run of the new Setup and
+; /OPENWINDOW: Setup closes the window, and opens it again at the end.
 
 #ifndef Version
   #define Version "0.0.0"
@@ -145,13 +148,18 @@ begin
     '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
-function StopCopiesGiven: Boolean;
+function Given(Param: String): Boolean;
 var
   I: Integer;
 begin
   Result := False;
   for I := 1 to ParamCount do
-    if CompareText(ParamStr(I), '/STOPCOPIES') = 0 then Result := True;
+    if CompareText(ParamStr(I), Param) = 0 then Result := True;
+end;
+
+function StopCopiesGiven: Boolean;
+begin
+  Result := Given('/STOPCOPIES');
 end;
 
 // What stopping the agent installed in {app} would interrupt now, as a
@@ -183,6 +191,8 @@ end;
 
 var
   Waiting, StopWaiting: Boolean;
+  // Setup went ahead: from here on, the window gets closed.
+  GoesAhead: Boolean;
 
 // While Setup waits, Cancel ends the waiting and not Setup.
 procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
@@ -266,6 +276,18 @@ begin
     end;
   end;
   StopInstalledAgent;
+  GoesAhead := True;
+end;
+
+// The window that started this update is gone, so it comes back however the
+// update went; it also starts the agent. When Setup refused, it is still
+// there.
+procedure DeinitializeSetup;
+var
+  Code: Integer;
+begin
+  if GoesAhead and Given('/OPENWINDOW') then
+    ExecAsOriginalUser(ExpandConstant('{app}\gannet-gui.exe'), '', '', SW_SHOWNORMAL, ewNoWait, Code);
 end;
 
 // Without the agent, nothing continues the copies: ask first.

@@ -59,6 +59,9 @@ pub struct Prefs {
     pub update_checked: Option<(u64, Version)>,
     /// The newer version whose notice was closed.
     pub update_dismissed: Option<Version>,
+    /// The version whose installation began, until a window has said how it
+    /// went.
+    pub update_begun: Option<Version>,
 }
 
 impl Global for Prefs {}
@@ -113,6 +116,7 @@ impl Prefs {
                         .and_then(|(at, v)| Some((at.parse().ok()?, Version::parse(v)?)));
                 }
                 "update_dismissed" => prefs.update_dismissed = Version::parse(value),
+                "update_begun" => prefs.update_begun = Version::parse(value),
                 _ => {}
             }
         }
@@ -155,6 +159,9 @@ impl Prefs {
         }
         if let Some(version) = self.update_dismissed {
             text += &format!("update_dismissed = {version}\n");
+        }
+        if let Some(version) = self.update_begun {
+            text += &format!("update_begun = {version}\n");
         }
         text
     }
@@ -237,6 +244,7 @@ mod tests {
             no_update_check: true,
             update_checked: Version::parse("0.4.0").map(|v| (1_797_000_000, v)),
             update_dismissed: Version::parse("0.4.0"),
+            update_begun: Version::parse("0.5.0"),
         };
         assert_eq!(Prefs::parse(&prefs.text()), prefs);
         let console = Prefs {

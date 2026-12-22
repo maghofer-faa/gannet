@@ -107,6 +107,26 @@ stays away until there is another one. A failed look says nothing and is
 repeated half an hour later. **Settings** has the switch, and **Check now**, which also says
 why a look failed. `gannet` and the agent never look.
 
+**Update**, in that line and in Settings, downloads the new version while copies
+go on, checks it, and installs it:
+
+- **Windows, installed for one account:** the new installer runs without
+  questions, with the choices made before. It waits until nothing is copied in either
+  direction, no other PC is connected, and no offer or request to pair waits for
+  an answer. Then the window closes, and opens again as the new version.
+- **AppImage:** the file is replaced where it is, under the name it has, so
+  links and menu entries go on working. The window closes and opens again at
+  once: copies run in the agent, which the new window replaces when nothing is
+  copied any more. A new version that does not start on this system replaces nothing.
+- **Anything else** gets a link to the download: the `.zip` and `.tar.gz`, macOS,
+  an installation for all users, an agent that runs as a Windows service, and an
+  AppImage in a folder that is read-only.
+
+A download is used only if it has the SHA-256 checksum that the release lists for
+it. Both come from GitHub over https. That rules out a damaged download. It does
+not protect against someone who can change gannet's releases on GitHub, as the
+checksums could be changed with them.
+
 Each agent makes a key on its first start (`identity.key` in its state
 directory; keep it, or the PC becomes a new device to the others). Its
 fingerprint gives the PC a two-word name such as "Wise Cherry" plus a short
@@ -187,7 +207,9 @@ first while it copies in either direction, another PC is connected, or an
 offer or a request to pair waits for an answer. The installer can also wait
 and go on by itself once nothing would be interrupted. Run silently
 (`/SILENT` or `/VERYSILENT`), they change nothing in that case and end with
-exit code 7 (the uninstaller: 1); with `/STOPCOPIES` they go ahead.
+exit code 7 (the uninstaller: 1); with `/STOPCOPIES` they go ahead. With
+`/OPENWINDOW`, the installer opens the window at the end, as an update from the
+window does.
 
 ### Windows
 
