@@ -2456,6 +2456,136 @@ fn row_at(window: &mut gpui_kit::Window, id: u64) -> gpui_kit::Point<gpui_kit::P
         .center()
 }
 
+/// Click job `id`'s row with modifier keys held.
+fn click_with(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    id: u64,
+    modifiers: gpui_kit::Modifiers,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let row = SharedString::from(format!("job-row-{id}"));
+        window.click_with_modifiers(row, modifiers, cx);
+    })
+    .unwrap();
+    settle(cx);
+}
+
+/// Click the button called `label`.
+fn click_label(cx: &mut TestAppContext, handle: AnyWindowHandle, label: &str) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = window.find_by_label(label).bounds().center();
+        window.pointer_down(at, MouseButton::Left, cx);
+        window.pointer_up(at, MouseButton::Left, cx);
+    })
+    .unwrap();
+    settle(cx);
+}
+
+/// Ctrl adds rows to the selection and takes them out, Shift selects a
+/// range; Delete takes them out of the list, asks first when one is not
+/// finished, and can be undone.
+#[gpui_kit::test]
+async fn several_rows_are_selected_and_deleted(cx: &mut TestAppContext) {
+    let agent = FakeAgent::default();
+    agent
+        .broken
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (handle, view, agent) = open_on(cx, "several", RecentPeers::default(), agent).await;
+    pump(cx, &view, |v| v.row_ids().len() == 7);
+    let ids = cx.read(|cx| view.read(cx).row_ids());
+    let selection = |cx: &mut TestAppContext| cx.read(|cx| view.read(cx).selection());
+    let join = cx.read(gpui_kit::Modifiers::secondary_key);
+    let shift = gpui_kit::Modifiers::shift();
+
+    click(cx, handle, "job-row-8");
+    assert_eq!(selection(cx), [8]);
+    click_with(cx, handle, 7, join);
+    assert_eq!(selection(cx).len(), 2);
+    assert!(
+        shown(cx, handle, "delete-selected"),
+        "the pane is about both"
+    );
+    click_with(cx, handle, 8, join);
+    assert_eq!(selection(cx), [7]);
+    click_with(cx, handle, 7, join);
+    assert_eq!(selection(cx), [7], "the last one stays");
+
+    // A range, from the row clicked last; another one replaces it, and one
+    // with Ctrl held joins it.
+    click(cx, handle, &format!("job-row-{}", ids[1]));
+    click_with(cx, handle, ids[3], shift);
+    assert_eq!(selection(cx), ids[1..=3]);
+    click_with(cx, handle, ids[2], shift);
+    assert_eq!(selection(cx), ids[1..=2]);
+    click_with(cx, handle, ids[5], join);
+    click_with(cx, handle, ids[6], shift | join);
+    assert_eq!(selection(cx), [ids[1], ids[2], ids[5], ids[6]]);
+    // A plain click on one of them selects it alone, an arrow key too.
+    click(cx, handle, &format!("job-row-{}", ids[2]));
+    assert_eq!(selection(cx), [ids[2]]);
+
+    // Both have ended: they go at once, and come back.
+    click(cx, handle, "job-row-8");
+    click_with(cx, handle, 7, join);
+    press(cx, handle, "delete");
+    let left = cx.read(|cx| view.read(cx).row_ids());
+    assert_eq!(left.len(), 5);
+    assert!(!left.contains(&7) && !left.contains(&8));
+    click(cx, handle, "undo-delete");
+    cx.read(|cx| assert_eq!(view.read(cx).row_ids(), ids));
+
+    // One that runs is stopped, after a question.
+    click(cx, handle, "job-row-8");
+    click_with(cx, handle, 1, join);
+    press(cx, handle, "delete");
+    assert!(agent.cancelled.lock().unwrap().is_empty());
+    cx.read(|cx| assert_eq!(view.read(cx).row_ids(), ids, "nothing yet"));
+    click_label(cx, handle, "Stop and delete");
+    pump(cx, &view, |v| v.row_ids().len() == 5);
+    assert_eq!(*agent.cancelled.lock().unwrap(), [1]);
+}
+
+/// Clear all empties the list, also of what the filter leaves out; only an
+/// offer that waits for an answer stays.
+#[gpui_kit::test]
+async fn clear_all_empties_the_list(cx: &mut TestAppContext) {
+    let agent = FakeAgent::default();
+    agent
+        .broken
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (handle, view, agent) = open_on(cx, "clearall", RecentPeers::default(), agent).await;
+    pump(cx, &view, |v| v.row_ids().len() == 7);
+    let offer = cx.read(|cx| view.read(cx).row_ids()[0]);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_filter(gannet_gui::model::JobFilter::Finished, window, cx)
+        });
+    })
+    .unwrap();
+    settle(cx);
+    click(cx, handle, "clear-all");
+    click_label(cx, handle, "Keep");
+    assert!(agent.cancelled.lock().unwrap().is_empty());
+    click(cx, handle, "clear-all");
+    click_label(cx, handle, "Stop and delete");
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_filter(gannet_gui::model::JobFilter::All, window, cx)
+        });
+    })
+    .unwrap();
+    wait_until(cx, "the copy from this PC to be stopped", |_| {
+        !agent.stops.lock().unwrap().is_empty()
+    });
+    assert_eq!(*agent.cancelled.lock().unwrap(), [1]);
+    assert_eq!(*agent.unsent.lock().unwrap(), ["t0k3n"]);
+    pump(cx, &view, |v| !v.row_ids().contains(&1));
+    cx.read(|cx| assert_eq!(view.read(cx).row_ids()[0], offer));
+}
+
 /// Arrow keys move the selection and Enter opens the pane; a decision is
 /// taken there; a draft started from the keyboard gives way to its job
 /// without opening the pane.
@@ -2856,6 +2986,7 @@ fn bars_fit(window: &mut Window, cx: &mut App, start: Pixels, end: Pixels) {
         "tool-cancel",
         "tool-open-folder",
         "clear-finished",
+        "clear-all",
     ] {
         let b = window.find(id).bounds();
         assert!(b.left() >= left, "{id} is covered: {b:?}");

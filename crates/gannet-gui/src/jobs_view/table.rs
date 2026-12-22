@@ -2,6 +2,7 @@
 //! table only shows; the window holds the rows and the selection, and the
 //! pane below shows the selected one.
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use gpui_kit::component::{
@@ -100,6 +101,8 @@ fn widths(width: f32) -> [f32; 9] {
 /// The rows, and what their commands need.
 pub struct Transfers {
     rows: Rc<[Card]>,
+    /// The selected rows, while there are several.
+    marked: BTreeSet<u64>,
     widths: [f32; 9],
     view: WeakEntity<JobsView>,
     link: AgentLink,
@@ -109,14 +112,16 @@ impl Transfers {
     pub fn new(view: WeakEntity<JobsView>, link: AgentLink) -> Self {
         Self {
             rows: Rc::new([]),
+            marked: BTreeSet::new(),
             widths: widths(crate::prefs::DEFAULT_SIZE.0),
             view,
             link,
         }
     }
 
-    pub fn set_rows(&mut self, rows: Rc<[Card]>) {
+    pub fn set_rows(&mut self, rows: Rc<[Card]>, marked: BTreeSet<u64>) {
         self.rows = rows;
+        self.marked = marked;
     }
 
     /// The columns are now this wide.
@@ -157,12 +162,22 @@ impl TableDelegate for Transfers {
         &mut self,
         row: usize,
         _: &mut Window,
-        _: &mut Context<'_, TableState<Self>>,
+        cx: &mut Context<'_, TableState<Self>>,
     ) -> Stateful<gpui_kit::Div> {
-        div().id(SharedString::from(match self.rows.get(row) {
-            Some(card) => format!("job-row-{}", card.row.id),
-            None => format!("no-row-{row}"),
-        }))
+        let Some(id) = self.rows.get(row).map(|card| card.row.id) else {
+            return div().id(SharedString::from(format!("no-row-{row}")));
+        };
+        let view = self.view.clone();
+        div()
+            .id(SharedString::from(format!("job-row-{id}")))
+            // The table itself marks only one row.
+            .when(self.marked.contains(&id), |this| {
+                this.bg(cx.theme().tokens.table_active)
+            })
+            .on_click(move |event, window, cx| {
+                let modifiers = event.modifiers();
+                let _ = view.update(cx, |v, cx| v.row_clicked(id, modifiers, window, cx));
+            })
     }
 
     fn render_td(
@@ -209,6 +224,9 @@ impl TableDelegate for Transfers {
         _: &mut Context<'_, TableState<Self>>,
     ) -> PopupMenu {
         match self.rows.get(row) {
+            Some(card) if self.marked.contains(&card.row.id) => {
+                super::pane::several_menu(menu, self.marked.len(), self.view.clone())
+            }
             Some(card) => super::pane::row_menu(menu, card, self.view.clone(), self.link.clone()),
             None => menu,
         }

@@ -33,6 +33,7 @@ impl JobsView {
     /// The pane for the selected transfer, `width` wide.
     pub(super) fn render_pane(&self, width: f32, cx: &Context<'_, Self>) -> AnyElement {
         let body = match &self.shown {
+            _ if self.several_selected() => self.several_pane(cx),
             None => div()
                 .p_3()
                 .text_color(cx.theme().muted_foreground)
@@ -583,6 +584,17 @@ fn top_label(top: u64) -> String {
     format!("{} {unit}", thousands(n))
 }
 
+/// The commands on right-click while `n` rows are selected.
+pub fn several_menu(menu: PopupMenu, n: usize, view: WeakEntity<JobsView>) -> PopupMenu {
+    menu.item(
+        PopupMenuItem::new(format!("Delete {n} transfers from the list"))
+            .danger()
+            .on_click(move |_, window, cx| {
+                let _ = view.update(cx, |v, cx| v.delete_selected(window, cx));
+            }),
+    )
+}
+
 /// A row's commands on right-click: the same as the toolbar and the pane
 /// offer, so none of them depends on the menu.
 pub fn row_menu(
@@ -611,9 +623,16 @@ pub fn row_menu(
     }
     let menu =
         menu.item(PopupMenuItem::new("Open details").on_click(on_view(JobsView::open_detail)));
+    let delete = super::selection::can_delete(card).then(|| {
+        PopupMenuItem::new("Delete from the list")
+            .danger()
+            .on_click(on_view(|v, id, window, cx| {
+                v.delete_rows(vec![id], window, cx);
+            }))
+    });
     if card.job.is_none() {
         // Sent, offered or copied by another PC.
-        return menu.when(can_cancel(card), |menu| {
+        let menu = menu.when(can_cancel(card), |menu| {
             menu.separator().item(
                 PopupMenuItem::new(if card.sent.is_some() {
                     "Take back"
@@ -624,6 +643,10 @@ pub fn row_menu(
                 .on_click(on_view(JobsView::cancel_row)),
             )
         });
+        return match delete {
+            Some(delete) => menu.separator().item(delete),
+            None => menu,
+        };
     }
     let dest = row.dest.clone();
     menu.item(
@@ -652,6 +675,7 @@ pub fn row_menu(
                     .on_click(on_view(JobsView::cancel_row)),
             )
     })
+    .when_some(delete, |menu, delete| menu.separator().item(delete))
 }
 
 /// Whether Cancel does something for `card`: a job that runs or waits,

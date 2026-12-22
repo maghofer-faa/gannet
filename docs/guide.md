@@ -47,6 +47,12 @@ target, and so does the row's own once everything has arrived. The buttons above
 folder**) are about the selected row. Escape closes the lower part; Enter, a
 double click or Ctrl+\ opens it again.
 
+Ctrl+click selects several transfers, Shift+click all up to the one clicked,
+Ctrl+A all of them. **Delete** takes the selected ones out of the list, **Clear
+all** every one. Copied files stay, and so do the agent's reports; a transfer
+that isn't finished is stopped, after a question. **Undo**, for a few seconds,
+brings the rows back.
+
 **New transfer** adds a draft and sets it up in the lower part: From and To side
 by side, each either this PC or a device, with the `gannet copy` options below
 them. To offers the folders used lately with their free space. The bottom line
