@@ -29,6 +29,10 @@ raw-window-handle = "0.6"
 [target.'cfg(target_os = "linux")'.dependencies]
 # Finding and stopping an older agent (the AppImage's updates).
 gannet-sys.workspace = true
+# The pin on the COSMIC desktop. The Wayland crates are GPUI's own versions.
+cosmic-protocols = { version = "0.2", default-features = false, features = ["client"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

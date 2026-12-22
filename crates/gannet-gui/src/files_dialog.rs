@@ -1152,7 +1152,7 @@ fn pick(button: Button, on: bool) -> Button {
 impl Render for FilesDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         // In a low window the buttons still show without scrolling.
-        let height = (window.viewport_size().height - px(115.)).clamp(px(320.), px(540.));
+        let height = (crate::ui::content_size(window).height - px(115.)).clamp(px(320.), px(540.));
         let border = cx.theme().border;
         let counting = self.page.as_ref().is_none_or(|p| !p.complete) && !self.stopped;
         let error = self

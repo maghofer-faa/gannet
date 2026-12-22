@@ -22,8 +22,8 @@ use gannet_gui::recent::RecentPeers;
 use gannet_gui::settings_model::SaveError;
 use gpui_kit::test::{TestEventExt, TestQueryExt, TestWindowExt};
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, MouseButton, SharedString, TestAppContext,
-    WindowBounds, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Entity, MouseButton, Pixels, SharedString,
+    TestAppContext, Window, WindowBounds, WindowOptions, px, size,
 };
 
 /// One running job; Cancel turns it into a cancelled one. Submits are
@@ -2806,6 +2806,64 @@ async fn dragged_files_reach_the_tiles_of_a_draft(cx: &mut TestAppContext) {
     std::fs::remove_dir(&dir).unwrap();
 }
 
+/// COSMIC makes the window higher by a title bar that it then does not draw:
+/// that is not remembered, or the window would grow at every start.
+#[cfg(target_os = "linux")]
+#[gpui_kit::test]
+async fn a_title_bar_the_desktop_added_is_not_remembered(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "added", RecentPeers::default()).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let height = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            cx.global::<gannet_gui::prefs::Prefs>()
+                .window
+                .unwrap()
+                .height
+        })
+    };
+    view.update(cx, |v, _| v.opened_at(size(px(1100.), px(700.))));
+    cx.simulate_window_resize(handle, size(px(1100.), px(736.)));
+    settle(cx);
+    assert_eq!(height(cx), 700.);
+    // What the user changes later counts.
+    cx.simulate_window_resize(handle, size(px(1100.), px(936.)));
+    settle(cx);
+    assert_eq!(height(cx), 900.);
+}
+
+/// Everything in the title bar and the toolbar is between `start` and `end`,
+/// side by side.
+fn bars_fit(window: &mut Window, cx: &mut App, start: Pixels, end: Pixels) {
+    window.render_frame(cx);
+    let mut left = start;
+    for id in ["settings", "pin", "minimize", "maximize", "close"] {
+        // Not every system has them all.
+        let Some(e) = window.try_find(id) else {
+            assert_ne!(id, "settings", "{id} is missing");
+            continue;
+        };
+        let b = e.bounds();
+        assert!(b.left() >= left, "{id} is covered: {b:?}");
+        assert!(b.right() <= end, "{id} is cut off: {b:?}");
+        left = b.right();
+    }
+    // So does the toolbar.
+    let mut left = start;
+    for id in [
+        "new-copy",
+        "tool-pause",
+        "tool-resume",
+        "tool-cancel",
+        "tool-open-folder",
+        "clear-finished",
+    ] {
+        let b = window.find(id).bounds();
+        assert!(b.left() >= left, "{id} is covered: {b:?}");
+        assert!(b.right() <= end, "{id} is cut off: {b:?}");
+        left = b.right();
+    }
+}
+
 /// At the smallest window everything in the title bar is inside it, the
 /// window's own buttons too.
 #[gpui_kit::test]
@@ -2816,33 +2874,22 @@ async fn the_title_bar_fits_the_smallest_window(cx: &mut TestAppContext) {
     cx.simulate_window_resize(handle, size(px(width), px(height)));
     settle(cx);
     cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let mut left = px(0.);
-        for id in ["settings", "pin", "minimize", "maximize", "close"] {
-            // Not every system has them all.
-            let Some(e) = window.try_find(id) else {
-                assert_ne!(id, "settings", "{id} is missing");
-                continue;
-            };
-            let b = e.bounds();
-            assert!(b.left() >= left, "{id} is covered: {b:?}");
-            assert!(b.right() <= px(width), "{id} is cut off: {b:?}");
-            left = b.right();
-        }
-        // So does the toolbar.
-        let mut left = px(0.);
-        for id in [
-            "new-copy",
-            "tool-pause",
-            "tool-resume",
-            "tool-cancel",
-            "tool-open-folder",
-            "clear-finished",
-        ] {
-            let b = window.find(id).bounds();
-            assert!(b.left() >= left, "{id} is covered: {b:?}");
-            assert!(b.right() <= px(width), "{id} is cut off: {b:?}");
-            left = b.right();
+        bars_fit(window, cx, px(0.), px(width));
+    })
+    .unwrap();
+    // Where gannet draws the window's frame itself (Linux), the shadow around
+    // it takes some of the width.
+    let framed = gpui_kit::Decorations::Client {
+        tiling: gpui_kit::Tiling::default(),
+    };
+    cx.simulate_window_decorations_change(handle, framed);
+    settle(cx);
+    cx.update_window(handle, |_, window, cx| {
+        let around = gpui_kit::component::window_paddings(window);
+        bars_fit(window, cx, around.left, px(width) - around.right);
+        #[cfg(target_os = "linux")]
+        for id in ["minimize", "maximize", "close"] {
+            assert!(window.try_find(id).is_some(), "{id} is missing");
         }
     })
     .unwrap();

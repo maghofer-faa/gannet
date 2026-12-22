@@ -29,5 +29,8 @@ pub mod settings_view;
 pub mod ui;
 pub mod updates;
 
+/// The title of gannet's window.
+pub const WINDOW_TITLE: &str = "gannet";
+
 /// Width of every sheet, in rem so it scales with the interface.
 pub const SHEET_WIDTH: f32 = 36.;

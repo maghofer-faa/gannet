@@ -12,7 +12,8 @@ use gannet_gui::jobs_view::{AgentStarter, JobsView};
 use gannet_gui::prefs::{self, DEFAULT_SIZE, MIN_SIZE, Prefs};
 use gannet_gui::updates::{self, Updater};
 use gpui_kit::{
-    AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, px, size,
+    AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowDecorations,
+    WindowOptions, px, size,
 };
 
 fn main() {
@@ -79,10 +80,13 @@ fn main() {
                 WindowBounds::Windowed(bounds)
             };
             cx.set_global(prefs);
-            // gannet draws its own title bar (with the window buttons).
+            // gannet draws its own title bar (with the window buttons). Linux
+            // desktops have to be asked to leave theirs out: they add it by
+            // default, and then the buttons in gannet's are left out.
             let options = WindowOptions {
+                window_decorations: Some(WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("gannet".into()),
+                    title: Some(gannet_gui::WINDOW_TITLE.into()),
                     ..gpui_kit::component::TitleBar::title_bar_options()
                 }),
                 window_bounds: Some(window_bounds),
@@ -92,6 +96,7 @@ fn main() {
             gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| {
                     let mut view = JobsView::new(link, window, cx);
+                    view.opened_at(bounds.size);
                     if let Some(starter) = starter {
                         view.set_agent_starter(starter);
                     }
