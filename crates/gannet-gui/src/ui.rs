@@ -53,3 +53,13 @@ pub fn choice(
     let button = Button::new(id).small().label(label).selected(on);
     if on { button.primary() } else { button.ghost() }
 }
+
+/// Whether a device is on the network now, as a dot.
+pub fn online_dot(online: bool, cx: &App) -> impl IntoElement + use<> {
+    let sem = crate::palette::semantic(cx);
+    div()
+        .flex_none()
+        .size_2()
+        .rounded_full()
+        .bg(if online { sem.done } else { sem.idle })
+}

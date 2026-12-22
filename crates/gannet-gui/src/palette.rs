@@ -66,34 +66,3 @@ pub fn semantic(cx: &App) -> Semantic {
         idle: rgb(0x4b4d52).into(),
     }
 }
-
-/// Device colors: distinct, calm hues that are none of the alarm colors,
-/// and no green (green means done).
-const DEVICES: [u32; 10] = [
-    0x8b8cf6, 0xe8915c, 0xe56ba3, 0x5fb8e8, 0xa58ae8, 0xc8b07a, 0xd9b45a, 0x7aa2f7, 0xd98bd0,
-    0x9bb0c8,
-];
-
-/// The color of the device with `key` (its fingerprint, or its name or
-/// address when the fingerprint is unknown): the same for it everywhere.
-pub fn device(key: &str) -> Hsla {
-    rgb(DEVICES[device_index(key)]).into()
-}
-
-fn device_index(key: &str) -> usize {
-    let hash = key.bytes().fold(0x811c_9dc5_u32, |h, b| {
-        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
-    });
-    hash as usize % DEVICES.len()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_device_keeps_its_color() {
-        assert_eq!(device("ab12"), device("ab12"));
-        assert_ne!(device("Prime Dove"), device("Sincere Lake"));
-    }
-}
