@@ -551,8 +551,8 @@ fn render_defaults(cx: &Context<'_, SettingsPanel>) -> AnyElement {
         .gap_2()
         .child(section_title(
             "New transfers",
-            "What a new transfer starts with; each card can still change it. Save as default \
-             on a card sets these too.",
+            "What a new transfer starts with; each can still change it. Save as default on \
+             one sets these too.",
             cx,
         ))
         .child(div().text_xs().child("If files exist"))
