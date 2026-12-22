@@ -16,6 +16,12 @@ use gpui_kit::{
 };
 
 fn main() {
+    // An AppImage is unmounted once its window is closed, whatever was
+    // started from it.
+    #[cfg(target_os = "linux")]
+    if let Err(e) = gannet_sys::inherited::keep_from_children() {
+        eprintln!("gannet-gui: {e}");
+    }
     // `--api PATH`: talk to the agent on another pipe or socket (as the
     // CLI's --api does). `--start-agent`: only start the agent installed
     // beside the window, if none runs (what the installer runs at logon).
