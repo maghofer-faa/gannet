@@ -1829,11 +1829,17 @@ impl AgentService {
     }
 }
 
+/// Files that arrived are listed above the ones just done only while fewer
+/// than this many are being copied.
+const TOP_ROWS: usize = 4;
+
 /// A page of a job's files from its journal at `journal`, with what the
-/// status says about failed, changed, conflicting and kept ones.
+/// status says about failed, changed, conflicting and kept ones. A job that
+/// runs (it has an `activity`) lists what it is doing first.
 fn job_files(
     journal: &Path,
     status: &JobStatus,
+    activity: Option<&gannet_core::receiver::Activity>,
     r: &gannet_api::v1::JobFilesRequest,
 ) -> Result<gannet_api::v1::JobFiles, Status> {
     use gannet_api::v1::{JobFile, JobFiles};
@@ -1842,9 +1848,30 @@ fn job_files(
     if !journal.exists() {
         return Ok(JobFiles::default());
     }
-    let records = SqliteJournal::open(journal)
+    let mut records = SqliteJournal::open(journal)
         .and_then(|mut j| j.records())
         .map_err(|e| Status::internal(format!("cannot read the job's journal: {e}")))?;
+    let copying: std::collections::HashSet<u64> = activity
+        .map(|a| a.receiving.iter().chain(&a.arrived).copied().collect())
+        .unwrap_or_default();
+    if let Some(a) = activity {
+        // Small files arrive faster than they are put in place. Only a few
+        // of those are at the top, so that the ones just done stay in view.
+        let few = TOP_ROWS
+            .saturating_sub(a.receiving.len())
+            .min(a.arrived.len());
+        let (next, later) = a.arrived.split_at(few);
+        let order = next.iter().chain(&a.receiving);
+        let order = order.chain(a.ended.iter().rev()).chain(later);
+        let place: std::collections::HashMap<u64, usize> =
+            order.enumerate().map(|(i, f)| (*f, i)).collect();
+        // Stable: the rest keep the source's order.
+        records.sort_by_key(|rec| {
+            let there = u8::from(rec.state == FileState::Committed);
+            let rest = (1 + there, 0);
+            place.get(&rec.entry.id).map_or(rest, |i| (0, *i))
+        });
+    }
     let notes: std::collections::HashMap<&str, (&str, &str)> = status
         .failed
         .iter()
@@ -1873,6 +1900,8 @@ fn job_files(
             Some(&(s, n)) => (s, n),
             None => (
                 match rec.state {
+                    // The journal hears of a file once all of it arrived.
+                    FileState::Pending if copying.contains(&rec.entry.id) => "copying",
                     FileState::Pending => "pending",
                     FileState::Sending => "copying",
                     FileState::Written | FileState::Verified | FileState::Committing => "verified",
@@ -2227,18 +2256,26 @@ impl Agent for AgentService {
         req: Request<gannet_api::v1::JobFilesRequest>,
     ) -> Result<Response<gannet_api::v1::JobFiles>, Status> {
         let r = req.into_inner();
-        let (key, status) = match self.job(r.job) {
-            Ok(job) => (job.key.clone(), job.status()),
+        let (key, status, activity) = match self.job(r.job) {
+            Ok(job) => {
+                // Taken before the journal is read: a file that ends in
+                // between is still at the top, as copied.
+                let activity =
+                    (job.is_running() && !job.is_queued()).then(|| job.progress.activity());
+                (job.key.clone(), job.status(), activity)
+            }
             Err(e) => {
                 let history = lock(&self.inner.history);
                 let past = history.get(&r.job).ok_or(e)?;
-                (past.key.clone(), past.status.clone())
+                (past.key.clone(), past.status.clone(), None)
             }
         };
         let journal = self.inner.state_dir.join("jobs").join(format!("{key}.db"));
-        let files = tokio::task::spawn_blocking(move || job_files(&journal, &status, &r))
-            .await
-            .map_err(|e| Status::internal(e.to_string()))??;
+        let files = tokio::task::spawn_blocking(move || {
+            job_files(&journal, &status, activity.as_ref(), &r)
+        })
+        .await
+        .map_err(|e| Status::internal(e.to_string()))??;
         Ok(Response::new(files))
     }
 
@@ -3148,5 +3185,78 @@ mod tests {
         assert_ne!(a, journal_key("h:1", "scans", "reel2", "/d"));
         assert_ne!(a, journal_key("h:1", "scans", "", "/d"));
         assert_eq!(a.len(), 32);
+    }
+
+    /// While it copies, a job lists the files being copied, then the ones
+    /// just done (the latest first), the waiting ones, and those that were
+    /// there before; once it ended, in the source's order.
+    #[test]
+    fn a_running_job_lists_what_it_is_doing_first() {
+        use gannet_core::journal::{Journal, SqliteJournal};
+        use gannet_core::lifecycle::FileState as S;
+        use gannet_core::manifest::{FileMeta, ManifestEntry};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("j.db");
+        let mut j = SqliteJournal::open(&path).unwrap();
+        let entries: Vec<ManifestEntry> = (0..7)
+            .map(|id| ManifestEntry {
+                id,
+                rel_path: format!("f{id}"),
+                size: 1,
+                mtime: 0,
+                meta: FileMeta::default(),
+            })
+            .collect();
+        j.add_entries(&entries).unwrap();
+        let hash = gannet_core::hash::Hasher::default().finish();
+        // 0 was there before; 2 and 5 were copied now, 5 last.
+        for f in [0, 2, 5] {
+            for s in [S::Sending, S::Written, S::Verified, S::Committing] {
+                j.set_state(f, s, Some(hash)).unwrap();
+            }
+            j.set_state(f, S::Committed, None).unwrap();
+        }
+        let activity = gannet_core::receiver::Activity {
+            receiving: vec![6, 3],
+            arrived: vec![],
+            ended: vec![2, 5],
+        };
+        let list = |a, offset, limit| {
+            let r = gannet_api::v1::JobFilesRequest {
+                offset,
+                limit,
+                ..Default::default()
+            };
+            job_files(&path, &JobStatus::default(), a, &r)
+                .unwrap()
+                .files
+                .iter()
+                .map(|f| format!("{} {}", f.path, f.state))
+                .collect::<Vec<_>>()
+        };
+        let running = [
+            "f6 copying",
+            "f3 copying",
+            "f5 done",
+            "f2 done",
+            "f1 pending",
+            "f4 pending",
+            "f0 done",
+        ];
+        assert_eq!(list(Some(&activity), 0, 0), running);
+        assert_eq!(list(Some(&activity), 1, 3), running[1..4]);
+        // Many that arrived do not push the ones just done out of view.
+        let many = gannet_core::receiver::Activity {
+            receiving: vec![6, 3, 1],
+            arrived: vec![4, 0],
+            ended: vec![2, 5],
+        };
+        let order: Vec<String> = list(Some(&many), 0, 0);
+        assert_eq!(order[0], "f4 copying", "the next to be done");
+        assert_eq!(order[1..4], ["f6 copying", "f3 copying", "f1 copying"]);
+        assert_eq!(order[4..6], ["f5 done", "f2 done"]);
+        let ended = list(None, 0, 0);
+        assert_eq!(ended[0], "f0 done");
+        assert_eq!(ended[6], "f6 pending");
     }
 }

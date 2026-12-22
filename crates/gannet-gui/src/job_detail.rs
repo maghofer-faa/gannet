@@ -14,7 +14,8 @@
 //! again with those decisions and shows the new job. The detail follows the
 //! agent's live status while it is open.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 use gannet_api::v1::{ConflictPolicy, JobReport, JobState, JobStatus};
 use gpui_kit::component::{
@@ -23,6 +24,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     h_flex,
+    spinner::Spinner,
     tab::{Tab, TabBar},
     v_flex,
 };
@@ -97,16 +99,66 @@ enum Report {
 /// Files fetched per page.
 const FILES_PAGE: u32 = 500;
 
+/// Most files the agent gives at once.
+const FILES_MAX: u32 = 5000;
+
+/// While a copy runs its files are fetched again this often, or less often
+/// when fetching them takes long (at most a fifth of the time goes to it).
+const FILES_EVERY: Duration = Duration::from_millis(400);
+
 /// The Files tab's list, fetched from the agent.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Default)]
 struct FileList {
-    /// The job, filter and job state (and file count) it was fetched for.
-    for_key: Option<(u64, bool, i32, u64)>,
+    /// The job, filter and job state it was fetched for.
+    for_key: Option<(u64, bool, i32)>,
+    /// While the job runs: time to fetch it again, and the timer that says
+    /// so.
+    due: bool,
+    timer: Option<gpui_kit::Task<()>>,
+    /// Fetched at least once for the job and filter.
+    fetched: bool,
+    /// Where the list is scrolled to.
+    scroll: gpui_kit::ScrollHandle,
     problems_only: bool,
     loading: bool,
+    /// "Show more" was pressed and its files are on their way.
+    loading_more: bool,
     files: Vec<gannet_api::v1::JobFile>,
     total: u32,
     error: Option<String>,
+}
+
+impl FileList {
+    /// Take the first `page` of the list. Scrolled to the top, it shows what
+    /// is being copied, so the page replaces it. Scrolled down, someone is
+    /// reading: the rows stay where they are and only their state changes.
+    fn take_first(&mut self, page: gannet_api::v1::JobFiles, running: bool) {
+        self.total = page.total;
+        let reading = self.scroll.offset().y < px(-8.);
+        if !(running && reading) || self.files.is_empty() {
+            self.files = page.files;
+            return;
+        }
+        let mut new: HashMap<String, _> = page
+            .files
+            .into_iter()
+            .map(|f| (f.path.clone(), f))
+            .collect();
+        for f in &mut self.files {
+            if let Some(n) = new.remove(&f.path) {
+                *f = n;
+            }
+        }
+    }
+
+    /// Add the next `page`. The order may have changed since the last one,
+    /// so files listed already are left out.
+    fn take_more(&mut self, page: gannet_api::v1::JobFiles) {
+        self.total = page.total;
+        let known: HashSet<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        self.files
+            .extend(page.files.into_iter().filter(|f| !known.contains(&f.path)));
+    }
 }
 
 /// The detail of one job; lives as long as the window and is pointed at
@@ -164,6 +216,11 @@ impl JobDetail {
         (&self.files.files, self.files.total)
     }
 
+    /// Where the Files tab's list is scrolled to.
+    pub fn files_scroll(&self) -> &gpui_kit::ScrollHandle {
+        &self.files.scroll
+    }
+
     /// Show tab `tab`.
     pub fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<'_, Self>) {
         self.tab = tab;
@@ -171,20 +228,20 @@ impl JobDetail {
         cx.notify();
     }
 
-    /// Fetch the first page of files again if the Files tab shows and
-    /// what it was fetched for changed (another job or filter, a new
-    /// state, files done while it runs).
+    /// Fetch the files again if the Files tab shows and what they were
+    /// fetched for changed (another job or filter, a new state), and every
+    /// moment while the job runs.
     fn refresh_files(&mut self, cx: &mut Context<'_, Self>) {
         let (Some(id), Some(job), PanelTab::Files) = (self.id, &self.job, self.tab) else {
             return;
         };
-        let done = job.verified + job.skipped + job.files_failed;
-        // While it runs, again every 100 files.
-        let key = (id, self.files.problems_only, job.state, done / 100);
-        if self.files.for_key == Some(key) || self.files.loading {
+        let due = is_running(job) && self.files.due;
+        let key = (id, self.files.problems_only, job.state);
+        if (self.files.for_key == Some(key) && !due) || self.files.loading {
             return;
         }
         self.files.for_key = Some(key);
+        self.files.due = false;
         self.load_files(0, cx);
     }
 
@@ -192,11 +249,20 @@ impl JobDetail {
     fn load_files(&mut self, offset: u32, cx: &mut Context<'_, Self>) {
         let Some(id) = self.id else { return };
         self.files.loading = true;
+        self.files.loading_more |= offset > 0;
         let problems_only = self.files.problems_only;
+        let asked = Instant::now();
+        // Again as many as are shown.
+        let shown = u32::try_from(self.files.files.len()).unwrap_or(u32::MAX);
+        let limit = if offset == 0 {
+            shown.clamp(FILES_PAGE, FILES_MAX)
+        } else {
+            FILES_PAGE
+        };
         let answer = self.link.files(gannet_api::v1::JobFilesRequest {
             job: id,
             offset,
-            limit: FILES_PAGE,
+            limit,
             problems_only,
         });
         cx.spawn(async move |this, cx| {
@@ -205,6 +271,9 @@ impl JobDetail {
                 .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
             let _ = this.update(cx, |this, cx| {
                 this.files.loading = false;
+                if offset > 0 {
+                    this.files.loading_more = false;
+                }
                 if this.id != Some(id) || this.files.problems_only != problems_only {
                     // Shown something else meanwhile: fetch for that.
                     this.files.for_key = None;
@@ -214,15 +283,26 @@ impl JobDetail {
                 match result {
                     Ok(page) => {
                         if offset == 0 {
-                            this.files.files = page.files;
+                            let running = this.job.as_ref().is_some_and(is_running);
+                            this.files.take_first(page, running);
                         } else {
-                            this.files.files.extend(page.files);
+                            this.files.take_more(page);
                         }
-                        this.files.total = page.total;
                         this.files.error = None;
                     }
                     Err(e) => this.files.error = Some(format!("Couldn't list the files: {e}")),
                 }
+                this.files.fetched = true;
+                let pause = FILES_EVERY.max(asked.elapsed() * 4);
+                this.files.timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(pause).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.files.due = true;
+                        this.refresh_files(cx);
+                    });
+                }));
+                // The job may have ended while this was on its way.
+                this.refresh_files(cx);
                 cx.notify();
             });
         })
@@ -743,10 +823,14 @@ impl JobDetail {
             .on_click(cx.listener(|this, ix: &usize, _, cx| {
                 this.files.problems_only = *ix == 1;
                 this.files.for_key = None;
+                this.files.fetched = false;
+                this.files.scroll.set_offset(gpui_kit::Point::default());
                 this.refresh_files(cx);
                 cx.notify();
             }));
-        let count = if list.loading && list.files.is_empty() {
+        // Not while it is only fetched again, or this would flicker.
+        let first_load = list.loading && !list.fetched;
+        let count = if first_load && list.files.is_empty() {
             "Loading…".to_owned()
         } else if list.total as usize > list.files.len() {
             format!(
@@ -757,7 +841,7 @@ impl JobDetail {
         } else {
             crate::model::files_text(u64::from(list.total))
         };
-        let empty = (!list.loading && list.files.is_empty() && list.error.is_none()).then(|| {
+        let empty = (!first_load && list.files.is_empty() && list.error.is_none()).then(|| {
             div()
                 .py_6()
                 .text_sm()
@@ -797,6 +881,7 @@ impl JobDetail {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&list.scroll)
                     .px_4()
                     .pb_4()
                     .when_some(list.error.clone(), |this, e| {
@@ -816,7 +901,7 @@ impl JobDetail {
                                             more.min(FILES_PAGE as usize) as u64
                                         )
                                     ))
-                                    .loading(list.loading)
+                                    .loading(list.loading_more)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let offset = this.files.files.len() as u32;
                                         this.load_files(offset, cx);
@@ -837,6 +922,7 @@ fn file_row(f: &gannet_api::v1::JobFile, cx: &Context<'_, JobDetail>) -> impl In
     let done = crate::palette::semantic(cx).done;
     // In place under its final name, and it matched the sender's hash.
     let copied = f.state == "done";
+    let copying = f.state == "copying";
     let (label, color) = match f.state.as_str() {
         "done" => ("Copied", done),
         "verified" => ("Verified", theme.muted_foreground),
@@ -856,21 +942,37 @@ fn file_row(f: &gannet_api::v1::JobFile, cx: &Context<'_, JobDetail>) -> impl In
             h_flex()
                 .gap_3()
                 .text_sm()
-                .child(div().flex_none().w(px(16.)).when(copied, |this| {
-                    let id = format!("file-copied-{}", f.path);
-                    this.child(
-                        div()
-                            .id(SharedString::from(id))
-                            .test_support()
-                            .child(Icon::new(IconName::Check).small().text_color(done)),
-                    )
-                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(16.))
+                        .when(copied, |this| {
+                            let id = format!("file-copied-{}", f.path);
+                            this.child(
+                                div()
+                                    .id(SharedString::from(id))
+                                    .test_support()
+                                    .child(Icon::new(IconName::Check).small().text_color(done)),
+                            )
+                        })
+                        .when(copying, |this| {
+                            let id = format!("file-copying-{}", f.path);
+                            this.child(
+                                div()
+                                    .id(SharedString::from(id))
+                                    .test_support()
+                                    .child(Spinner::new().small().color(theme.primary)),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .when(!copied, |this| this.text_color(theme.muted_foreground))
+                        .when(!copied && !copying, |this| {
+                            this.text_color(theme.muted_foreground)
+                        })
                         .child(f.path.clone()),
                 )
                 .when(!f.hash.is_empty(), |this| {

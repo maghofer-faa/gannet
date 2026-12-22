@@ -31,6 +31,8 @@ use gpui_kit::{
 /// a second export is refused there, any other needs a restart.
 #[derive(Clone, Default)]
 struct FakeAgent {
+    /// Of job 1's 200 files, how many are copied (0: it lists none of them).
+    copied: Arc<std::sync::atomic::AtomicUsize>,
     cancelled: Arc<Mutex<Vec<u64>>>,
     submitted: Arc<Mutex<Vec<SubmitJobRequest>>>,
     resolved: Arc<Mutex<Vec<ResolveConflictsRequest>>>,
@@ -176,7 +178,7 @@ impl FakeAgent {
             files_total: 4,
             files_done: 1,
             bytes_total: 4_000,
-            bytes_done: 1_000,
+            bytes_done: 1_000 + self.copied.load(std::sync::atomic::Ordering::Relaxed) as u64,
             elapsed_ms: 1_000,
             streams: 2,
             ..Default::default()
@@ -723,6 +725,19 @@ impl Agent for FakeAgent {
                 String::new()
             },
         };
+        let copied = self.copied.load(std::sync::atomic::Ordering::Relaxed);
+        if r.job == 1 && copied > 0 {
+            // As the agent does: two being copied, the done ones (the
+            // latest first), the waiting ones.
+            let name = |i: usize| format!("f{i:03}");
+            let copying = (copied..copied + 2).map(|i| file(&name(i), "copying", ""));
+            let done = (0..copied).rev().map(|i| file(&name(i), "done", ""));
+            let waiting = (copied + 2..200).map(|i| file(&name(i), "pending", ""));
+            return Ok(Response::new(gannet_api::v1::JobFiles {
+                files: copying.chain(done).chain(waiting).collect(),
+                total: 200,
+            }));
+        }
         let all = vec![
             file("r/a.dpx", "conflict", ""),
             file("r/b.dpx", "conflict", ""),
@@ -2313,6 +2328,61 @@ async fn the_files_and_log_tabs_show_the_jobs_files_and_events(cx: &mut TestAppC
     settle(cx);
     assert!(shown(cx, handle, "detail-log"));
     assert!(!shown(cx, handle, "files-count"));
+}
+
+/// While a copy runs, the files being copied stay at the top of the Files
+/// tab and turn green below as they finish; scrolled down, the rows stay
+/// where they are and only their state changes.
+#[gpui_kit::test]
+async fn the_files_being_copied_are_at_the_top_and_get_ticked_off(cx: &mut TestAppContext) {
+    use gannet_gui::job_detail::{JobDetail, PanelTab};
+    use std::sync::atomic::Ordering;
+    let (handle, view, agent) = open(cx, "activefiles", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    agent.copied.store(1, Ordering::Relaxed);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.open_detail(1, window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    let detail = cx.read(|cx| view.read(cx).job_detail().clone());
+    cx.update(|cx| detail.update(cx, |d, cx| d.set_tab(PanelTab::Files, cx)));
+    let top = |d: &JobDetail| -> Vec<String> {
+        let rows = d.files().0.iter().take(4);
+        rows.map(|f| format!("{} {}", f.path, f.state)).collect()
+    };
+    let expect = |cx: &mut TestAppContext, rows: [&str; 4]| {
+        wait_until(cx, rows[0], |cx| cx.read(|cx| top(detail.read(cx)) == rows));
+    };
+    expect(
+        cx,
+        ["f001 copying", "f002 copying", "f000 done", "f003 pending"],
+    );
+    assert!(shown(cx, handle, "file-copying-f001"));
+    assert!(shown(cx, handle, "file-copied-f000"));
+
+    // It is fetched again while the copy goes on.
+    agent.copied.store(3, Ordering::Relaxed);
+    expect(
+        cx,
+        ["f003 copying", "f004 copying", "f002 done", "f001 done"],
+    );
+    assert!(shown(cx, handle, "file-copied-f001"));
+    assert!(!shown(cx, handle, "file-copying-f001"));
+
+    // Scrolled down: the same rows, ticked off in place.
+    let scroll = cx.read(|cx| detail.read(cx).files_scroll().clone());
+    scroll.set_offset(gpui_kit::point(gpui_kit::px(0.), gpui_kit::px(-100.)));
+    agent.copied.store(5, Ordering::Relaxed);
+    expect(cx, ["f003 done", "f004 done", "f002 done", "f001 done"]);
+
+    // Back at the top it shows what is being copied again.
+    scroll.set_offset(gpui_kit::Point::default());
+    agent.copied.store(6, Ordering::Relaxed);
+    expect(
+        cx,
+        ["f006 copying", "f007 copying", "f005 done", "f004 done"],
+    );
 }
 
 /// The middle of job `id`'s card.
