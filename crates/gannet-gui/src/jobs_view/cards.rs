@@ -21,7 +21,7 @@ use gpui_kit::{
 };
 
 use super::JobsView;
-use crate::agent_link::AgentLink;
+use crate::agent_link::{AgentLink, TargetSpace};
 use crate::copy_form::{Field, FormValues};
 use crate::model::{JobRow, Pace, RowStatus, detail_title, human_bytes, source_location};
 
@@ -29,6 +29,8 @@ use crate::model::{JobRow, Pace, RowStatus, detail_title, human_bytes, source_lo
 /// job itself, its recent speed, a draft's values).
 #[derive(Debug, Clone)]
 pub struct Card {
+    /// When it ended (or was sent), in Unix seconds, once it has.
+    pub when: Option<u64>,
     pub row: JobRow,
     pub job: Option<JobStatus>,
     pub pace: Option<Pace>,
@@ -150,6 +152,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
         error: String::new(),
     };
     Card {
+        when: None,
         row,
         job: None,
         pace: None,
@@ -186,6 +189,7 @@ pub fn offer_card(o: &crate::remote_view::OfferCard) -> Card {
         error: o.error.clone(),
     };
     Card {
+        when: None,
         row,
         job: None,
         pace: None,
@@ -255,6 +259,7 @@ pub fn sent_card(d: &SentDrop) -> Card {
         error: d.detail.clone(),
     };
     Card {
+        when: None,
         row,
         job: None,
         pace: None,
@@ -314,7 +319,8 @@ impl JobsView {
             _ if card.offer.is_some() => self.offer_body(card, cx),
             _ if card.sent.is_some() => self.sent_body(card, cx),
             _ if card.outbound.is_some() => self.outbound_body(card, cx),
-            RowStatus::Draft => self.draft_body(card, cx),
+            RowStatus::Draft if self.open_draft_id() == Some(id) => self.draft_body(card, cx),
+            RowStatus::Draft => self.draft_line(card, cx),
             RowStatus::Running | RowStatus::Cancelling => self.running_body(card, cx),
             RowStatus::NeedsDecision => self.decision_body(card, cx),
             _ => self.line_body(card, cx),
@@ -509,6 +515,7 @@ impl JobsView {
                         move |window, cx| Tooltip::new(full.clone()).build(window, cx)
                     }),
             )
+            .children(ended_time(card, cx))
             .when(can_take_back, |this| {
                 this.child(
                     Button::new(SharedString::from(format!("take-back-{id}")))
@@ -632,6 +639,7 @@ impl JobsView {
                                     )),
                             ),
                     )
+                    .children(ended_time(card, cx))
                     .when(running, |this| {
                         this.child(
                             div()
@@ -901,7 +909,9 @@ impl JobsView {
         cx: &mut Context<'_, Self>,
     ) {
         self.selected_id = Some(id);
-        if open && self.expanded(cx) != Some(id) {
+        if crate::drafts::is_draft(id) && self.open_draft_id() != Some(id) {
+            self.bind_draft(id, window, cx);
+        } else if open && self.expanded(cx) != Some(id) {
             self.open_detail(id, window, cx);
         }
         cx.notify();
@@ -1131,24 +1141,21 @@ impl JobsView {
         match row.status {
             RowStatus::Queued => facts.push("waits for the copy to the same disk".into()),
             RowStatus::Waiting => facts.push(row.progress.clone()),
-            RowStatus::Failed if !row.error.is_empty() => {
-                // What to do first, then what the agent said.
-                if let Some(hint) = crate::model::failure_hint(&row.error) {
-                    facts.push(hint.to_owned());
-                }
-                facts.push(row.error.clone());
-            }
+            // Why, on a line of its own.
+            RowStatus::Failed if !row.error.is_empty() => {}
             _ if !row.error.is_empty() => facts.push(row.error.clone()),
             _ => facts.push(row.progress.clone()),
         }
         if !row.running && !row.speed.is_empty() {
             facts.push(row.speed.clone());
         }
+        let help = (row.status == RowStatus::Failed && !row.error.is_empty())
+            .then(|| crate::model::failure_help(&row.error, &row.dest));
+        let change_target =
+            row.can_copy_again && help.as_ref().is_some_and(|help| help.change_target);
         let dest = row.dest.clone();
         let link = self.link.clone();
-        h_flex()
-            .px_4()
-            .py_2()
+        let line = h_flex()
             .gap_3()
             .child(status_mark(row.status, cx))
             .child(
@@ -1179,6 +1186,34 @@ impl JobsView {
                         move |window, cx| Tooltip::new(full.clone()).build(window, cx)
                     }),
             )
+            .children(ended_time(card, cx))
+            .when(
+                row.can_copy_again && matches!(row.status, RowStatus::Done | RowStatus::Cancelled),
+                |this| {
+                    this.child(
+                        Button::new(SharedString::from(format!("copy-again-{id}")))
+                            .small()
+                            .ghost()
+                            .label("Copy again…")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.copy_again(id, window, cx);
+                            })),
+                    )
+                },
+            )
+            .when(change_target, |this| {
+                this.child(
+                    Button::new(SharedString::from(format!("change-target-{id}")))
+                        .small()
+                        .outline()
+                        .label("Change target…")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.change_target(id, window, cx);
+                        })),
+                )
+            })
             .when(row.status == RowStatus::Done, |this| {
                 this.child(
                     Button::new(("open-folder", id))
@@ -1211,6 +1246,7 @@ impl JobsView {
                         .outline()
                         .label(match row.status {
                             RowStatus::DoneWithErrors => "Retry failed",
+                            RowStatus::Failed => "Retry",
                             RowStatus::Waiting => "Try now",
                             _ => "Resume",
                         })
@@ -1237,8 +1273,117 @@ impl JobsView {
                         }),
                 )
             })
-            .child(self.expand_button(id, cx))
+            .child(self.expand_button(id, cx));
+        v_flex()
+            .px_4()
+            .py_2()
+            .gap_1()
+            .child(line)
+            .when_some(help, |this, help| {
+                let said = SharedString::from(row.error.clone());
+                this.child(
+                    div()
+                        .id(SharedString::from(format!("failure-{id}")))
+                        .test_support()
+                        .aria_label(help.text.clone())
+                        // Under the name, past the mark.
+                        .pl(gpui_kit::rems(2.75))
+                        .pb_1()
+                        .text_sm()
+                        .child(help.text)
+                        .tooltip(move |window, cx| Tooltip::new(said.clone()).build(window, cx)),
+                )
+            })
             .into_any_element()
+    }
+
+    /// The draft shown in full: the one worked on last, else the newest.
+    fn open_draft_id(&self) -> Option<u64> {
+        self.draft_open
+            .filter(|id| self.drafts.get(*id).is_some())
+            .or_else(|| self.drafts.list().first().map(|d| d.id))
+    }
+
+    /// Another draft than the one being set up: one line, which opens with
+    /// a click.
+    fn draft_line(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
+        let row = &card.row;
+        let id = row.id;
+        let values = card.draft.clone().unwrap_or_default();
+        let missing = crate::drafts::missing(&values);
+        let facts = match missing {
+            Some(why) => format!("→ {} · {why}", row.dest_short),
+            None => format!("→ {}", row.dest_short),
+        };
+        h_flex()
+            .px_4()
+            .py_2()
+            .gap_3()
+            .child(status_mark(row.status, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(280.))
+                    .truncate()
+                    .text_sm()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(card.name()),
+            )
+            .child(badge_el(id, "Draft".into(), row.state, Badge::Muted, cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(facts),
+            )
+            .child(
+                Button::new(("draft-delete", id))
+                    .small()
+                    .ghost()
+                    .label("Delete")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.delete_draft(id, window, cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("draft-start-{id}")))
+                    .small()
+                    .outline()
+                    .label(if values.local && values.move_sources {
+                        "Start move"
+                    } else {
+                        "Start"
+                    })
+                    .disabled(missing.is_some())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.start_draft(id, window, cx);
+                    })),
+            )
+            .child(
+                Button::new(SharedString::from(format!("draft-open-{id}")))
+                    .small()
+                    .ghost()
+                    .icon(IconName::ChevronDown)
+                    .tooltip("Set up")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.bind_draft(id, window, cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
+    /// Copy again what job `id` copied, to a folder picked now.
+    pub fn change_target(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.copy_again(id, window, cx);
+        if let Some(draft) = self.panel_draft {
+            self.browse_draft_dest(draft, window, cx);
+        }
     }
 
     /// A draft, set up in its card: Source and Target tiles, then the
@@ -1254,7 +1399,13 @@ impl JobsView {
         } else {
             card.draft.clone().unwrap_or_default()
         };
-        let missing = crate::drafts::missing(&values);
+        let missing = crate::drafts::missing(&values).or_else(|| {
+            matches!(
+                self.target_problem(id, &values),
+                Some(TargetProblem::Gone(_))
+            )
+            .then_some("target can't be reached")
+        });
         let moving = values.local && values.move_sources;
         let header = h_flex()
             .gap_3()
@@ -2202,6 +2353,7 @@ impl JobsView {
                 .into_any_element()
         };
         let space = self.space_line(&dest, cx);
+        let check = self.target_line(id, values, cx);
         tile
             // One folder dropped here is the target.
             .drag_over::<gpui_kit::ExternalPaths>(|style, paths, _, cx| {
@@ -2239,6 +2391,7 @@ impl JobsView {
                     .child(div().flex_1())
                     .children(space),
             )
+            .children(check)
             .into_any_element()
     }
 
@@ -2302,7 +2455,9 @@ impl JobsView {
 
     /// Free space where `dest` is, once the agent told.
     fn space_line(&self, dest: &str, cx: &Context<'_, Self>) -> Option<impl IntoElement + use<>> {
-        let (free, total) = *self.disk_space.get(dest)?;
+        let TargetSpace::There { free, total, .. } = *self.disk_space.get(dest)? else {
+            return None;
+        };
         let low = total > 0 && free < total / 20;
         Some(
             div()
@@ -2314,6 +2469,87 @@ impl JobsView {
                     cx.theme().muted_foreground
                 })
                 .child(format!("{} free", human_bytes(free))),
+        )
+    }
+
+    /// What stands in the way of copying draft `id` to its target, as far as
+    /// the agent told.
+    fn target_problem(&self, id: u64, values: &FormValues) -> Option<TargetProblem> {
+        if values.send_to.is_some() {
+            return None;
+        }
+        let dest = values.get(Field::Dest).trim();
+        match *self.disk_space.get(dest)? {
+            TargetSpace::Gone => Some(TargetProblem::Gone(place_of(dest))),
+            TargetSpace::There { free, .. } => {
+                let page = self.counts.get(&id)?.page.as_ref()?;
+                (page.included_bytes > free).then_some(TargetProblem::Full {
+                    needs: page.included_bytes,
+                    free,
+                })
+            }
+        }
+    }
+
+    /// Below the target folder: what is wrong with it, or else where the
+    /// files will be.
+    fn target_line(
+        &self,
+        id: u64,
+        values: &FormValues,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if let Some(problem) = self.target_problem(id, values) {
+            let sem = crate::palette::semantic(cx);
+            let (color, text) = match problem {
+                TargetProblem::Gone(place) => (
+                    sem.failed,
+                    format!("{place} can't be reached. Connect it, or choose another folder."),
+                ),
+                TargetProblem::Full { needs, free } => (
+                    sem.attention,
+                    format!(
+                        "May not fit: {} to copy, {} free.",
+                        human_bytes(needs),
+                        human_bytes(free)
+                    ),
+                ),
+            };
+            return Some(
+                h_flex()
+                    .id(SharedString::from(format!("target-problem-{id}")))
+                    .test_support()
+                    .aria_label(text.clone())
+                    .gap_1p5()
+                    .items_start()
+                    .text_xs()
+                    .text_color(color)
+                    .child(Icon::new(IconName::TriangleAlert).xsmall().flex_none())
+                    .child(div().flex_1().min_w_0().child(text))
+                    .into_any_element(),
+            );
+        }
+        let landing = crate::drafts::landing(values)?;
+        let new = matches!(
+            self.disk_space.get(values.get(Field::Dest).trim()),
+            Some(TargetSpace::There {
+                new_folder: true,
+                ..
+            })
+        );
+        Some(
+            div()
+                .id(SharedString::from(format!("target-landing-{id}")))
+                .test_support()
+                .truncate()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(if new {
+                    format!("{landing} · new folder")
+                } else {
+                    landing
+                })
+                .into_any_element(),
         )
     }
 
@@ -2879,6 +3115,7 @@ impl JobsView {
         self.new_copy
             .update(cx, |form, cx| form.load(values, window, cx));
         self.panel_draft = Some(id);
+        self.draft_open = Some(id);
         self.selected_id = Some(id);
         self.seen_revision = None;
         self.refresh(cx);
@@ -2914,6 +3151,13 @@ impl JobsView {
         } else {
             self.drafts.get(id).map(|d| d.values.clone())
         };
+        // It would fail at once: the card says what is wrong.
+        if let Some(v) = &values
+            && matches!(self.target_problem(id, v), Some(TargetProblem::Gone(_)))
+        {
+            self.bind_draft(id, window, cx);
+            return;
+        }
         if let Some(v) = values
             && let Some(target) = v.send_to.clone()
         {
@@ -2928,6 +3172,7 @@ impl JobsView {
             self.new_copy
                 .update(cx, |form, cx| form.load(values, window, cx));
             self.panel_draft = Some(id);
+            self.draft_open = Some(id);
         }
         let was_open = self.detail_open;
         self.quiet_start = !was_open;
@@ -3092,6 +3337,46 @@ fn path_line(path: &str) -> impl IntoElement + use<> {
                 .truncate()
                 .child(tail.to_owned()),
         )
+}
+
+/// When a finished card ended, at the right of its line.
+fn ended_time(card: &Card, cx: &App) -> Option<impl IntoElement + use<>> {
+    let secs = i64::try_from(card.when?).ok()?;
+    Some(
+        div()
+            .id(SharedString::from(format!("ended-{}", card.row.id)))
+            .test_support()
+            .flex_none()
+            .text_xs()
+            .text_color(cx.theme().muted_foreground)
+            .child(crate::model::local_time(secs.checked_mul(1_000_000_000)?)),
+    )
+}
+
+/// What stands in the way of a copy to a target folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TargetProblem {
+    /// Its drive or share is not there: "Drive Q:".
+    Gone(String),
+    /// More to copy than there is room for. Files already there may need
+    /// none, so it can still be started.
+    Full { needs: u64, free: u64 },
+}
+
+/// The part of `path` that is connected or not: its drive or share.
+fn place_of(path: &str) -> String {
+    if let Some(share) = path.strip_prefix(r"\\") {
+        let mut parts = share.split('\\').filter(|p| !p.is_empty());
+        let server = parts.next().unwrap_or_default();
+        return match parts.next() {
+            Some(name) => format!(r"\\{server}\{name}"),
+            None => format!(r"\\{server}"),
+        };
+    }
+    match path.split_once(':') {
+        Some((drive, _)) if drive.len() == 1 => format!("Drive {}:", drive.to_uppercase()),
+        _ => "This folder".to_owned(),
+    }
 }
 
 fn muted_line(text: String, cx: &App) -> impl IntoElement {
@@ -3275,7 +3560,12 @@ fn card_menu(
             }),
     )
     .when(row.resumable, |menu| {
-        menu.item(PopupMenuItem::new("Resume").on_click(move |_, window, cx| {
+        let label = if row.status == RowStatus::Failed {
+            "Retry"
+        } else {
+            "Resume"
+        };
+        menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
             let _ = resume.update(cx, |v, cx| v.resume(id, window, cx));
         }))
     })

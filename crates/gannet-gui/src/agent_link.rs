@@ -43,6 +43,22 @@ const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a submit came to: the new job's ID, or why there is none.
 pub type SubmitResult = Result<u64, String>;
 
+/// What the agent says about a target folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetSpace {
+    /// It can be reached.
+    There {
+        /// Bytes this account may still write there.
+        free: u64,
+        /// The disk's size.
+        total: u64,
+        /// The folder does not exist yet.
+        new_folder: bool,
+    },
+    /// Its drive or share is not there now.
+    Gone,
+}
+
 /// A request from the window.
 #[derive(Debug)]
 pub enum Command {
@@ -62,7 +78,7 @@ pub enum Command {
     /// Fetch an ended job's report.
     Report(u64, oneshot::Sender<Result<JobReport, String>>),
     /// Free and total space where a folder on this PC is.
-    DiskSpace(String, oneshot::Sender<Result<(u64, u64), String>>),
+    DiskSpace(String, oneshot::Sender<Result<TargetSpace, String>>),
     /// What a copy of files on this PC would take with a filter.
     Preview(
         Box<gannet_api::v1::PreviewRequest>,
@@ -349,9 +365,9 @@ impl AgentLink {
         rx
     }
 
-    /// Fetch the report of ended job `id`.
-    /// Free and total space where `path` (a folder on this PC) is.
-    pub fn disk_space(&self, path: String) -> oneshot::Receiver<Result<(u64, u64), String>> {
+    /// Whether `path` (a folder on this PC) can be copied to, and the space
+    /// there.
+    pub fn disk_space(&self, path: String) -> oneshot::Receiver<Result<TargetSpace, String>> {
         let (tx, rx) = oneshot::channel();
         if let Err(mpsc::error::SendError(Command::DiskSpace(_, tx))) =
             self.commands.send(Command::DiskSpace(path, tx))
@@ -783,7 +799,14 @@ async fn serve(
                     let _ = reply.send(match answer {
                         Ok(Ok(r)) => {
                             let r = r.into_inner();
-                            Ok((r.free, r.total))
+                            Ok(TargetSpace::There {
+                                free: r.free,
+                                total: r.total,
+                                new_folder: r.new_folder,
+                            })
+                        }
+                        Ok(Err(status)) if status.code() == gannet_api::tonic::Code::NotFound => {
+                            Ok(TargetSpace::Gone)
                         }
                         Ok(Err(status)) => Err(status.message().to_owned()),
                         Err(_) => Err("the agent did not answer in time".into()),

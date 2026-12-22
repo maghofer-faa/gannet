@@ -7,7 +7,7 @@
 
 use gannet_api::Endpoint;
 use gannet_gui::agent_link::AgentLink;
-use gannet_gui::jobs_view::JobsView;
+use gannet_gui::jobs_view::{AgentStarter, JobsView};
 use gannet_gui::prefs::{self, DEFAULT_SIZE, MIN_SIZE, Prefs};
 use gpui_kit::{
     AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, px, size,
@@ -34,6 +34,14 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // Only the user's own agent can be started from here: one given with
+    // --api was started some other way.
+    let starter = (endpoint == Endpoint::default_for_user()
+        && gannet_gui::autostart::bundled_agent().is_some())
+    .then(|| {
+        let endpoint = endpoint.clone();
+        std::sync::Arc::new(move || gannet_gui::autostart::ensure_agent(&endpoint)) as AgentStarter
+    });
     let link = match AgentLink::start(endpoint) {
         Ok(link) => link,
         Err(e) => {
@@ -72,7 +80,13 @@ fn main() {
                 ..gpui_kit::component::TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| JobsView::new(link, window, cx))
+                cx.new(|cx| {
+                    let mut view = JobsView::new(link, window, cx);
+                    if let Some(starter) = starter {
+                        view.set_agent_starter(starter);
+                    }
+                    view
+                })
             })
             .detach_and_log_err(cx);
         });

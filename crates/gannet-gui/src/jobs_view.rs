@@ -72,6 +72,20 @@ actions!(
     ]
 );
 
+/// Starts the agent and says whether it answers; runs off the main thread.
+pub type AgentStarter = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// When a target folder was last asked about: a drive may come back, and
+/// space is used up.
+#[derive(Debug, Clone, Copy)]
+struct SpaceAsked {
+    at: std::time::Instant,
+    waiting: bool,
+}
+
+/// How often a shown target folder is asked about again.
+const SPACE_AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// A tooltip naming a command's shortcut: `New copy (Ctrl+N)`.
 fn shortcut_hint(command: &str, key: &str) -> String {
     let modifier = if cfg!(target_os = "macos") {
@@ -201,8 +215,13 @@ pub struct JobsView {
     options_folded: std::collections::HashSet<u64>,
     /// Free and total space where a target folder is, by its path, and the
     /// paths asked about.
-    disk_space: std::collections::HashMap<String, (u64, u64)>,
-    space_asked: std::collections::HashSet<String>,
+    disk_space: std::collections::HashMap<String, crate::agent_link::TargetSpace>,
+    space_asked: std::collections::HashMap<String, SpaceAsked>,
+    /// The draft shown in full; the others are one line each.
+    draft_open: Option<u64>,
+    /// Starts the agent beside the window, where that can be done.
+    starter: Option<AgentStarter>,
+    starting_agent: bool,
     /// Copies set up but not started, and the one the panel shows.
     drafts: crate::drafts::Drafts,
     panel_draft: Option<u64>,
@@ -248,6 +267,7 @@ impl JobsView {
                 let alive = this.update_in(cx, |this, window, cx| {
                     this.refresh(cx);
                     this.ask_counts(cx);
+                    this.ask_disk_space(cx);
                     this.show_finished(window, cx);
                 });
                 if alive.is_err() {
@@ -410,6 +430,9 @@ impl JobsView {
             options_folded: Default::default(),
             disk_space: Default::default(),
             space_asked: Default::default(),
+            draft_open: None,
+            starter: None,
+            starting_agent: false,
             drafts,
             panel_draft: None,
             _form_events: form_events,
@@ -601,7 +624,7 @@ impl JobsView {
             .apply(&mut values);
         let id = self.drafts.add(values);
         self.bind_draft(id, window, cx);
-        self.list_scroll.scroll_to_item(0);
+        self.scroll_to_selected();
         // Keys stay with the window (Ctrl+V pastes a target path).
         self.focus.focus(window, cx);
         cx.notify();
@@ -682,6 +705,7 @@ impl JobsView {
     /// Bring a deleted draft back.
     pub fn restore_draft(&mut self, values: FormValues, cx: &mut Context<'_, Self>) {
         let id = self.drafts.add(values);
+        self.draft_open = Some(id);
         self.selected_id = Some(id);
         self.seen_revision = None;
         self.refresh(cx);
@@ -1051,6 +1075,17 @@ impl JobsView {
             }
         };
         rows.retain(|r| !(clears(r.status) && ended_at(r.id).is_some_and(|at| at <= cleared)));
+        // What needs a decision first, then copies not finished, then what is
+        // being set up, then what has ended, the latest first.
+        let rank = |r: &JobRow| match extra.get(&r.id) {
+            Some(c) if c.offer.is_some() => 0,
+            Some(c) if c.ended => 3,
+            _ => r.status.rank(),
+        };
+        rows.sort_by_key(|r| match rank(r) {
+            3 => (3, std::cmp::Reverse(ended_at(r.id).unwrap_or(0))),
+            n => (n, std::cmp::Reverse(0)),
+        });
         self.has_jobs = !rows.is_empty();
         self.clearable = rows.iter().any(|r| clears(r.status));
         self.filter_counts =
@@ -1061,8 +1096,12 @@ impl JobsView {
         self.cards = rows
             .into_iter()
             .map(|row| match extra.get(&row.id) {
-                Some(c) => c.clone(),
+                Some(c) => cards::Card {
+                    when: ended_at(row.id).filter(|_| rank(&row) == 3),
+                    ..c.clone()
+                },
                 None => cards::Card {
+                    when: ended_at(row.id).filter(|_| rank(&row) == 3),
                     job: snapshot.jobs.get(&row.id).cloned(),
                     pace: snapshot.pace.get(&row.id).cloned(),
                     draft: self.drafts.get(row.id).map(|d| d.values.clone()),
@@ -1074,15 +1113,15 @@ impl JobsView {
                 },
             })
             .collect();
-        self.ask_disk_space(cx);
         self.select_shown_row(cx);
         cx.notify();
     }
 
-    /// Ask the agent for the free space where each draft's target folder
-    /// is (once per path).
+    /// Ask the agent whether each draft's target folder is there and how
+    /// much space it has, again every few seconds.
     fn ask_disk_space(&mut self, cx: &mut Context<'_, Self>) {
-        let paths: Vec<String> = self
+        let now = std::time::Instant::now();
+        let paths: std::collections::HashSet<String> = self
             .drafts
             .list()
             .iter()
@@ -1093,21 +1132,105 @@ impl JobsView {
                     .trim()
                     .to_owned()
             })
-            .filter(|p| std::path::Path::new(p).is_absolute() && !self.space_asked.contains(p))
+            .filter(|p| std::path::Path::new(p).is_absolute())
             .collect();
+        self.space_asked.retain(|p, _| paths.contains(p));
+        self.disk_space.retain(|p, _| paths.contains(p));
         for path in paths {
-            self.space_asked.insert(path.clone());
+            if self
+                .space_asked
+                .get(&path)
+                .is_some_and(|a| a.waiting || now.duration_since(a.at) < SPACE_AGAIN)
+            {
+                continue;
+            }
+            self.space_asked.insert(
+                path.clone(),
+                SpaceAsked {
+                    at: now,
+                    waiting: true,
+                },
+            );
             let answer = self.link.disk_space(path.clone());
             cx.spawn(async move |this, cx| {
-                if let Ok(Ok(space)) = answer.await {
-                    let _ = this.update(cx, |this, cx| {
-                        this.disk_space.insert(path, space);
+                let answer = answer.await;
+                let _ = this.update(cx, |this, cx| {
+                    let Some(asked) = this.space_asked.get_mut(&path) else {
+                        return;
+                    };
+                    asked.waiting = false;
+                    asked.at = std::time::Instant::now();
+                    let before = this.disk_space.get(&path).copied();
+                    // No answer (an old or lost agent): nothing is known.
+                    let after = answer.ok().and_then(Result::ok);
+                    if after != before {
+                        match after {
+                            Some(space) => this.disk_space.insert(path, space),
+                            None => this.disk_space.remove(&path),
+                        };
                         cx.notify();
-                    });
-                }
+                    }
+                });
             })
             .detach();
         }
+    }
+
+    /// Let the window start the agent with `starter` when none answers.
+    pub fn set_agent_starter(&mut self, starter: AgentStarter) {
+        self.starter = Some(starter);
+    }
+
+    /// Start the agent (the Start agent button).
+    fn start_agent(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(starter) = self.starter.clone().filter(|_| !self.starting_agent) else {
+            return;
+        };
+        self.starting_agent = true;
+        self.problem = None;
+        cx.notify();
+        let run = cx.background_executor().spawn(async move { starter() });
+        cx.spawn(async move |this, cx| {
+            let ok = run.await;
+            let _ = this.update(cx, |this, cx| {
+                this.starting_agent = false;
+                if !ok {
+                    this.problem = Some(
+                        "The agent didn't start. Try again, or restart this PC if it keeps \
+                         failing."
+                            .into(),
+                    );
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The button that starts the agent, where the window can: not when it
+    /// runs as a service, which takes an administrator.
+    fn render_start_agent(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        self.can_start_agent(cx).then(|| {
+            h_flex()
+                .child(
+                    Button::new("start-agent")
+                        .small()
+                        .primary()
+                        .label("Start agent")
+                        .loading(self.starting_agent)
+                        .disabled(self.starting_agent)
+                        .on_click(cx.listener(|this, _, _, cx| this.start_agent(cx))),
+                )
+                .into_any_element()
+        })
+    }
+
+    fn can_start_agent(&self, cx: &App) -> bool {
+        self.starter.is_some()
+            && prefs::current(cx)
+                .agent_service
+                .as_deref()
+                .is_none_or(str::is_empty)
     }
 
     /// Follow the copies on this PC; when the last running or waiting one
@@ -1536,13 +1659,22 @@ impl JobsView {
     }
 
     fn render_body(&self, cx: &Context<'_, Self>) -> impl IntoElement {
-        let (hint, command) = start_hint(prefs::current(cx).agent_service.as_deref());
+        let (hint, command) = if self.can_start_agent(cx) {
+            (
+                "Nothing is lost: copies that weren't finished can go on once it runs.".to_owned(),
+                None,
+            )
+        } else {
+            start_hint(prefs::current(cx).agent_service.as_deref())
+        };
         let access_help = access_denied_help(&this_account());
         // The empty states: what is wrong and the next step.
         let empty = match (&self.connection, self.has_jobs) {
-            (Connection::AgentNotRunning, false) => {
-                Some(("Start the gannet agent", hint.clone(), command.clone()))
-            }
+            (Connection::AgentNotRunning, false) => Some((
+                "gannet's background agent isn't running",
+                hint.clone(),
+                command.clone(),
+            )),
             (Connection::AccessDenied, _) => {
                 Some(("This account may not use the agent", access_help, None))
             }
@@ -1596,12 +1728,13 @@ impl JobsView {
                                         .small()
                                         .text_color(cx.theme().warning),
                                 )
-                                .child(format!(
-                                    "Lost the connection to the agent; the list shows the last \
-                                     state. {hint}"
-                                )),
+                                .child(div().flex_1().min_w_0().child(format!(
+                                    "gannet's background agent isn't running; the list shows the \
+                                     last state. {hint}"
+                                ))),
                         )
-                        .children(command.clone().map(|c| self.render_command(c, cx))),
+                        .children(command.clone().map(|c| self.render_command(c, cx)))
+                        .children(self.render_start_agent(cx)),
                 )
             })
             .map(|this| match empty {
@@ -1614,6 +1747,9 @@ impl JobsView {
                                 .description(EmptyDescription::new().child(description)),
                         )
                         .children(command.map(|c| self.render_command(c, cx)))
+                        .when(self.connection == Connection::AgentNotRunning, |this| {
+                            this.children(self.render_start_agent(cx))
+                        })
                         // A first run: the way to start, with its shortcut.
                         .when(
                             self.connection == Connection::Connected && !self.has_jobs,
