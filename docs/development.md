@@ -8,6 +8,7 @@
 | `gannet-sys` | lib | All platform and `unsafe` code: aligned buffers, unbuffered I/O, IOCP / io_uring. |
 | `gannet-api` | lib | Local control API (gRPC over named pipe / Unix socket). |
 | `gannet-update` | lib | Finds newer releases on GitHub, checks and installs them. No `unsafe`. |
+| `gannet-sign` | bin | Signs releases, on the maintainer's computer. Not part of the downloads. |
 | `gannet-agent` | bin | Daemon / service; sender and/or receiver. |
 | `gannet-cli` | bin (`gannet`) | Thin client of the local API. |
 | `gannet-gui` | bin | GPUI + GPUI Kit client. |
@@ -62,7 +63,11 @@ elsewhere.
 
 For **Update** to work, the answer also needs `assets`, each with `name`, `size` and
 `browser_download_url`: the installer or AppImage, named as the release workflow
-names it, and `SHA256SUMS.txt`. The window then has to run from an
+names it, `SHA256SUMS.txt`, and its signature `SHA256SUMS.txt.minisig`. Sign with a
+key made for the test: set `GANNET_SIGN_KEY` to a new file, run
+`cargo run -p gannet-sign -- key`, build the window, and run
+`cargo run -p gannet-sign -- folder DIR` on the folder with the files. `key`
+writes `crates/gannet-update/release.pub`; don't commit that one. The window then has to run from an
 installation or an AppImage. To keep a test away from an installed gannet, change
 the `AppId` in both `installer/windows/gannet.iss` and
 `crates/gannet-update/src/setup.rs`, and the agent's default pipe in
@@ -75,8 +80,26 @@ change, those versions can no longer update themselves.
 
 Set `version` in `Cargo.toml`, merge, then push a version tag from main:
 `git tag v0.3.0 && git push origin v0.3.0`. The Release workflow builds the
-downloads and publishes them. `scripts/build-dmg.sh` builds the macOS disk
-image on a Mac.
+downloads and leaves them as a draft. Then sign and publish it, on your own
+computer with [`gh`](https://cli.github.com) signed in:
+
+    cargo run -p gannet-sign -- release v0.3.0
+
+It fetches the draft, compares its files with the checksums, asks for the key's
+password, and adds the signature. If the workflow runs again for a
+release that is out, that release becomes a draft again and has to be signed again.
+
+`scripts/build-dmg.sh` builds the macOS disk image on a Mac.
+
+### The release key
+
+Installed versions only take releases signed with the key that belongs to
+`crates/gannet-update/release.pub`. It is made once, with
+`cargo run -p gannet-sign -- key`, and is in `.gannet-release.key` in the
+maintainer's home folder, protected by a password. It must never be in the
+repository or in GitHub's secrets. Keep a copy of the file and the password
+somewhere else: if either is lost, or the key gets into other hands, a new key
+needs a release that everyone installs by hand.
 
 ## Icon
 

@@ -2,8 +2,9 @@ name: Release
 
 # A version tag (v0.2.0, v0.2.0-rc1, …) builds gannet for Windows (setup
 # and zip), Linux (AppImage and tar.gz) and macOS (dmg and tar.gz) and
-# publishes the builds as a GitHub release; a tag with a
-# hyphen is marked as a pre-release. Run by hand (Actions → Release → Run
+# leaves the builds as a draft of a GitHub release; a tag with a
+# hyphen is marked as a pre-release. The maintainer signs and publishes the
+# draft (docs/development.md). Run by hand (Actions → Release → Run
 # workflow), it builds the same files as workflow artifacts and publishes
 # nothing.
 
@@ -19,6 +20,14 @@ permissions:
   contents: read
 
 jobs:
+  # A gannet without the key to check releases with can't update itself.
+  key:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup show
+      - run: cargo test --locked -p gannet-update -- --ignored --exact signature::tests::gannet_has_a_key
+
   windows:
     runs-on: windows-latest
     steps:
@@ -112,8 +121,9 @@ jobs:
     # can be added by running the job again.
     if: >-
       always() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.key.result == 'success' &&
       needs.windows.result == 'success' && needs.linux.result == 'success'
-    needs: [windows, linux, macos]
+    needs: [key, windows, linux, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -130,10 +140,12 @@ jobs:
         run: |
           pre=""
           case "$GITHUB_REF_NAME" in *-*) pre="--prerelease" ;; esac
-          # A release that exists (a job run again) gets the files added.
+          # A release that exists (a job run again) gets the files added. Its
+          # signature is not for them, so it is a draft again until signed.
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft
             gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           else
             gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
-              --title "gannet $GITHUB_REF_NAME" --generate-notes $pre
+              --title "gannet $GITHUB_REF_NAME" --generate-notes --draft $pre
           fi

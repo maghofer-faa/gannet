@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::signature::KEY;
 use crate::{Version, web};
 
 /// The newest release as GitHub's API has it: no drafts and no pre-releases.
@@ -21,6 +22,8 @@ const MAX_ANSWER: u64 = 4 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct Source {
     url: String,
+    /// What releases found there are signed with.
+    key: String,
 }
 
 /// A released gannet.
@@ -31,6 +34,7 @@ pub struct Release {
     pub(crate) assets: Vec<Asset>,
     /// It was found over https, so its files are fetched that way too.
     pub(crate) https_only: bool,
+    pub(crate) key: String,
 }
 
 /// A file of a release.
@@ -53,12 +57,15 @@ struct Answer {
 impl Source {
     /// gannet's own releases.
     pub fn published() -> Self {
-        Self::at(PUBLISHED)
+        Self::at(PUBLISHED, KEY)
     }
 
-    /// The newest release is described at `url`.
-    pub fn at(url: impl Into<String>) -> Self {
-        Self { url: url.into() }
+    /// The newest release is described at `url`, and signed with `key`.
+    pub(crate) fn at(url: impl Into<String>, key: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            key: key.into(),
+        }
     }
 
     /// The newest release, or why it can't be told (a sentence's end).
@@ -79,11 +86,11 @@ impl Source {
                     .read_to_string()
             })
             .map_err(|e| web::explain(&self.url, &e))?;
-        read(&text, https_only)
+        read(&text, https_only, &self.key)
     }
 }
 
-fn read(text: &str, https_only: bool) -> Result<Release, String> {
+fn read(text: &str, https_only: bool, key: &str) -> Result<Release, String> {
     let answer: Answer =
         serde_json::from_str(text).map_err(|_| "the answer is not a release".to_owned())?;
     let version = Version::parse(&answer.tag_name)
@@ -92,6 +99,7 @@ fn read(text: &str, https_only: bool) -> Result<Release, String> {
         version,
         assets: answer.assets,
         https_only,
+        key: key.to_owned(),
     })
 }
 
@@ -102,6 +110,7 @@ impl Release {
             version,
             assets: Vec::new(),
             https_only: true,
+            key: String::new(),
         }
     }
 
@@ -144,7 +153,7 @@ mod tests {
     #[test]
     fn finds_the_newest_release_and_says_nothing_about_this_pc() {
         let (url, asked) = answering("200 OK", r#"{"tag_name":"v0.4.0","draft":false}"#);
-        let release = Source::at(url).latest().unwrap();
+        let release = Source::at(url, "").latest().unwrap();
         assert_eq!(release.version.to_string(), "0.4.0");
         assert!(Release::page(release.version).ends_with("/gannet/releases/tag/v0.4.0"));
 
@@ -169,7 +178,7 @@ mod tests {
     fn says_why_there_is_no_answer() {
         let why = |status: &str, body: &str| {
             let (url, _) = answering(status, body);
-            Source::at(url).latest().unwrap_err()
+            Source::at(url, "").latest().unwrap_err()
         };
         assert!(why("404 Not Found", "").contains("no release"));
         assert!(why("403 Forbidden", "").contains("no more requests"));
@@ -181,7 +190,7 @@ mod tests {
         let gone = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/", gone.local_addr().unwrap());
         drop(gone);
-        let why = Source::at(url).latest().unwrap_err();
+        let why = Source::at(url, "").latest().unwrap_err();
         assert!(why.contains("can't be reached"), "{why}");
     }
 }

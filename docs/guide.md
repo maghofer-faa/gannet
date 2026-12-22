@@ -123,9 +123,15 @@ go on, checks it, and installs it:
   AppImage in a folder that is read-only.
 
 A download is used only if it has the SHA-256 checksum that the release lists for
-it. Both come from GitHub over https. That rules out a damaged download. It does
-not protect against someone who can change gannet's releases on GitHub, as the
-checksums could be changed with them.
+it, and the list is signed with gannet's release key. That key is not on
+GitHub, so someone who can change gannet's releases there still can't get another
+program installed this way. It does not protect against a change to the source code
+before a release is built.
+
+To check a download yourself, use [minisign](https://jedisct1.github.io/minisign/) with
+the key in [`release.pub`](../crates/gannet-update/release.pub):
+`minisign -V -p release.pub -m SHA256SUMS.txt`, then compare the file's checksum with
+the list.
 
 Each agent makes a key on its first start (`identity.key` in its state
 directory; keep it, or the PC becomes a new device to the others). Its
