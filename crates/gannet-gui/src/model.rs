@@ -43,6 +43,9 @@ pub struct Snapshot {
     pub cancelling: BTreeSet<u64>,
     /// Recent speed of each running job, from its statuses.
     pub pace: BTreeMap<u64, Pace>,
+    /// Speed over the whole of each job followed since it ran, kept once it
+    /// has ended.
+    pub graphs: BTreeMap<u64, SpeedGraph>,
     /// Last error from a command (such as Cancel), for the header.
     pub error: Option<String>,
     /// What the agent says about itself, once known.
@@ -68,6 +71,7 @@ impl Default for Snapshot {
             jobs: BTreeMap::new(),
             cancelling: BTreeSet::new(),
             pace: BTreeMap::new(),
+            graphs: BTreeMap::new(),
             error: None,
             info: None,
             devices: None,
@@ -139,6 +143,7 @@ impl Snapshot {
         let before = self.jobs.len();
         self.jobs.retain(|id, _| ids.contains(id));
         self.pace.retain(|id, _| ids.contains(id));
+        self.graphs.retain(|id, _| ids.contains(id));
         let mut changed = self.jobs.len() != before;
         for job in jobs {
             changed |= self.merge(job);
@@ -157,7 +162,11 @@ impl Snapshot {
                 .entry(id)
                 .or_default()
                 .sample(job.elapsed_ms, job.bytes_done);
+            self.graphs.entry(id).or_default().sample(&job);
         } else {
+            if let Some(graph) = self.graphs.get_mut(&id) {
+                graph.finish(&job);
+            }
             self.cancelling.remove(&id);
             self.pace.remove(&id);
         }
@@ -815,15 +824,7 @@ pub struct Pace {
     samples: std::collections::VecDeque<(u64, u64)>,
     /// Elapsed ms when bytes last grew.
     moved_at: u64,
-    /// Speed over the last minute, one point a second or so: (elapsed ms,
-    /// bytes per second), for the detail's graph.
-    trail: std::collections::VecDeque<(u64, u64)>,
-    /// Where the last trail point was taken: (elapsed ms, bytes done).
-    trail_from: Option<(u64, u64)>,
 }
-
-/// How much of a copy's speed the graph shows.
-const TRAIL_MS: u64 = 60_000;
 
 /// How far back the recent speed looks.
 const PACE_WINDOW_MS: u64 = 8_000;
@@ -842,22 +843,6 @@ impl Pace {
             _ => {}
         }
         self.samples.push_back((elapsed_ms, bytes_done));
-        match self.trail_from {
-            Some((t, b)) if elapsed_ms >= t + 1000 => {
-                let bps = bytes_done.saturating_sub(b) * 1000 / (elapsed_ms - t);
-                self.trail.push_back((elapsed_ms, bps));
-                self.trail_from = Some((elapsed_ms, bytes_done));
-                while self
-                    .trail
-                    .front()
-                    .is_some_and(|&(t0, _)| elapsed_ms.saturating_sub(t0) > TRAIL_MS)
-                {
-                    self.trail.pop_front();
-                }
-            }
-            Some(_) => {}
-            None => self.trail_from = Some((elapsed_ms, bytes_done)),
-        }
         while self.samples.len() > 2
             && self
                 .samples
@@ -875,22 +860,111 @@ impl Pace {
         (span >= PACE_SETTLE_MS).then(|| b1.saturating_sub(b0) * 1000 / span.max(1))
     }
 
-    /// The speed over the last minute: (elapsed ms, bytes per second).
-    pub fn trail(&self) -> Vec<(u64, u64)> {
-        self.trail.iter().copied().collect()
-    }
-
-    /// The highest speed in the last minute.
-    pub fn peak(&self) -> u64 {
-        self.trail.iter().map(|&(_, b)| b).max().unwrap_or(0)
-    }
-
     /// No new bytes for a while, though the copy runs.
     pub fn stalled(&self) -> bool {
         self.samples
             .back()
             .is_some_and(|&(t, _)| t.saturating_sub(self.moved_at) >= STALL_MS)
     }
+}
+
+/// A copy's speed against how much of it is done, for the graph in its
+/// details: the whole copy, as far as the window saw it run.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SpeedGraph {
+    /// (share done, 0 to 1; bytes per second).
+    points: Vec<(f32, u64)>,
+    /// The status the last point was taken from: (elapsed ms, bytes copied,
+    /// share done).
+    from: Option<(u64, u64, f32)>,
+}
+
+/// Time between two points of the graph.
+const GRAPH_STEP_MS: u64 = 500;
+/// More points than this are thinned out.
+const GRAPH_POINTS: usize = 600;
+
+impl SpeedGraph {
+    /// Take a status of the running job.
+    fn sample(&mut self, job: &JobStatus) {
+        let copied = job.bytes_done.saturating_sub(job.bytes_skipped);
+        let now = (job.elapsed_ms, copied, share_done(job));
+        let Some((at, before, share)) = self.from else {
+            self.from = Some(now);
+            return;
+        };
+        if job.bytes_total == 0 || job.elapsed_ms < at + GRAPH_STEP_MS {
+            return;
+        }
+        self.from = Some(now);
+        let speed = copied.saturating_sub(before) * 1000 / (job.elapsed_ms - at);
+        if self.points.is_empty() {
+            self.push(share, speed);
+        }
+        self.push(share_done(job), speed);
+    }
+
+    /// The job has ended: the graph reaches as far as it got.
+    fn finish(&mut self, job: &JobStatus) {
+        self.from = None;
+        if let Some(&(share, speed)) = self.points.last()
+            && share_done(job) > share
+        {
+            self.push(share_done(job), speed);
+        }
+    }
+
+    fn push(&mut self, share: f32, speed: u64) {
+        // Standing still is one drop, however long it takes.
+        if let [.., (a, _), (b, last)] = self.points.as_mut_slice()
+            && *a == share
+            && *b == share
+        {
+            *last = speed;
+            return;
+        }
+        self.points.push((share, speed));
+        if self.points.len() > GRAPH_POINTS {
+            self.points = self
+                .points
+                .chunks(2)
+                .map(|p| {
+                    let speed = p.iter().map(|&(_, s)| s).sum::<u64>() / p.len() as u64;
+                    (p[p.len() - 1].0, speed)
+                })
+                .collect();
+        }
+    }
+
+    /// The points, from the start of the copy on.
+    pub fn points(&self) -> &[(f32, u64)] {
+        &self.points
+    }
+
+    /// The top of the graph: a round number above the highest speed.
+    pub fn top(&self) -> u64 {
+        let peak = self.points.iter().map(|&(_, s)| s).max().unwrap_or(0);
+        let mut unit = 1_000_000_u64;
+        loop {
+            for n in [1, 2, 5] {
+                if peak <= n * unit {
+                    return n * unit;
+                }
+            }
+            let Some(next) = unit.checked_mul(10) else {
+                return peak;
+            };
+            unit = next;
+        }
+    }
+}
+
+/// How much of `job`'s data is at the target, 0 to 1.
+fn share_done(job: &JobStatus) -> f32 {
+    if job.bytes_total == 0 {
+        return 0.0;
+    }
+    (job.bytes_done as f64 / job.bytes_total as f64).min(1.0) as f32
 }
 
 /// Seconds until a running job ends at `speed` (its recent speed), or at
@@ -927,6 +1001,49 @@ pub fn time_left_text(secs: u64) -> String {
             format!("about {} h {:02} min left", mins / 60, mins % 60)
         }
     }
+}
+
+/// `40 s`, `5 min`, `1 h 05`: time left, for a narrow column.
+pub fn time_left_brief(secs: u64) -> String {
+    match secs {
+        0..3600 => time_left_text_short(secs),
+        _ => {
+            let mins = secs.div_ceil(60);
+            format!("{} h {:02}", mins / 60, mins % 60)
+        }
+    }
+}
+
+/// `path` in about `room` characters: folders are left out of its middle,
+/// so that the drive or share and the last folder can still be read.
+pub fn fit_path(path: &str, room: usize) -> String {
+    if path.chars().count() <= room {
+        return path.to_owned();
+    }
+    let is_sep = |c| c == '/' || c == '\\';
+    let end = path.trim_end_matches(is_sep);
+    // "C:\", "/", or the server of a share.
+    let lead = path.len() - path.trim_start_matches(is_sep).len();
+    let first = path[lead..]
+        .find(is_sep)
+        .map_or(path.len(), |i| lead + i + 1);
+    let head = if lead == 1 {
+        &path[..1]
+    } else {
+        &path[..first]
+    };
+    let mut from = end.rfind(is_sep).unwrap_or(0);
+    if from <= head.len() {
+        return path.to_owned();
+    }
+    let fits = |from: usize| head.chars().count() + 1 + path[from..].chars().count() <= room;
+    while let Some(next) = path[..from].rfind(is_sep)
+        && next >= head.len()
+        && fits(next)
+    {
+        from = next;
+    }
+    format!("{head}…{}", &path[from..])
 }
 
 /// The last two parts of a path, after `…`, when there are more: the
@@ -1757,18 +1874,56 @@ mod tests {
         assert_eq!(options[5].1, "No");
     }
 
-    /// The graph's trail takes a point a second and keeps the last minute.
+    /// The graph runs over the share done, keeps its shape when it is thinned
+    /// out, and stays once the copy has ended.
     #[test]
-    fn the_speed_trail_keeps_the_last_minute() {
-        let mut pace = Pace::default();
-        for s in 0..=90u64 {
-            pace.sample(s * 1000, s * 50_000_000);
+    fn the_speed_graph_covers_the_whole_copy() {
+        let mut s = Snapshot::default();
+        for i in 0..=1000_u64 {
+            // 5 MB in every half second: 10 MB/s.
+            let mut j = job(1, JobState::Running, i * 5_000_000, i * 500);
+            j.bytes_total = 5_000_000_000;
+            s.merge(j);
         }
-        let trail = pace.trail();
-        assert!(trail.len() >= 59 && trail.len() <= 61, "{}", trail.len());
-        assert!(trail.iter().all(|&(_, b)| b == 50_000_000));
-        assert_eq!(pace.peak(), 50_000_000);
-        assert!(trail[0].0 >= 30_000);
+        let graph = &s.graphs[&1];
+        assert!(graph.points().len() <= GRAPH_POINTS);
+        assert!(graph.points().iter().all(|&(_, b)| b == 10_000_000));
+        assert!(graph.points().is_sorted_by(|a, b| a.0 < b.0));
+        assert_eq!(graph.points().last().unwrap().0, 1.0);
+        assert_eq!(graph.top(), 10_000_000);
+        let mut j = job(1, JobState::Done, 5_000_000_000, 500_500);
+        j.bytes_total = 5_000_000_000;
+        s.merge(j);
+        assert!(s.pace.is_empty() && s.graphs.contains_key(&1));
+
+        // Standing still adds one drop, not a point each time.
+        for i in 0..100 {
+            let mut j = job(2, JobState::Running, 1_000_000_000, i * 500);
+            j.bytes_skipped = 1_000_000_000;
+            s.merge(j);
+        }
+        assert_eq!(s.graphs[&2].points(), [(0.1, 0), (0.1, 0)]);
+        assert_eq!(s.graphs[&2].top(), 1_000_000);
+    }
+
+    #[test]
+    fn a_path_keeps_its_ends_in_a_column() {
+        let path = r"C:\work\2026\scans\reel_0412";
+        assert_eq!(fit_path(path, 40), path);
+        assert_eq!(fit_path(path, 22), r"C:\…\scans\reel_0412");
+        assert_eq!(fit_path(path, 5), r"C:\…\reel_0412");
+        assert_eq!(fit_path(r"\\nas\film\a\b", 12), r"\\nas\…\a\b");
+        assert_eq!(fit_path("/mnt/film/lto/reel", 12), "/…/lto/reel");
+        assert_eq!(
+            fit_path("a device with a long name", 5),
+            "a device with a long name"
+        );
+    }
+
+    #[test]
+    fn time_left_is_brief_in_a_column() {
+        let brief = [40, 61, 3_600, 7_500].map(time_left_brief);
+        assert_eq!(brief, ["40 s", "2 min", "1 h 00", "2 h 05"]);
     }
 
     /// The strip's filters each keep their rows, and the drive or share a

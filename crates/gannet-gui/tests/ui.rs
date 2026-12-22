@@ -812,6 +812,14 @@ fn pump(cx: &mut TestAppContext, view: &Entity<JobsView>, done: impl Fn(&JobsVie
     }
 }
 
+/// Select job 1. The job that came first is selected by itself, and the
+/// pane below the table repeats its progress: a label looked up for job 5
+/// would then be there twice.
+fn show_running_job(cx: &mut TestAppContext, handle: AnyWindowHandle) {
+    wait_until(cx, "job 1's row", |cx| shown(cx, handle, "job-row-1"));
+    click(cx, handle, "job-row-1");
+}
+
 #[gpui_kit::test]
 async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
     let endpoint = test_endpoint("cancel");
@@ -851,6 +859,7 @@ async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
         );
     });
 
+    show_running_job(cx, handle);
     // Each row names its state; the ended job with conflicts waits for a
     // decision, and its progress says so.
     cx.update_window(handle, |_, window, cx| {
@@ -865,15 +874,8 @@ async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    // The running job has a Cancel button; clicking it reaches the agent.
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let cancel = window.find_by_label("Cancel");
-        assert!(cancel.visible());
-        window.click(cancel.path().last().unwrap().clone(), cx);
-    })
-    .unwrap();
-    settle(cx);
+    // Cancel in the toolbar is about the selected row.
+    click(cx, handle, "tool-cancel");
     // It asks first.
     assert!(agent.cancelled.lock().unwrap().is_empty());
     cx.update_window(handle, |_, window, cx| {
@@ -884,10 +886,8 @@ async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
     .unwrap();
     pump(cx, &view, |_| !agent.cancelled.lock().unwrap().is_empty());
     assert_eq!(*agent.cancelled.lock().unwrap(), [1]);
-    // Cancel acts on the row without opening its detail.
-    cx.read(|cx| assert_eq!(view.read(cx).job_detail().read(cx).id(), None));
 
-    // Once the agent reports the job cancelled, Cancel goes away.
+    // Once the agent reports the job cancelled, there is nothing to cancel.
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         cx.executor().advance_clock(Duration::from_millis(100));
@@ -895,21 +895,24 @@ async fn shows_the_agents_job_and_cancels_it(cx: &mut TestAppContext) {
         let gone = cx
             .update_window(handle, |_, window, cx| {
                 window.render_frame(cx);
-                window.try_find_by_label("Cancel").is_none()
+                window.try_find_by_label("Cancelled").is_some()
             })
             .unwrap();
         if gone {
             break;
         }
-        assert!(
-            Instant::now() < deadline,
-            "Cancel stayed after the job ended"
-        );
+        assert!(Instant::now() < deadline, "the row does not say it");
         std::thread::sleep(Duration::from_millis(20));
     }
+    click(cx, handle, "tool-cancel");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find_by_label("Cancel transfer").is_none());
+    })
+    .unwrap();
 }
 
-/// Pause in the detail reaches the agent; the paused job then offers
+/// Pause in the toolbar reaches the agent; the paused job then offers
 /// Resume, which runs it again and moves the detail to the new job.
 #[gpui_kit::test]
 async fn a_job_pauses_and_resumes_from_its_detail(cx: &mut TestAppContext) {
@@ -919,14 +922,13 @@ async fn a_job_pauses_and_resumes_from_its_detail(cx: &mut TestAppContext) {
         view.update(cx, |v, cx| v.open_detail(1, window, cx));
     })
     .unwrap();
-    wait_until(cx, "Pause on the card", |cx| shown(cx, handle, "pause-1"));
-    click(cx, handle, "pause-1");
+    click(cx, handle, "tool-pause");
     wait_until(cx, "the pause to reach the agent", |_| {
         !agent.paused.lock().unwrap().is_empty()
     });
     assert_eq!(*agent.paused.lock().unwrap(), [1]);
 
-    wait_until(cx, "Resume on the card", |cx| shown(cx, handle, "resume-1"));
+    wait_until(cx, "Resume in the pane", |cx| shown(cx, handle, "resume-1"));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find_by_label("Paused").visible());
@@ -1539,7 +1541,7 @@ async fn a_deleted_draft_comes_back_with_undo_and_ctrl_enter_starts_one(cx: &mut
     // Select its card (a click on its title), then the shortcut.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let at = card_at(window, back);
+        let at = row_at(window, back);
         window.pointer_down(at, MouseButton::Left, cx);
         window.pointer_up(at, MouseButton::Left, cx);
     })
@@ -1562,17 +1564,15 @@ async fn a_rows_detail_lists_problems_and_resolves_conflicts(cx: &mut TestAppCon
     let (handle, view, agent) = open(cx, "detail", RecentPeers::load(None)).await;
     pump(cx, &view, |v| v.has_jobs());
 
-    // Click job 5's row (its destination cell).
+    // Click job 5's row: the pane below shows it.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let at = card_at(window, 5);
+        let at = row_at(window, 5);
         window.pointer_down(at, MouseButton::Left, cx);
         window.pointer_up(at, MouseButton::Left, cx);
     })
     .unwrap();
     settle(cx);
-    // A click selects the row; Ctrl+\ opens the side panel on it.
-    press(cx, handle, PANEL_KEY);
     let detail = cx.read(|cx| view.read(cx).job_detail().clone());
     cx.read(|cx| {
         assert!(view.read(cx).is_detail_open());
@@ -1580,8 +1580,8 @@ async fn a_rows_detail_lists_problems_and_resolves_conflicts(cx: &mut TestAppCon
         assert_eq!(d.id(), Some(5));
         assert_eq!(d.job().unwrap().conflicts.len(), 2);
     });
-    // At the default window size the decisions are in view beside the list,
-    // and so is the list.
+    // At the default window size the decisions are in view below the table,
+    // and so is the table.
     cx.simulate_window_resize(
         handle,
         size(
@@ -1598,9 +1598,9 @@ async fn a_rows_detail_lists_problems_and_resolves_conflicts(cx: &mut TestAppCon
         "no details from the agent"
     );
     assert!(shown(cx, handle, "detail-pane"));
-    assert!(shown(cx, handle, "job-card-5"), "the list stays in view");
+    assert!(shown(cx, handle, "job-row-5"), "the table stays in view");
 
-    // Scrolled down the open card, the report is in view too.
+    // Scrolled down the pane, the report is in view too.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.scroll(
@@ -1879,40 +1879,32 @@ async fn at_the_smallest_size_progress_and_cancel_stay(cx: &mut TestAppContext) 
     );
 }
 
+/// The window has one look, and Settings asks nothing about it.
 #[gpui_kit::test]
-async fn light_or_dark_is_chosen_in_settings_and_applies_at_once(cx: &mut TestAppContext) {
+async fn the_window_is_dark(cx: &mut TestAppContext) {
     let (handle, view, _agent) = open(cx, "theme", RecentPeers::load(None)).await;
+    cx.read(|cx| assert!(gpui_kit::component::Theme::global(cx).is_dark()));
     click(cx, handle, "settings");
     let panel = cx.read(|cx| view.read(cx).settings_panel().clone());
     wait_until(cx, "the settings to load", |cx| {
         cx.read(|cx| !panel.read(cx).is_loading())
     });
-    click(cx, handle, "settings-theme-Dark");
-    cx.read(|cx| {
-        assert!(gpui_kit::component::Theme::global(cx).is_dark());
-        assert_eq!(
-            gannet_gui::prefs::current(cx).theme,
-            gannet_gui::prefs::ThemeChoice::Dark
-        );
-    });
-    click(cx, handle, "settings-theme-Light");
-    cx.read(|cx| assert!(!gpui_kit::component::Theme::global(cx).is_dark()));
+    assert!(!shown(cx, handle, "settings-theme"));
 }
 
 #[gpui_kit::test]
-async fn the_detail_pane_closes_and_gives_the_list_its_width_back(cx: &mut TestAppContext) {
+async fn the_detail_pane_closes_and_opens_again(cx: &mut TestAppContext) {
     let (handle, view, _agent) = open(cx, "pane", RecentPeers::load(None)).await;
     pump(cx, &view, |v| v.has_jobs());
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let at = card_at(window, 5);
+        let at = row_at(window, 5);
         window.pointer_down(at, MouseButton::Left, cx);
         window.pointer_up(at, MouseButton::Left, cx);
     })
     .unwrap();
     settle(cx);
-    // A click selects the row; Ctrl+\ opens the side panel on it.
-    press(cx, handle, PANEL_KEY);
+    // The pane is open; Ctrl+\ closes it, and opens it again.
     assert!(shown(cx, handle, "detail-pane"));
     press(cx, handle, PANEL_KEY);
     cx.read(|cx| {
@@ -1920,9 +1912,18 @@ async fn the_detail_pane_closes_and_gives_the_list_its_width_back(cx: &mut TestA
         assert_eq!(view.read(cx).job_detail().read(cx).id(), None);
     });
     assert!(!shown(cx, handle, "detail-pane"));
+    press(cx, handle, PANEL_KEY);
+    cx.read(|cx| assert_eq!(view.read(cx).job_detail().read(cx).id(), Some(5)));
 }
 
-/// The shortcut that opens or closes the selected card.
+/// The shortcut that starts the selected draft.
+const START_KEY: &str = if cfg!(target_os = "macos") {
+    "cmd-enter"
+} else {
+    "ctrl-enter"
+};
+
+/// The shortcut that opens or closes the pane.
 const PANEL_KEY: &str = if cfg!(target_os = "macos") {
     "cmd-\\"
 } else {
@@ -1941,7 +1942,8 @@ fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
 
 #[gpui_kit::test]
 async fn shortcuts_open_new_copy_and_settings(cx: &mut TestAppContext) {
-    let (handle, _view, _agent) = open(cx, "keys", RecentPeers::load(None)).await;
+    let (handle, view, _agent) = open(cx, "keys", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
     press(
         cx,
         handle,
@@ -1955,6 +1957,9 @@ async fn shortcuts_open_new_copy_and_settings(cx: &mut TestAppContext) {
         shown(cx, handle, "new-copy-start"),
         "Ctrl+N makes a new transfer"
     );
+    // Also on the other tab, after the table had the focus.
+    click(cx, handle, "job-row-1");
+    click(cx, handle, "tab-devices");
     press(
         cx,
         handle,
@@ -1974,22 +1979,26 @@ async fn escape_closes_the_detail_and_the_row_menu_copies_again(cx: &mut TestApp
     let at = cx
         .update_window(handle, |_, window, cx| {
             window.render_frame(cx);
-            card_at(window, 5)
+            row_at(window, 5)
         })
         .unwrap();
 
-    // A click opens the detail; Escape closes it again.
+    // A click shows the job in the pane; Escape closes it, a second one
+    // deselects the row.
     cx.update_window(handle, |_, window, cx| {
         window.pointer_down(at, MouseButton::Left, cx);
         window.pointer_up(at, MouseButton::Left, cx);
     })
     .unwrap();
     settle(cx);
-    // A click selects the row; Ctrl+\ opens the side panel on it.
-    press(cx, handle, PANEL_KEY);
     cx.read(|cx| assert!(view.read(cx).is_detail_open()));
     press(cx, handle, "escape");
-    cx.read(|cx| assert!(!view.read(cx).is_detail_open()));
+    cx.read(|cx| {
+        assert!(!view.read(cx).is_detail_open());
+        assert_eq!(view.read(cx).selected(), Some(5));
+    });
+    press(cx, handle, "escape");
+    cx.read(|cx| assert_eq!(view.read(cx).selected(), None));
 
     // The row's menu: Copy again… fills New copy in like that job.
     cx.update_window(handle, |_, window, cx| {
@@ -2058,6 +2067,7 @@ async fn a_lost_agent_keeps_the_last_list_and_says_how_to_start_it(cx: &mut Test
         .expect("open test window");
     pump(cx, &view, |v| v.has_jobs());
     assert!(!shown(cx, handle, "agent-lost"));
+    show_running_job(cx, handle);
 
     stop.send(()).unwrap();
     pump(cx, &view, |v| {
@@ -2171,13 +2181,15 @@ async fn the_remote_tab_lists_nearby_pcs_and_switches_visibility(cx: &mut TestAp
         [(5, true, String::new())],
         "accepted into the receive folder"
     );
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let at = window.find_by_label("Take back").bounds().center();
-        window.pointer_down(at, MouseButton::Left, cx);
-        window.pointer_up(at, MouseButton::Left, cx);
-    })
-    .unwrap();
+    // The pane went on to the next row; what was sent is one of them.
+    let sent = cx
+        .read(|cx| view.read(cx).row_ids())
+        .into_iter()
+        .find(|id| {
+            click(cx, handle, &format!("job-row-{id}"));
+            shown(cx, handle, &format!("take-back-{id}"))
+        });
+    click(cx, handle, &format!("take-back-{}", sent.unwrap()));
     wait_until(cx, "the take-back", |cx| {
         cx.read(|cx| remote.read(cx).sent().first().is_some_and(|s| !s.live))
     });
@@ -2196,20 +2208,17 @@ async fn the_filter_strip_counts_and_filters_the_jobs(cx: &mut TestAppContext) {
         for label in ["All 5", "Active 3", "Needs you 2", "Finished 0"] {
             assert!(window.find_by_label(label).visible(), "{label}");
         }
-        assert!(window.find_by_label("Cancel").visible());
     })
     .unwrap();
     assert!(shown(cx, handle, "live-summary"));
     cx.update_window(handle, |_, window, cx| {
         view.update(cx, |v, cx| {
-            v.set_filter(gannet_gui::model::JobFilter::NeedsYou, cx)
+            v.set_filter(gannet_gui::model::JobFilter::NeedsYou, window, cx)
         });
-        window.render_frame(cx);
-        assert!(
-            window.try_find_by_label("Cancel").is_none(),
-            "the running copy is filtered out"
-        );
-        assert!(window.find_by_label("Replace").visible());
+        let v = view.read(cx);
+        assert_eq!(v.row_ids().len(), 2, "the running copy is filtered out");
+        assert!(v.row_ids().contains(&5));
+        assert!(v.selected().is_some_and(|id| v.row_ids().contains(&id)));
     })
     .unwrap();
 }
@@ -2257,30 +2266,17 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
     let draft = cx.read(|cx| {
         let v = view.read(cx);
         assert_eq!(v.drafts().len(), 1);
-        assert!(
-            !v.is_detail_open(),
-            "set up in its card, which stays closed"
-        );
+        assert!(v.is_detail_open(), "set up in the pane");
         v.shown_draft().expect("the form holds the draft")
     });
     assert!(shown(cx, handle, "draft-missing"), "says what is missing");
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        assert!(window.find_by_label("Draft · needs a target").visible());
-    })
-    .unwrap();
-    // Its card is its whole setup: there is nothing to open.
-    assert!(!shown(cx, handle, &format!("expand-{draft}")));
+    // Closing the pane keeps it.
     press(cx, handle, PANEL_KEY);
     cx.read(|cx| {
         assert!(!view.read(cx).is_detail_open());
         assert_eq!(view.read(cx).drafts().len(), 1);
     });
-    cx.update_window(handle, |_, window, cx| {
-        view.update(cx, |v, cx| v.bind_draft(draft, window, cx));
-    })
-    .unwrap();
-    settle(cx);
+    press(cx, handle, PANEL_KEY);
     // The destination is typed in the Target tile, after a click.
     click(cx, handle, &format!("dest-edit-{draft}"));
     type_into(cx, handle, field_id(Field::Dest), dest);
@@ -2392,47 +2388,54 @@ async fn the_files_being_copied_are_at_the_top_and_get_ticked_off(cx: &mut TestA
 }
 
 /// The middle of job `id`'s card.
-fn card_at(window: &mut gpui_kit::Window, id: u64) -> gpui_kit::Point<gpui_kit::Pixels> {
+fn row_at(window: &mut gpui_kit::Window, id: u64) -> gpui_kit::Point<gpui_kit::Pixels> {
     window
-        .try_find(SharedString::from(format!("job-card-{id}")))
+        .try_find(SharedString::from(format!("job-row-{id}")))
         .expect("the card is shown")
         .bounds()
         .center()
 }
 
-/// Each job is a card: arrow keys move the selection and Enter opens the
-/// panel; a decision is taken on the card; a draft set up and started on
-/// its card gives way to its job without opening the panel.
+/// Arrow keys move the selection and Enter opens the pane; a decision is
+/// taken there; a draft started from the keyboard gives way to its job
+/// without opening the pane.
 #[gpui_kit::test]
-async fn cards_are_selected_decided_and_started_in_place(cx: &mut TestAppContext) {
+async fn rows_are_selected_decided_and_started(cx: &mut TestAppContext) {
     use gannet_api::v1::ConflictPolicy;
     let (handle, view, agent) = open(cx, "cards", RecentPeers::default()).await;
     pump(cx, &view, |v| v.has_jobs());
     // What waits for a decision (the offer, then job 5's conflicts) comes
-    // before what is under way: what this PC sent, what is copied from it
-    // and the running job.
-    let ids = cx.read(|cx| view.read(cx).card_ids());
+    // before what is under way: what is copied from this PC and the running
+    // job, then what it sent and nobody has taken yet.
+    let ids = cx.read(|cx| view.read(cx).row_ids());
     assert_eq!(ids.len(), 5);
-    assert_eq!((ids[1], ids[4]), (5, 1));
-    press(cx, handle, "down");
+    assert_eq!((ids[1], ids[3]), (5, 1));
+    // The pane is open and shows a row from the start.
+    wait_until(cx, "a row", |cx| {
+        cx.read(|cx| view.read(cx).selected().is_some())
+    });
+    for _ in 0..5 {
+        press(cx, handle, "up");
+    }
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(ids[0])));
     press(cx, handle, "down");
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(5)));
-    for _ in 0..3 {
+    for _ in 0..4 {
         press(cx, handle, "down");
     }
+    cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(ids[4]), "stays on the last"));
+    press(cx, handle, "up");
     cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(1)));
-    press(cx, handle, "down");
-    cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(1), "stays on the last"));
+    press(cx, handle, "escape");
+    cx.read(|cx| assert!(!view.read(cx).is_detail_open()));
     press(cx, handle, "enter");
     cx.read(|cx| {
         assert!(view.read(cx).is_detail_open());
         assert_eq!(view.read(cx).job_detail().read(cx).id(), Some(1));
     });
-    press(cx, handle, "escape");
-    cx.read(|cx| assert!(!view.read(cx).is_detail_open()));
 
-    // Overwrite on the card decides all of job 5's conflicts.
+    // Replace in the pane decides all of job 5's conflicts.
+    click(cx, handle, "job-row-5");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let at = window.find_by_label("Replace").bounds().center();
@@ -2448,7 +2451,7 @@ async fn cards_are_selected_decided_and_started_in_place(cx: &mut TestAppContext
     assert_eq!(decided.decision, ConflictPolicy::Overwrite as i32);
     assert!(decided.paths.is_empty(), "all of them");
 
-    // A draft from dropped files, its destination chosen on the card.
+    // A draft from dropped files, started while the pane is closed.
     let (a, dest) = if cfg!(windows) {
         (r"C:\scans\reel1", r"D:\in")
     } else {
@@ -2473,19 +2476,13 @@ async fn cards_are_selected_decided_and_started_in_place(cx: &mut TestAppContext
     })
     .unwrap();
     settle(cx);
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        let at = window.find_by_label("Start move").bounds().center();
-        window.pointer_down(at, MouseButton::Left, cx);
-        window.pointer_up(at, MouseButton::Left, cx);
-    })
-    .unwrap();
+    press(cx, handle, START_KEY);
     pump(cx, &view, |v| v.drafts().is_empty());
     let sent = agent.submitted.lock().unwrap()[0].clone();
     assert_eq!((sent.local_source.as_str(), sent.dest.as_str()), (a, dest));
     assert!(sent.r#move);
     cx.read(|cx| {
-        assert!(!view.read(cx).is_detail_open(), "the panel stays closed");
+        assert!(!view.read(cx).is_detail_open(), "the pane stays closed");
         assert_eq!(view.read(cx).selected(), Some(2));
     });
 }
@@ -2575,22 +2572,22 @@ async fn a_transfer_to_a_device_is_sent(cx: &mut TestAppContext) {
     assert!(agent.submitted.lock().unwrap().is_empty(), "no copy here");
 }
 
-/// What another PC copies from this one shows as an outbound card, and
+/// What another PC copies from this one shows as a row, and
 /// Stop reaches the agent.
 #[gpui_kit::test]
 async fn an_outbound_copy_shows_and_stops(cx: &mut TestAppContext) {
     let (handle, view, agent) = open(cx, "outbound", RecentPeers::default()).await;
     pump(cx, &view, |v| v.has_jobs());
-    wait_until(cx, "the outbound card", |cx| {
-        shown(cx, handle, &format!("out-state-{}", (1u64 << 60) | 9))
-    });
+    let id = (1u64 << 60) | 9;
+    let row = format!("job-row-{id}");
+    wait_until(cx, "the outbound row", |cx| shown(cx, handle, &row));
+    click(cx, handle, &row);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find_by_label("Sending").visible());
-        let stop = window.find_by_label("Stop sending");
-        window.click(stop.path().last().unwrap().clone(), cx);
     })
     .unwrap();
+    click(cx, handle, &format!("stop-out-{id}"));
     wait_until(cx, "the stop", |_| !agent.stops.lock().unwrap().is_empty());
     assert_eq!(*agent.stops.lock().unwrap(), [9]);
 }
@@ -2761,15 +2758,28 @@ async fn the_title_bar_fits_the_smallest_window(cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let mut left = px(0.);
-        for id in [
-            "settings", "new-copy", "pin", "minimize", "maximize", "close",
-        ] {
+        for id in ["settings", "pin", "minimize", "maximize", "close"] {
             // Not every system has them all.
             let Some(e) = window.try_find(id) else {
-                assert!(!["settings", "new-copy"].contains(&id), "{id} is missing");
+                assert_ne!(id, "settings", "{id} is missing");
                 continue;
             };
             let b = e.bounds();
+            assert!(b.left() >= left, "{id} is covered: {b:?}");
+            assert!(b.right() <= px(width), "{id} is cut off: {b:?}");
+            left = b.right();
+        }
+        // So does the toolbar.
+        let mut left = px(0.);
+        for id in [
+            "new-copy",
+            "tool-pause",
+            "tool-resume",
+            "tool-cancel",
+            "tool-open-folder",
+            "clear-finished",
+        ] {
+            let b = window.find(id).bounds();
             assert!(b.left() >= left, "{id} is covered: {b:?}");
             assert!(b.right() <= px(width), "{id} is cut off: {b:?}");
             left = b.right();
@@ -2946,9 +2956,9 @@ async fn the_target_is_checked_before_start(cx: &mut TestAppContext) {
     assert_eq!(agent.submitted.lock().unwrap().len(), 1);
 }
 
-/// What has ended comes last, the latest first and with its time; one draft
-/// is shown in full and the others in a line; a copy that failed for its
-/// target offers another one.
+/// What has ended comes last, the latest first and with its time; the pane
+/// shows the draft that is selected; a copy that failed for its target
+/// offers another one.
 #[gpui_kit::test]
 async fn the_list_is_ordered_by_what_needs_you(cx: &mut TestAppContext) {
     let agent = FakeAgent::default();
@@ -2963,24 +2973,26 @@ async fn the_list_is_ordered_by_what_needs_you(cx: &mut TestAppContext) {
     };
     let first = new_draft(cx);
     let second = new_draft(cx);
-    let ids = cx.read(|cx| view.read(cx).card_ids());
+    let ids = cx.read(|cx| view.read(cx).row_ids());
     assert_eq!(ids[1], 5, "a decision");
-    assert_eq!(ids[4..], [1, second, first, 7, 8]);
+    assert_eq!(ids[3], 1, "under way");
+    assert_eq!(ids[5..], [second, first, 7, 8]);
     assert!(shown(cx, handle, "ended-7"));
     assert!(!shown(cx, handle, "ended-1"), "still running");
 
-    // The newest is open; a click on the other's line opens that instead.
-    let line = |id: u64| format!("draft-open-{id}");
-    assert!(!shown(cx, handle, &line(second)));
-    click(cx, handle, &line(first));
-    assert!(!shown(cx, handle, &line(first)));
-    assert!(shown(cx, handle, &line(second)));
-    cx.read(|cx| assert_eq!(view.read(cx).card_ids(), ids, "nothing moves"));
+    // The newest is in the pane; a click on the other shows that instead.
+    click(cx, handle, &format!("job-row-{first}"));
+    cx.read(|cx| {
+        assert_eq!(view.read(cx).shown_draft(), Some(first));
+        assert_eq!(view.read(cx).row_ids(), ids, "nothing moves");
+    });
 
     // Why it failed, in words, and Change target… beside Retry.
+    click(cx, handle, "job-row-7");
+    assert!(!shown(cx, handle, "change-target-7"));
+    click(cx, handle, "job-row-8");
     assert!(shown(cx, handle, "failure-8"));
     assert!(shown(cx, handle, "resume-8"));
-    assert!(!shown(cx, handle, "change-target-7"));
     click(cx, handle, "change-target-8");
     settle(cx);
     cx.read(|cx| {

@@ -1,0 +1,407 @@
+//! The transfers as a table: one row each, whatever state it is in. The
+//! table only shows; the window holds the rows and the selection, and the
+//! pane below shows the selected one.
+
+use std::rc::Rc;
+
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, h_flex,
+    menu::PopupMenu,
+    table::{Column, TableDelegate, TableState},
+};
+use gpui_kit::{
+    AnyElement, App, Context, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Stateful, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+};
+
+use super::JobsView;
+use super::cards::{self, Card};
+use crate::agent_link::AgentLink;
+use crate::model::{RowStatus, human_bytes, thousands, time_left_brief, time_left_with};
+
+/// The height of a row.
+pub const ROW_HEIGHT: f32 = 26.;
+
+/// The columns, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Col {
+    Mark,
+    Name,
+    From,
+    To,
+    Progress,
+    Speed,
+    Left,
+    Files,
+    Size,
+}
+
+impl Col {
+    const ALL: [Self; 9] = [
+        Self::Mark,
+        Self::Name,
+        Self::From,
+        Self::To,
+        Self::Progress,
+        Self::Speed,
+        Self::Left,
+        Self::Files,
+        Self::Size,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::Mark => "",
+            Self::Name => "Name",
+            Self::From => "From",
+            Self::To => "To",
+            Self::Progress => "Progress",
+            Self::Speed => "Speed",
+            Self::Left => "Left",
+            Self::Files => "Files",
+            Self::Size => "Size",
+        }
+    }
+
+    /// Numbers stand at the right of their column.
+    fn is_number(self) -> bool {
+        matches!(self, Self::Speed | Self::Left | Self::Files | Self::Size)
+    }
+}
+
+/// The usual width of a character in a path.
+const PATH_CHAR: f32 = 6.4;
+
+/// Room kept beside the columns, for the scrollbar.
+const EDGE: f32 = 14.;
+
+/// The widths of the columns in a table `width` wide: names and paths share
+/// what the others leave.
+fn widths(width: f32) -> [f32; 9] {
+    let narrow = width < 960.;
+    let progress = if narrow { 150. } else { 180. };
+    let files = if narrow { 100. } else { 128. };
+    let fixed = 30. + progress + 84. + 66. + files + 80.;
+    let rest = (width - EDGE - fixed).max(240.);
+    [
+        30.,
+        rest * 0.30,
+        rest * 0.33,
+        rest * 0.37,
+        progress,
+        84.,
+        66.,
+        files,
+        80.,
+    ]
+}
+
+/// The rows, and what their commands need.
+pub struct Transfers {
+    rows: Rc<[Card]>,
+    widths: [f32; 9],
+    view: WeakEntity<JobsView>,
+    link: AgentLink,
+}
+
+impl Transfers {
+    pub fn new(view: WeakEntity<JobsView>, link: AgentLink) -> Self {
+        Self {
+            rows: Rc::new([]),
+            widths: widths(crate::prefs::DEFAULT_SIZE.0),
+            view,
+            link,
+        }
+    }
+
+    pub fn set_rows(&mut self, rows: Rc<[Card]>) {
+        self.rows = rows;
+    }
+
+    /// The columns are now this wide.
+    pub fn set_widths(&mut self, widths: &[gpui_kit::Pixels]) {
+        for (mine, width) in self.widths.iter_mut().zip(widths) {
+            *mine = f32::from(*width);
+        }
+    }
+
+    /// Fit the columns to a table `width` wide.
+    pub fn fit(&mut self, width: f32) {
+        self.widths = widths(width);
+    }
+}
+
+impl TableDelegate for Transfers {
+    fn columns_count(&self, _: &App) -> usize {
+        Col::ALL.len()
+    }
+
+    fn rows_count(&self, _: &App) -> usize {
+        self.rows.len()
+    }
+
+    fn column(&self, ix: usize, _: &App) -> Column {
+        let col = Col::ALL[ix];
+        let column = Column::new(format!("transfer-{ix}"), col.title())
+            .width(px(self.widths[ix]))
+            .resizable(col != Col::Mark);
+        if col.is_number() {
+            column.text_right()
+        } else {
+            column
+        }
+    }
+
+    fn render_tr(
+        &mut self,
+        row: usize,
+        _: &mut Window,
+        _: &mut Context<'_, TableState<Self>>,
+    ) -> Stateful<gpui_kit::Div> {
+        div().id(SharedString::from(match self.rows.get(row) {
+            Some(card) => format!("job-row-{}", card.row.id),
+            None => format!("no-row-{row}"),
+        }))
+    }
+
+    fn render_td(
+        &mut self,
+        row: usize,
+        col: usize,
+        _: &mut Window,
+        cx: &mut Context<'_, TableState<Self>>,
+    ) -> impl IntoElement {
+        let width = self.widths[col];
+        let col = Col::ALL[col];
+        let content = self.rows.get(row).map(|card| cell(card, col, width, cx));
+        // The table puts a cell's content at its top.
+        h_flex()
+            .size_full()
+            .min_w_0()
+            .overflow_hidden()
+            .when(col.is_number(), |this| this.justify_end())
+            .children(content)
+    }
+
+    fn cell_label(&self, row: usize, col: usize, _: &App) -> Option<SharedString> {
+        let card = self.rows.get(row)?;
+        let text = match Col::ALL[col] {
+            Col::Mark => return None,
+            Col::Name => card.name(),
+            Col::From => card.from(),
+            Col::To => card.to(),
+            Col::Progress if card.row.progress.is_empty() => card.row.state.to_owned(),
+            Col::Progress => card.row.progress.clone(),
+            Col::Speed => card.row.speed.clone(),
+            Col::Left => left(card).unwrap_or_default(),
+            Col::Files => files(card),
+            Col::Size => size(card),
+        };
+        Some(text.into())
+    }
+
+    fn context_menu(
+        &mut self,
+        row: usize,
+        menu: PopupMenu,
+        _: &mut Window,
+        _: &mut Context<'_, TableState<Self>>,
+    ) -> PopupMenu {
+        match self.rows.get(row) {
+            Some(card) => super::pane::row_menu(menu, card, self.view.clone(), self.link.clone()),
+            None => menu,
+        }
+    }
+
+    fn render_empty(
+        &mut self,
+        _: &mut Window,
+        cx: &mut Context<'_, TableState<Self>>,
+    ) -> impl IntoElement {
+        div()
+            .p_3()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("No transfers here.")
+    }
+}
+
+fn cell(card: &Card, col: Col, width: f32, cx: &App) -> AnyElement {
+    let dim = cx.theme().muted_foreground;
+    let text = |text: String, color: Option<Hsla>| {
+        div()
+            .min_w_0()
+            .truncate()
+            .when_some(color, |this, c| this.text_color(c))
+            .child(text)
+            .into_any_element()
+    };
+    let path = |path: &str| {
+        let room = ((width - 16.) / PATH_CHAR) as usize;
+        text(crate::model::fit_path(path, room), Some(dim))
+    };
+    match col {
+        Col::Mark => mark(card, cx),
+        Col::Name => text(card.name(), None),
+        Col::From => path(&card.from()),
+        Col::To => path(&card.to()),
+        Col::Progress => progress(card, cx),
+        // Of an ended copy it is the average.
+        Col::Speed => text(card.row.speed.clone(), (!card.row.running).then_some(dim)),
+        Col::Left => text(left(card).unwrap_or_default(), None),
+        Col::Files => text(files(card), None),
+        Col::Size => text(size(card), None),
+    }
+}
+
+fn left(card: &Card) -> Option<String> {
+    let speed = card.pace.as_ref().and_then(crate::model::Pace::speed);
+    time_left_with(card.job.as_ref()?, speed).map(time_left_brief)
+}
+
+/// "11,474 / 18,240", or only the total once all are there.
+fn files(card: &Card) -> String {
+    let (done, total) = card.files();
+    if total == 0 {
+        String::new()
+    } else if done >= total || card.row.status == RowStatus::Queued {
+        thousands(total)
+    } else {
+        format!("{} / {}", thousands(done), thousands(total))
+    }
+}
+
+fn size(card: &Card) -> String {
+    match card.bytes() {
+        0 => String::new(),
+        n => human_bytes(n),
+    }
+}
+
+/// The state as a mark; the word is in the Progress column.
+pub fn mark(card: &Card, cx: &App) -> AnyElement {
+    use gpui_kit::assets::IconName as Asset;
+    let dim = cx.theme().muted_foreground;
+    let sem = crate::palette::semantic(cx);
+    let (icon, color): (Icon, Hsla) = match card.row.status {
+        RowStatus::Running if card.outbound.is_some() => (Asset::ArrowUp.into(), sem.outbound),
+        RowStatus::Running if card.sent.is_some() => (Asset::ArrowUp.into(), sem.outbound),
+        RowStatus::Running => (IconName::Play.into(), cx.theme().link),
+        RowStatus::Cancelling => (IconName::Play.into(), dim),
+        RowStatus::Done => (IconName::Check.into(), sem.done),
+        RowStatus::NeedsDecision => (IconName::TriangleAlert.into(), sem.attention),
+        RowStatus::DoneWithErrors => (IconName::CircleAlert.into(), sem.failed),
+        RowStatus::Failed => (IconName::Close.into(), sem.failed),
+        RowStatus::Cancelled => (IconName::Ban.into(), dim),
+        RowStatus::Interrupted => (IconName::CircleAlert.into(), dim),
+        RowStatus::Draft => (Asset::CircleDashed.into(), dim),
+        RowStatus::Queued => (Asset::Clock.into(), dim),
+        RowStatus::Paused => (IconName::Pause.into(), dim),
+        RowStatus::Waiting => (Asset::Clock.into(), sem.attention),
+    };
+    icon.with_size(px(13.))
+        .flex_none()
+        .text_color(color)
+        .into_any_element()
+}
+
+/// How far it is: a bar with the share on it where the share says something,
+/// else the state in a word.
+fn progress(card: &Card, cx: &App) -> AnyElement {
+    let row = &card.row;
+    let sem = crate::palette::semantic(cx);
+    let dim = cx.theme().muted_foreground;
+    let id = SharedString::from(format!("row-state-{}", row.id));
+    let share = row.percent / 100.;
+    let percent = format!("{:.0}%", row.percent.floor());
+    let known = card.bytes() > 0 || card.files().1 > 0;
+    let shown = match row.status {
+        RowStatus::Running if known && row.show_bar => {
+            let color = if card.outbound.is_some() {
+                sem.outbound.opacity(0.55)
+            } else {
+                cx.theme().progress_bar
+            };
+            bar(share, percent, color, cx).into_any_element()
+        }
+        RowStatus::Cancelling | RowStatus::Paused | RowStatus::Interrupted
+            if known && row.show_bar =>
+        {
+            bar(share, format!("{} {percent}", row.state), sem.idle, cx).into_any_element()
+        }
+        status => {
+            let word = match status {
+                RowStatus::Running if card.job.is_some() => "Listing files…",
+                RowStatus::NeedsDecision if card.offer.is_none() => "Needs a decision",
+                RowStatus::Done if card.job.is_some() => "Verified",
+                _ => row.state,
+            };
+            let color = match status {
+                RowStatus::NeedsDecision | RowStatus::Waiting => sem.attention,
+                RowStatus::Failed | RowStatus::DoneWithErrors => sem.failed,
+                _ => dim,
+            };
+            h_flex()
+                .min_w_0()
+                .gap_1p5()
+                .child(div().truncate().text_color(color).child(word))
+                .children(cards::ended_time(card, cx))
+                .into_any_element()
+        }
+    };
+    div()
+        .id(id)
+        .aria_label(row.state)
+        .test_support()
+        .w_full()
+        .min_w_0()
+        .child(shown)
+        .into_any_element()
+}
+
+/// A flat bar with `text` on it.
+pub fn bar(share: f32, text: String, color: Hsla, cx: &App) -> impl IntoElement {
+    let sem = crate::palette::semantic(cx);
+    div()
+        .relative()
+        .w_full()
+        .h(px(15.))
+        .bg(sem.track)
+        .border_1()
+        .border_color(cx.theme().border)
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .top_0()
+                .bottom_0()
+                .w(gpui_kit::relative(share.clamp(0., 1.)))
+                .bg(color),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.5))
+                .line_height(px(13.))
+                .text_color(gpui_kit::white())
+                .child(text),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_columns_fill_the_window() {
+        for width in [820., 1100., 1920.] {
+            let sum: f32 = widths(width).iter().sum();
+            assert!((sum - (width - EDGE)).abs() < 1., "{width}: {sum}");
+        }
+    }
+}

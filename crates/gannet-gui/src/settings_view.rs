@@ -1,9 +1,9 @@
-//! The Settings sheet: how the window looks, what new transfers start with,
+//! The Settings sheet: what new transfers start with,
 //! where this PC listens (advanced), who may use the agent, and how the
 //! agent runs. This PC's name, exports and received files live in Devices &
 //! Exports.
 //!
-//! Appearance and transfer defaults apply at once and are kept on this PC.
+//! Transfer defaults apply at once and are kept on this PC.
 //! The rest is the agent's settings file: the sheet reads it each time it
 //! opens and sends all of it with Save (what it does not show, as read).
 //! The agent checks it; a refused value shows its message under its own
@@ -31,7 +31,7 @@ use gpui_kit::{
 };
 
 use crate::agent_link::AgentLink;
-use crate::prefs::{self, ThemeChoice};
+use crate::prefs;
 use crate::settings_model::{SaveError, SettingsValues, restart_note, sentence, service_facts};
 
 /// Why nothing came back from the link.
@@ -494,7 +494,6 @@ impl Render for SettingsPanel {
         v_flex()
             .gap_5()
             // Applies at once, and is what people come here for most.
-            .child(render_appearance(cx))
             .child(render_defaults(cx))
             .child(self.render_network(cx))
             .child(self.render_users(cx))
@@ -552,8 +551,8 @@ fn render_defaults(cx: &Context<'_, SettingsPanel>) -> AnyElement {
         .gap_2()
         .child(section_title(
             "New transfers",
-            "What a new transfer starts with; each card can still change it. Save as default \
-             on a card sets these too.",
+            "What a new transfer starts with; each can still change it. Save as default on \
+             one sets these too.",
             cx,
         ))
         .child(div().text_xs().child("If files exist"))
@@ -645,34 +644,6 @@ pub fn listen_summary(listen: &str) -> String {
         other => format!("only on {other}"),
     };
     format!("Port {port} \u{b7} {reach}")
-}
-
-/// Light or dark for this window. It applies at once and is kept on this
-/// PC; it is not part of the agent's settings, so Save does not touch it.
-fn render_appearance(cx: &Context<'_, SettingsPanel>) -> AnyElement {
-    let current = prefs::current(cx).theme;
-    let selected = ThemeChoice::ALL.iter().position(|t| *t == current);
-    v_flex()
-        .gap_2()
-        .child(section_title(
-            "Appearance",
-            "Light or dark for this window. It changes at once and is kept on this PC.",
-            cx,
-        ))
-        .child(
-            RadioGroup::horizontal("settings-theme")
-                .children(ThemeChoice::ALL.map(|t| {
-                    Radio::new(SharedString::from(format!("settings-theme-{}", t.label())))
-                        .label(t.label())
-                }))
-                .selected_index(selected)
-                .on_click(|ix, window, cx| {
-                    let choice = ThemeChoice::ALL[*ix];
-                    prefs::update(cx, |p| p.theme = choice);
-                    prefs::apply_theme(choice, window, cx);
-                }),
-        )
-        .into_any_element()
 }
 
 /// `child` under element ID `id`, which UI tests can find.

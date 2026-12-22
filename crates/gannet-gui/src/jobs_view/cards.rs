@@ -1,32 +1,28 @@
-//! The job list as cards: one card per job (or draft), laid out for its
-//! state. A running copy shows its speed over the last minute and the
-//! files in flight; a draft is set up in its card; a job that needs a
-//! decision offers the decisions; ended jobs keep to one line.
+//! What a row of the transfers table is about (a job, a draft, something
+//! sent or offered, another PC's copy from this one), and setting up a
+//! draft in the pane below.
 
-use gannet_api::v1::{ConflictPolicy, DropState, JobStatus, Outbound, SentDrop};
+use gannet_api::v1::{DropState, JobStatus, Outbound, SentDrop};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
-    menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem},
-    progress::Progress,
-    spinner::Spinner,
-    tooltip::Tooltip,
+    menu::{DropdownMenu as _, PopupMenuItem},
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, SharedString, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use super::JobsView;
-use crate::agent_link::{AgentLink, TargetSpace};
+use crate::agent_link::TargetSpace;
 use crate::copy_form::{Field, FormValues};
-use crate::model::{JobRow, Pace, RowStatus, detail_title, human_bytes, source_location};
+use crate::model::{JobRow, Pace, RowStatus, SpeedGraph, detail_title, human_bytes};
 
-/// What one card shows: the row's words, and what only a card uses (the
-/// job itself, its recent speed, a draft's values).
+/// What one row shows: its words, and what the pane needs besides (the job
+/// itself, its speed, a draft's values).
 #[derive(Debug, Clone)]
 pub struct Card {
     /// When it ended (or was sent), in Unix seconds, once it has.
@@ -34,6 +30,8 @@ pub struct Card {
     pub row: JobRow,
     pub job: Option<JobStatus>,
     pub pace: Option<Pace>,
+    /// Its speed over the whole copy, as far as the window followed it.
+    pub graph: Option<SpeedGraph>,
     pub draft: Option<FormValues>,
     /// Something this PC sent to another device.
     pub sent: Option<SentDrop>,
@@ -156,6 +154,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
         row,
         job: None,
         pace: None,
+        graph: None,
         draft: None,
         sent: None,
         outbound: Some(o.clone()),
@@ -193,6 +192,7 @@ pub fn offer_card(o: &crate::remote_view::OfferCard) -> Card {
         row,
         job: None,
         pace: None,
+        graph: None,
         draft: None,
         sent: None,
         outbound: None,
@@ -263,6 +263,7 @@ pub fn sent_card(d: &SentDrop) -> Card {
         row,
         job: None,
         pace: None,
+        graph: None,
         draft: None,
         sent: Some(d.clone()),
         outbound: None,
@@ -272,8 +273,51 @@ pub fn sent_card(d: &SentDrop) -> Card {
 }
 
 impl Card {
-    /// The card's name: the item copied.
-    fn name(&self) -> String {
+    /// Where it comes from: a path on this PC, or the other PC.
+    pub fn from(&self) -> String {
+        if let Some(job) = self.job.as_ref().filter(|j| j.from == "local") {
+            return job.source.clone();
+        }
+        if let Some(sent) = &self.sent {
+            return sent.path.clone();
+        }
+        match self.draft.as_ref().map(|v| v.local_sources.as_slice()) {
+            Some([one]) => one.clone(),
+            _ => self.row.from.clone(),
+        }
+    }
+
+    /// Where it goes: a folder on this PC, or the other PC.
+    pub fn to(&self) -> String {
+        match &self.draft {
+            Some(_) if self.row.dest.is_empty() => self.row.dest_short.clone(),
+            Some(v) if v.send_to.is_some() => self.row.dest_short.clone(),
+            _ => self.row.dest.clone(),
+        }
+    }
+
+    /// Files done, and in all.
+    pub fn files(&self) -> (u64, u64) {
+        match (&self.job, &self.outbound, &self.sent) {
+            (Some(j), ..) => (j.files_done, j.files_total),
+            (_, Some(o), _) => (o.files_sent, o.files_total),
+            (.., Some(d)) => (d.files, d.files),
+            _ => (0, 0),
+        }
+    }
+
+    /// Bytes in all.
+    pub fn bytes(&self) -> u64 {
+        match (&self.job, &self.outbound, &self.sent) {
+            (Some(j), ..) => j.bytes_total,
+            (_, Some(o), _) => o.bytes_total,
+            (.., Some(d)) => d.bytes,
+            _ => 0,
+        }
+    }
+
+    /// Its name: the item copied.
+    pub fn name(&self) -> String {
         match &self.job {
             // Something sent here: the row knows its name.
             Some(job) if !job.source.starts_with("drop/") => detail_title(job).0,
@@ -282,548 +326,7 @@ impl Card {
     }
 }
 
-/// Files in flight named on a running card; the rest are counted.
-const CURRENT_SHOWN: usize = 2;
-
 impl JobsView {
-    /// The cards, in a scrolling column.
-    pub(super) fn render_cards(&self, cx: &Context<'_, Self>) -> impl IntoElement {
-        v_flex()
-            .id("job-list")
-            .test_support()
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.list_scroll)
-            .px_4()
-            .pt_1()
-            .pb_4()
-            .gap_2()
-            .children(self.cards.iter().map(|card| self.render_card(card, cx)))
-    }
-
-    fn render_card(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
-        let theme = cx.theme();
-        let row = &card.row;
-        let id = row.id;
-        let selected = self.selected_id == Some(id);
-        let accent = match row.status {
-            RowStatus::NeedsDecision => Some(crate::palette::semantic(cx).attention),
-            RowStatus::Failed | RowStatus::DoneWithErrors => {
-                Some(crate::palette::semantic(cx).failed)
-            }
-            _ => None,
-        };
-        let draft = row.status == RowStatus::Draft;
-        let body = match row.status {
-            _ if card.offer.is_some() => self.offer_body(card, cx),
-            _ if card.sent.is_some() => self.sent_body(card, cx),
-            _ if card.outbound.is_some() => self.outbound_body(card, cx),
-            RowStatus::Draft if self.open_draft_id() == Some(id) => self.draft_body(card, cx),
-            RowStatus::Draft => self.draft_line(card, cx),
-            RowStatus::Running | RowStatus::Cancelling => self.running_body(card, cx),
-            RowStatus::NeedsDecision => self.decision_body(card, cx),
-            _ => self.line_body(card, cx),
-        };
-        let view = self.view();
-        let menu_row = row.clone();
-        let menu_link = self.link.clone();
-        div()
-            .id(SharedString::from(format!("job-card-{id}")))
-            .test_support()
-            .relative()
-            .flex_none()
-            .w_full()
-            .rounded_lg()
-            .border_1()
-            .overflow_hidden()
-            .map(|this| {
-                if draft {
-                    this.border_dashed()
-                } else {
-                    this.bg(theme.popover)
-                }
-            })
-            .border_color(if selected {
-                theme.primary.opacity(0.7)
-            } else {
-                theme.border
-            })
-            .when(selected && !draft, |this| {
-                this.bg(theme.list_active.opacity(0.6))
-            })
-            .when_some(accent, |this, color| {
-                this.child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top_0()
-                        .bottom_0()
-                        .w(px(3.))
-                        .bg(color),
-                )
-            })
-            .child(body)
-            .when(self.expanded(cx) == Some(id), |this| {
-                this.child(self.render_expanded(cx))
-            })
-            .on_click(cx.listener(move |this, e: &ClickEvent, window, cx| {
-                this.card_clicked(id, e.click_count() >= 2, window, cx);
-            }))
-            .context_menu(move |menu, _, _| {
-                card_menu(menu, &menu_row, view.clone(), menu_link.clone())
-            })
-            .into_any_element()
-    }
-
-    /// The card shown open, with its tabs. A draft has none: its card is
-    /// its whole setup.
-    pub fn expanded(&self, cx: &App) -> Option<u64> {
-        if !self.detail_open {
-            return None;
-        }
-        self.detail.read(cx).id()
-    }
-
-    /// The chevron that opens or closes card `id`.
-    fn expand_button(&self, id: u64, cx: &Context<'_, Self>) -> impl IntoElement {
-        let open = self.expanded(cx) == Some(id);
-        Button::new(SharedString::from(format!("expand-{id}")))
-            .small()
-            .ghost()
-            .icon(if open {
-                IconName::ChevronUp
-            } else {
-                IconName::ChevronDown
-            })
-            .tooltip(if open { "Close" } else { "Open details" })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.selected_id = Some(id);
-                if open {
-                    this.close_detail(window, cx);
-                } else {
-                    this.open_detail(id, window, cx);
-                }
-            }))
-    }
-
-    /// What an open card adds: the job's tabs (Details, Files, Log, Setup,
-    /// Options).
-    fn render_expanded(&self, cx: &Context<'_, Self>) -> AnyElement {
-        let theme = cx.theme();
-        div()
-            .id("detail-pane")
-            .test_support()
-            .h(px(380.))
-            .border_t_1()
-            .border_color(theme.border)
-            .pt_2()
-            .child(self.detail.clone())
-            // Clicks inside the open card are for what is in it.
-            .on_click(|_, _, cx| cx.stop_propagation())
-            .into_any_element()
-    }
-
-    /// Something this PC sent: to whom, where it stands, and Take back
-    /// while the other PC has not taken it.
-    fn sent_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
-        let theme = cx.theme();
-        let row = &card.row;
-        let Some(d) = card.sent.clone() else {
-            return div().into_any_element();
-        };
-        let state = DropState::try_from(d.state).unwrap_or(DropState::Unspecified);
-        let badge = match state {
-            DropState::DropDone => Badge::Muted,
-            DropState::DropFailed => Badge::Danger,
-            DropState::DropCopying | DropState::DropOffered | DropState::DropPreparing => {
-                Badge::Primary
-            }
-            _ => Badge::Muted,
-        };
-        let mut facts = vec![format!("to {}", d.device_name)];
-        match card
-            .outbound
-            .as_ref()
-            .filter(|_| state == DropState::DropCopying)
-        {
-            Some(o) => facts.push(format!(
-                "{} of {}",
-                human_bytes(o.bytes_sent),
-                human_bytes(o.bytes_total.max(d.bytes))
-            )),
-            None if !row.progress.is_empty() => facts.push(row.progress.clone()),
-            None => {}
-        }
-        if !d.detail.is_empty() {
-            facts.push(d.detail.clone());
-        }
-        let can_take_back = matches!(state, DropState::DropPreparing | DropState::DropOffered);
-        let (link, token, id) = (self.link.clone(), d.token.clone(), row.id);
-        h_flex()
-            .px_4()
-            .py_2()
-            .gap_3()
-            .child(
-                div()
-                    .flex_none()
-                    .size_8()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(crate::palette::semantic(cx).outbound.opacity(0.13))
-                    .text_color(crate::palette::semantic(cx).outbound)
-                    .child("↑"),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .max_w(px(280.))
-                    .truncate()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(d.item.clone()),
-            )
-            .child(dir_badge(id, "↑ Outbound", "Outbound", Badge::Outbound, cx))
-            .child(
-                div()
-                    .id(SharedString::from(format!("sent-state-{id}")))
-                    .test_support()
-                    .child(badge_el(id, row.state.to_owned(), row.state, badge, cx)),
-            )
-            .child(device_dot(
-                if d.fingerprint.is_empty() {
-                    &d.device_name
-                } else {
-                    &d.fingerprint
-                },
-                cx,
-            ))
-            .child(
-                div()
-                    .id(("sent-facts", id))
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child(facts.join(" · "))
-                    .tooltip({
-                        let full = SharedString::from(d.path.clone());
-                        move |window, cx| Tooltip::new(full.clone()).build(window, cx)
-                    }),
-            )
-            .children(ended_time(card, cx))
-            .when(can_take_back, |this| {
-                this.child(
-                    Button::new(SharedString::from(format!("take-back-{id}")))
-                        .small()
-                        .ghost()
-                        .label("Take back")
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            drop(link.drop_command(crate::agent_link::DropCommand::Cancel(
-                                token.clone(),
-                            )));
-                        }),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// Another PC copying from one of this PC's exports: who, what, how
-    /// far, and Stop while it runs.
-    fn outbound_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
-        let theme = cx.theme();
-        let row = &card.row;
-        let Some(o) = card.outbound.clone() else {
-            return div().into_any_element();
-        };
-        let id = row.id;
-        let running = !card.ended;
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        let secs = now.saturating_sub(o.started_unix).max(1);
-        let speed = format!("{}/s", human_bytes(o.bytes_sent / secs));
-        let badge = match row.status {
-            RowStatus::Running => Badge::Outbound,
-            _ => Badge::Muted,
-        };
-        let link = self.link.clone();
-        let outbound_id = o.id;
-        v_flex()
-            .px_4()
-            .py_3()
-            .gap_2()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_none()
-                            .size_8()
-                            .rounded_md()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .bg(crate::palette::semantic(cx).outbound.opacity(0.13))
-                            .text_color(crate::palette::semantic(cx).outbound)
-                            .child("↑"),
-                    )
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_base()
-                                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                            .child(row.source.clone()),
-                                    )
-                                    .child(dir_badge(
-                                        id,
-                                        "↑ Outbound",
-                                        "Outbound",
-                                        Badge::Outbound,
-                                        cx,
-                                    ))
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("out-state-{id}")))
-                                            .test_support()
-                                            .child(badge_el(
-                                                id,
-                                                row.state.to_owned(),
-                                                row.state,
-                                                badge,
-                                                cx,
-                                            )),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .min_w_0()
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(device_dot(
-                                        if o.fingerprint.is_empty() {
-                                            &o.address
-                                        } else {
-                                            &o.fingerprint
-                                        },
-                                        cx,
-                                    ))
-                                    .child(muted_line(
-                                        format!(
-                                            "{} copies it from your export “{}” · {}",
-                                            row.dest,
-                                            if o.path.is_empty() {
-                                                o.export.clone()
-                                            } else {
-                                                format!("{}/{}", o.export, o.path)
-                                            },
-                                            row.progress
-                                        ),
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    .children(ended_time(card, cx))
-                    .when(running, |this| {
-                        this.child(
-                            div()
-                                .flex_none()
-                                .text_sm()
-                                .text_color(theme.muted_foreground)
-                                .child(format!("{:.0}% · {speed}", row.percent)),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("stop-out-{id}")))
-                                .small()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .tooltip("Stop sending")
-                                .disabled(o.stopped)
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    link.stop_outbound(outbound_id);
-                                }),
-                        )
-                    }),
-            )
-            .when(running, |this| {
-                this.child(
-                    Progress::new(("out-progress", id))
-                        .xsmall()
-                        .value(row.percent)
-                        .color(crate::palette::semantic(cx).outbound)
-                        .w_full(),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// Another PC wants to send something: Accept (into the receive
-    /// folder, or one picked), Decline, and for a trusted PC "Always
-    /// accept".
-    fn offer_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
-        let theme = cx.theme();
-        let row = &card.row;
-        let Some(o) = card.offer.clone() else {
-            return div().into_any_element();
-        };
-        let id = row.id;
-        let busy = self.remote.read(cx).is_busy(&format!("offer-{}", o.id));
-        let ask = o.dest.is_empty();
-        let (accept, pick, decline, always) = (o.clone(), o.clone(), o.clone(), o.clone());
-        h_flex()
-            .px_4()
-            .py_3()
-            .gap_3()
-            .child(
-                div()
-                    .flex_none()
-                    .size_8()
-                    .rounded_md()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(crate::palette::semantic(cx).attention.opacity(0.13))
-                    .text_color(crate::palette::semantic(cx).attention)
-                    .child("↓"),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_base()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(o.item.clone()),
-                            )
-                            .child(dir_badge(id, "↓ Inbound", "Inbound", Badge::Inbound, cx))
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("offer-state-{id}")))
-                                    .test_support()
-                                    .child(badge_el(
-                                        id,
-                                        row.state.to_owned(),
-                                        row.state,
-                                        Badge::Warning,
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_1p5()
-                            .min_w_0()
-                            .child(device_dot(&o.fingerprint, cx))
-                            .child(muted_line(
-                                format!(
-                                    "From {} · {}{}",
-                                    o.from,
-                                    o.what,
-                                    if ask {
-                                        String::new()
-                                    } else {
-                                        format!(" · to {}", o.dest)
-                                    }
-                                ),
-                                cx,
-                            )),
-                    )
-                    .when(!o.error.is_empty(), |this| {
-                        this.child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.danger)
-                                .child(format!("The last copy failed: {}", o.error)),
-                        )
-                    }),
-            )
-            .when(o.trusted, |this| {
-                this.child(
-                    Button::new(SharedString::from(format!("offer-always-{}", o.id)))
-                        .small()
-                        .ghost()
-                        .label("Always accept from it")
-                        .tooltip("Take what it sends without asking from now on")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            let o = always.clone();
-                            this.remote.update(cx, |r, cx| {
-                                r.always_accept(o.fingerprint.clone(), &o.from, window, cx);
-                                r.accept(&o, false, window, cx);
-                            });
-                        })),
-                )
-            })
-            .child(
-                Button::new(SharedString::from(format!("offer-decline-{}", o.id)))
-                    .small()
-                    .ghost()
-                    .label("Decline")
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        let o = decline.clone();
-                        this.remote
-                            .update(cx, |r, cx| r.decline(o.id, &o.from, window, cx));
-                    })),
-            )
-            .when(!ask, |this| {
-                this.child(
-                    Button::new(SharedString::from(format!("offer-accept-to-{}", o.id)))
-                        .small()
-                        .outline()
-                        .label("Accept to…")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            let o = pick.clone();
-                            this.remote
-                                .update(cx, |r, cx| r.accept(&o, true, window, cx));
-                        })),
-                )
-            })
-            .child(
-                Button::new(SharedString::from(format!("offer-accept-{}", o.id)))
-                    .small()
-                    .primary()
-                    .label(if ask { "Accept to…" } else { "Accept" })
-                    .loading(busy)
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        let o = accept.clone();
-                        this.remote
-                            .update(cx, |r, cx| r.accept(&o, false, window, cx));
-                    })),
-            )
-            .into_any_element()
-    }
-
     /// Send draft `id`'s files and folders to `target`, one offer each;
     /// the draft goes once all are on their way, and stays (with why)
     /// when one is not.
@@ -923,484 +426,6 @@ impl JobsView {
         self.weak.clone()
     }
 
-    /// A click selects the card; a double click opens it.
-    pub(super) fn card_clicked(
-        &mut self,
-        id: u64,
-        open: bool,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.selected_id = Some(id);
-        if crate::drafts::is_draft(id) && self.open_draft_id() != Some(id) {
-            self.bind_draft(id, window, cx);
-        } else if open && self.expanded(cx) != Some(id) {
-            self.open_detail(id, window, cx);
-        }
-        cx.notify();
-    }
-
-    /// A running (or cancelling) copy: name, paths and the files in
-    /// flight; the last minute's speed; percent, speed, time left and
-    /// counts; Pause and Cancel; a bar along the bottom.
-    fn running_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
-        let theme = cx.theme();
-        let row = &card.row;
-        let id = row.id;
-        let speed = card.pace.as_ref().and_then(Pace::speed);
-        let left = card
-            .job
-            .as_ref()
-            .and_then(|j| crate::model::time_left_with(j, speed))
-            .map(crate::model::time_left_text);
-        let current = card
-            .job
-            .as_ref()
-            .map(|j| j.current_files.clone())
-            .unwrap_or_default();
-        let streams = card.job.as_ref().map_or(0, |j| j.streams);
-        let state = if row.status == RowStatus::Cancelling {
-            "Cancelling…".to_owned()
-        } else if streams > 1 {
-            format!("Copying · {streams} streams")
-        } else {
-            "Copying".to_owned()
-        };
-        let (pause, cancel) = (self.link.clone(), self.link.clone());
-        v_flex()
-            .px_4()
-            .pt_3()
-            .pb_3()
-            .gap_2()
-            .child(
-                h_flex()
-                    .gap_3()
-                    .items_start()
-                    .child(status_mark(row.status, cx))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .min_w_0()
-                                    .child(title_line(row, card.name(), state, Badge::Primary, cx))
-                                    .child(direction_badge(card, cx)),
-                            )
-                            .child(self.path_line(card, cx))
-                            .when(!current.is_empty(), |this| {
-                                this.child(current_line(&current, cx))
-                            }),
-                    )
-                    .children(speed_graph(card, cx))
-                    .child(
-                        v_flex()
-                            .id(("card-stats", id))
-                            .test_support()
-                            .aria_label(row.progress.clone())
-                            .flex_none()
-                            .w(px(190.))
-                            .items_end()
-                            .child(
-                                div()
-                                    .text_xl()
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .child(format!("{:.0}%", row.percent)),
-                            )
-                            .child(
-                                div().text_xs().text_color(theme.muted_foreground).child(
-                                    [speed.map(|s| format!("{}/s", human_bytes(s))), left]
-                                        .into_iter()
-                                        .flatten()
-                                        .collect::<Vec<_>>()
-                                        .join(" · "),
-                                ),
-                            )
-                            .child(div().text_xs().text_color(theme.muted_foreground).child(
-                                card.job.as_ref().map_or_else(
-                                    || row.files.clone(),
-                                    |j| {
-                                        format!(
-                                            "{} of {} files · {} of {}",
-                                            crate::model::thousands(j.files_done),
-                                            crate::model::thousands(j.files_total),
-                                            human_bytes(j.bytes_done),
-                                            human_bytes(j.bytes_total)
-                                        )
-                                    },
-                                ),
-                            ))
-                            .tooltip({
-                                let detail = SharedString::from(row.progress_detail.clone());
-                                move |window, cx| Tooltip::new(detail.clone()).build(window, cx)
-                            }),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_none()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("pause-{id}")))
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Pause)
-                                    .tooltip("Pause")
-                                    .disabled(row.cancelling)
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        pause.pause(id);
-                                    }),
-                            )
-                            .child(
-                                Button::new(("cancel", id))
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Close)
-                                    .tooltip("Cancel")
-                                    .loading(row.cancelling)
-                                    .disabled(row.cancelling)
-                                    .on_click({
-                                        let name = card.name();
-                                        move |_, window, cx| {
-                                            cx.stop_propagation();
-                                            confirm_cancel(
-                                                cancel.clone(),
-                                                id,
-                                                name.clone(),
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                    }),
-                            )
-                            .child(self.expand_button(id, cx)),
-                    ),
-            )
-            .child(
-                Progress::new(("progress", id))
-                    .xsmall()
-                    .value(row.percent)
-                    .w_full(),
-            )
-            .into_any_element()
-    }
-
-    /// A job that waits for a decision on files that differ: Rename, Skip
-    /// or Overwrite all of them here, or look at them in the panel.
-    fn decision_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
-        let row = &card.row;
-        let id = row.id;
-        let n = card.job.as_ref().map_or(0, |j| j.conflicts.len());
-        let what = format!(
-            "{} at {} {} · {}",
-            if n == 1 { "A file" } else { "Files" },
-            row.dest_short,
-            if n == 1 { "differs" } else { "differ" },
-            row.progress
-        );
-        let decide = |label: &'static str, policy: ConflictPolicy, danger: bool| {
-            let button = Button::new((label, id)).small().label(label);
-            let button = if danger {
-                button.danger().outline()
-            } else {
-                button.outline()
-            };
-            button.on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.resolve_all(id, policy, window, cx);
-            }))
-        };
-        h_flex()
-            .px_4()
-            .py_3()
-            .gap_3()
-            .child(status_mark(row.status, cx))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap_0p5()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .min_w_0()
-                            .child(title_line(
-                                row,
-                                card.name(),
-                                "Needs a decision".into(),
-                                Badge::Warning,
-                                cx,
-                            ))
-                            .child(direction_badge(card, cx)),
-                    )
-                    .child(
-                        div()
-                            .id(("card-what", id))
-                            .test_support()
-                            .aria_label(row.progress.clone())
-                            .child(muted_line(what, cx)),
-                    ),
-            )
-            .child(decide("Rename", ConflictPolicy::Rename, false))
-            .child(decide("Skip", ConflictPolicy::Skip, false))
-            .child(decide("Replace", ConflictPolicy::Overwrite, true))
-            .child(self.expand_button(id, cx))
-            .into_any_element()
-    }
-
-    /// Queued, paused and ended jobs: one line with what matters and the
-    /// command that fits.
-    fn line_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
-        let row = &card.row;
-        let id = row.id;
-        let badge = match row.status {
-            RowStatus::Failed | RowStatus::DoneWithErrors => Badge::Danger,
-            RowStatus::Waiting => Badge::Warning,
-            _ => Badge::Muted,
-        };
-        let mut facts = vec![format!("→ {}", row.dest_short)];
-        match row.status {
-            RowStatus::Queued => facts.push("waits for the copy to the same disk".into()),
-            RowStatus::Waiting => facts.push(row.progress.clone()),
-            // Why, on a line of its own.
-            RowStatus::Failed if !row.error.is_empty() => {}
-            _ if !row.error.is_empty() => facts.push(row.error.clone()),
-            _ => facts.push(row.progress.clone()),
-        }
-        if !row.running && !row.speed.is_empty() {
-            facts.push(row.speed.clone());
-        }
-        let help = (row.status == RowStatus::Failed && !row.error.is_empty())
-            .then(|| crate::model::failure_help(&row.error, &row.dest));
-        let change_target =
-            row.can_copy_again && help.as_ref().is_some_and(|help| help.change_target);
-        let dest = row.dest.clone();
-        let link = self.link.clone();
-        let line = h_flex()
-            .gap_3()
-            .child(status_mark(row.status, cx))
-            .child(
-                div()
-                    .flex_none()
-                    .max_w(px(280.))
-                    .truncate()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(card.name()),
-            )
-            .child(badge_el(id, row.state.to_owned(), row.state, badge, cx))
-            .child(direction_badge(card, cx))
-            .child(
-                div()
-                    .id(("card-facts", id))
-                    .test_support()
-                    .aria_label(row.progress.clone())
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(facts.join(" · "))
-                    .tooltip({
-                        let full =
-                            SharedString::from(format!("{}\n{}", row.dest, row.progress_detail));
-                        move |window, cx| Tooltip::new(full.clone()).build(window, cx)
-                    }),
-            )
-            .children(ended_time(card, cx))
-            .when(
-                row.can_copy_again && matches!(row.status, RowStatus::Done | RowStatus::Cancelled),
-                |this| {
-                    this.child(
-                        Button::new(SharedString::from(format!("copy-again-{id}")))
-                            .small()
-                            .ghost()
-                            .label("Copy again…")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.copy_again(id, window, cx);
-                            })),
-                    )
-                },
-            )
-            .when(change_target, |this| {
-                this.child(
-                    Button::new(SharedString::from(format!("change-target-{id}")))
-                        .small()
-                        .outline()
-                        .label("Change target…")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.change_target(id, window, cx);
-                        })),
-                )
-            })
-            .when(row.status == RowStatus::Done, |this| {
-                this.child(
-                    Button::new(("open-folder", id))
-                        .small()
-                        .ghost()
-                        .label("Open folder")
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            cx.open_with_system(std::path::Path::new(&dest));
-                        }),
-                )
-            })
-            .when(row.status == RowStatus::Waiting, |this| {
-                let link = self.link.clone();
-                this.child(
-                    Button::new(SharedString::from(format!("stop-trying-{id}")))
-                        .small()
-                        .ghost()
-                        .label("Stop trying")
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            link.cancel(id);
-                        }),
-                )
-            })
-            .when(row.resumable, |this| {
-                this.child(
-                    Button::new(SharedString::from(format!("resume-{id}")))
-                        .small()
-                        .outline()
-                        .label(match row.status {
-                            RowStatus::DoneWithErrors => "Retry failed",
-                            RowStatus::Failed => "Retry",
-                            RowStatus::Waiting => "Try now",
-                            _ => "Resume",
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.resume(id, window, cx);
-                        })),
-                )
-            })
-            .when(row.running, |this| {
-                this.child(
-                    Button::new(("cancel", id))
-                        .small()
-                        .ghost()
-                        .icon(IconName::Close)
-                        .tooltip("Cancel")
-                        .disabled(row.cancelling)
-                        .on_click({
-                            let name = card.name();
-                            move |_, window, cx| {
-                                cx.stop_propagation();
-                                confirm_cancel(link.clone(), id, name.clone(), window, cx);
-                            }
-                        }),
-                )
-            })
-            .child(self.expand_button(id, cx));
-        v_flex()
-            .px_4()
-            .py_2()
-            .gap_1()
-            .child(line)
-            .when_some(help, |this, help| {
-                let said = SharedString::from(row.error.clone());
-                this.child(
-                    div()
-                        .id(SharedString::from(format!("failure-{id}")))
-                        .test_support()
-                        .aria_label(help.text.clone())
-                        // Under the name, past the mark.
-                        .pl(gpui_kit::rems(2.75))
-                        .pb_1()
-                        .text_sm()
-                        .child(help.text)
-                        .tooltip(move |window, cx| Tooltip::new(said.clone()).build(window, cx)),
-                )
-            })
-            .into_any_element()
-    }
-
-    /// The draft shown in full: the one worked on last, else the newest.
-    fn open_draft_id(&self) -> Option<u64> {
-        self.draft_open
-            .filter(|id| self.drafts.get(*id).is_some())
-            .or_else(|| self.drafts.list().first().map(|d| d.id))
-    }
-
-    /// Another draft than the one being set up: one line, which opens with
-    /// a click.
-    fn draft_line(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
-        let row = &card.row;
-        let id = row.id;
-        let values = card.draft.clone().unwrap_or_default();
-        let missing = crate::drafts::missing(&values);
-        let facts = match missing {
-            Some(why) => format!("→ {} · {why}", row.dest_short),
-            None => format!("→ {}", row.dest_short),
-        };
-        h_flex()
-            .px_4()
-            .py_2()
-            .gap_3()
-            .child(status_mark(row.status, cx))
-            .child(
-                div()
-                    .flex_none()
-                    .max_w(px(280.))
-                    .truncate()
-                    .text_sm()
-                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(card.name()),
-            )
-            .child(badge_el(id, "Draft".into(), row.state, Badge::Muted, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(facts),
-            )
-            .child(
-                Button::new(("draft-delete", id))
-                    .small()
-                    .ghost()
-                    .label("Delete")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.delete_draft(id, window, cx);
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("draft-start-{id}")))
-                    .small()
-                    .outline()
-                    .label(if values.local && values.move_sources {
-                        "Start move"
-                    } else {
-                        "Start"
-                    })
-                    .disabled(missing.is_some())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.start_draft(id, window, cx);
-                    })),
-            )
-            .child(
-                Button::new(SharedString::from(format!("draft-open-{id}")))
-                    .small()
-                    .ghost()
-                    .icon(IconName::ChevronDown)
-                    .tooltip("Set up")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.bind_draft(id, window, cx);
-                    })),
-            )
-            .into_any_element()
-    }
-
     /// Copy again what job `id` copied, to a folder picked now.
     pub fn change_target(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.copy_again(id, window, cx);
@@ -1409,9 +434,9 @@ impl JobsView {
         }
     }
 
-    /// A draft, set up in its card: Source and Target tiles, then the
+    /// A draft, set up in the pane: Source and Target tiles, then the
     /// options. What the agent or the last Start found wrong shows below.
-    fn draft_body(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
+    pub(super) fn draft_pane(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
         let theme = cx.theme();
         let row = &card.row;
         let id = row.id;
@@ -1431,15 +456,9 @@ impl JobsView {
         });
         let moving = values.local && values.move_sources;
         let header = h_flex()
-            .gap_3()
-            .child(status_mark(row.status, cx))
-            .child(div().flex_1().min_w_0().child(title_line(
-                row,
-                card.name(),
-                "Draft".into(),
-                Badge::Muted,
-                cx,
-            )))
+            .gap_1p5()
+            .child(super::table::mark(card, cx))
+            .child(div().flex_1().min_w_0().truncate().child(card.name()))
             .when_some(missing, |this, why| {
                 this.child(
                     div()
@@ -1486,9 +505,12 @@ impl JobsView {
             );
         let wrong = bound.then(|| self.new_copy.read(cx).problem()).flatten();
         v_flex()
-            .px_4()
-            .py_3()
-            .gap_3()
+            .id("draft-pane")
+            .size_full()
+            .overflow_y_scroll()
+            .px_2()
+            .py_1p5()
+            .gap_2()
             .child(header)
             .child(
                 h_flex()
@@ -1802,7 +824,7 @@ impl JobsView {
                             }))
                     })
                     .when(why.is_some(), |this| this.opacity(0.5))
-                    .child(device_dot(&key_color, cx))
+                    .child(device_dot(&key_color))
                     .child(
                         v_flex()
                             .min_w_0()
@@ -2054,7 +1076,7 @@ impl JobsView {
             .to_owned();
         let device_line = h_flex()
             .gap_1p5()
-            .child(device_dot(&dot, cx))
+            .child(device_dot(&dot))
             .child(div().flex_1().text_sm().truncate().child(name))
             .child(
                 Button::new(("from-other", id))
@@ -2250,14 +1272,11 @@ impl JobsView {
                     .child(
                         h_flex()
                             .gap_1p5()
-                            .child(device_dot(
-                                if target.fingerprint.is_empty() {
-                                    &target.address
-                                } else {
-                                    &target.fingerprint
-                                },
-                                cx,
-                            ))
+                            .child(device_dot(if target.fingerprint.is_empty() {
+                                &target.address
+                            } else {
+                                &target.fingerprint
+                            }))
                             .child(
                                 div()
                                     .text_base()
@@ -2606,14 +1625,14 @@ impl JobsView {
 
     /// Type the target path of draft `id`: its field shows, focused.
     fn edit_dest(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.bind_draft(id, window, cx);
+        self.open_detail(id, window, cx);
         self.editing_dest = Some(id);
         let input = self.new_copy.read(cx).input(Field::Dest).clone();
         input.update(cx, |i, cx| i.focus(window, cx));
         cx.notify();
     }
 
-    /// The options laid out on the card: Copy or Move, what to do with
+    /// The options laid out: Copy or Move, what to do with
     /// files already there, the checks and what to keep; folded to one
     /// line on request.
     fn option_chips(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
@@ -2878,44 +1897,6 @@ impl JobsView {
             .into_any_element()
     }
 
-    /// Where a job copies from and to; the destination opens in the file
-    /// manager.
-    fn path_line(&self, card: &Card, cx: &Context<'_, Self>) -> impl IntoElement {
-        let source = card
-            .job
-            .as_ref()
-            .map(source_location)
-            .unwrap_or_else(|| card.row.source.clone());
-        let open = card.row.dest.clone();
-        let full = SharedString::from(source.clone());
-        h_flex()
-            .gap_1()
-            .min_w_0()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(
-                div()
-                    .id(("card-source", card.row.id))
-                    .min_w_0()
-                    .truncate()
-                    .child(format!("{} →", crate::model::short_path(&source)))
-                    .tooltip(move |window, cx| Tooltip::new(full.clone()).build(window, cx)),
-            )
-            .child(
-                Button::new(("card-dest", card.row.id))
-                    .xsmall()
-                    .ghost()
-                    .label(card.row.dest_short.clone())
-                    .tooltip(format!("{} · click to open the folder", card.row.dest))
-                    .on_click(move |_, _, cx| {
-                        cx.stop_propagation();
-                        cx.open_with_system(std::path::Path::new(&open));
-                    }),
-            )
-    }
-
-    /// Change draft `id` with `f`; the panel, if it shows the draft,
-    /// follows.
     /// Files & Filters for draft `id` (copying files on this PC).
     pub fn open_files(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.panel_draft == Some(id) {
@@ -3063,6 +2044,7 @@ impl JobsView {
         }
     }
 
+    /// Change draft `id` with `f`; the form, if it holds the draft, follows.
     pub fn edit_draft(
         &mut self,
         id: u64,
@@ -3120,28 +2102,6 @@ impl JobsView {
         .detach();
     }
 
-    /// Hold draft `id` in the form (its fields can be typed in) without
-    /// opening the card.
-    pub fn bind_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.panel_draft == Some(id) {
-            return;
-        }
-        let Some(values) = self.drafts.get(id).map(|d| d.values.clone()) else {
-            return;
-        };
-        self.leave_draft(cx);
-        if self.detail_open {
-            self.close_detail(window, cx);
-        }
-        self.new_copy
-            .update(cx, |form, cx| form.load(values, window, cx));
-        self.panel_draft = Some(id);
-        self.draft_open = Some(id);
-        self.selected_id = Some(id);
-        self.seen_revision = None;
-        self.refresh(cx);
-    }
-
     /// Ask for a folder to copy draft `id` into.
     fn browse_draft_dest(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         let answer = cx.prompt_for_paths(PathPromptOptions {
@@ -3164,19 +2124,19 @@ impl JobsView {
         .detach();
     }
 
-    /// Start draft `id` from its card. The card gives way to the job;
-    /// if the form finds something to fix, the card says what.
+    /// Start draft `id`. It gives way to its job; if the form finds
+    /// something to fix, the pane says what.
     pub fn start_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         let values = if self.panel_draft == Some(id) {
             Some(self.new_copy.read(cx).values().clone())
         } else {
             self.drafts.get(id).map(|d| d.values.clone())
         };
-        // It would fail at once: the card says what is wrong.
+        // It would fail at once: the pane says what is wrong.
         if let Some(v) = &values
             && matches!(self.target_problem(id, v), Some(TargetProblem::Gone(_)))
         {
-            self.bind_draft(id, window, cx);
+            self.open_detail(id, window, cx);
             return;
         }
         if let Some(v) = values
@@ -3185,165 +2145,28 @@ impl JobsView {
             self.send_draft(id, v.local_sources, target, window, cx);
             return;
         }
-        if self.panel_draft != Some(id) {
-            let Some(values) = self.drafts.get(id).map(|d| d.values.clone()) else {
-                return;
-            };
-            self.leave_draft(cx);
-            self.new_copy
-                .update(cx, |form, cx| form.load(values, window, cx));
-            self.panel_draft = Some(id);
-            self.draft_open = Some(id);
-        }
-        let was_open = self.detail_open;
-        self.quiet_start = !was_open;
+        self.select(id, window, cx);
+        self.starting = Some(id);
         self.new_copy.update(cx, |form, cx| form.submit(window, cx));
-        // Refused before it reached the agent: the card says what to fix.
+        // Refused before it reached the agent.
         if !self.new_copy.read(cx).is_submitting() && self.panel_draft == Some(id) {
-            self.quiet_start = false;
+            self.starting = None;
         }
     }
-
-    /// Decide all conflicts of job `id` with `decision`: the job runs
-    /// again, and a panel showing it moves to the new job.
-    pub fn resolve_all(
-        &mut self,
-        id: u64,
-        decision: ConflictPolicy,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let answer = self.link.resolve(id, decision, Vec::new());
-        cx.spawn_in(window, async move |this, cx| {
-            let result = answer
-                .await
-                .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(new) => {
-                    if this.selected_id == Some(id) {
-                        this.selected_id = Some(new);
-                    }
-                    if this.detail_open && this.detail.read(cx).id() == Some(id) {
-                        this.open_detail(new, window, cx);
-                    }
-                }
-                Err(e) => {
-                    this.problem = Some(format!("Couldn't run job {id} again: {e}"));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
-    }
-}
-
-/// How a badge is colored.
-#[derive(Debug, Clone, Copy)]
-enum Badge {
-    Primary,
-    Warning,
-    Danger,
-    Muted,
-    /// Which way it goes: to this PC, from it, or on it.
-    Inbound,
-    Outbound,
-    Local,
-}
-
-/// A state badge; `state` is its accessible name (the state's word, when
-/// the badge says more).
-fn badge_el(
-    id: u64,
-    text: String,
-    state: &'static str,
-    badge: Badge,
-    cx: &App,
-) -> impl IntoElement {
-    badge_with_id(format!("card-state-{id}"), text, state, badge, cx)
-}
-
-/// Which way it goes, as a badge (its own id, beside the state's).
-fn dir_badge(id: u64, text: &str, name: &'static str, badge: Badge, cx: &App) -> impl IntoElement {
-    badge_with_id(format!("card-dir-{id}"), text.to_owned(), name, badge, cx)
-}
-
-fn badge_with_id(
-    element_id: String,
-    text: String,
-    state: &'static str,
-    badge: Badge,
-    cx: &App,
-) -> impl IntoElement {
-    let theme = cx.theme();
-    let sem = crate::palette::semantic(cx);
-    let tinted = |c: Hsla| (c, c.opacity(0.13));
-    let (fg, bg): (Hsla, Hsla) = match badge {
-        Badge::Primary => tinted(theme.primary),
-        Badge::Warning => tinted(sem.attention),
-        Badge::Danger => tinted(sem.failed),
-        Badge::Muted => (theme.muted_foreground, theme.muted),
-        Badge::Inbound => tinted(sem.inbound),
-        Badge::Outbound => tinted(sem.outbound),
-        Badge::Local => (theme.muted_foreground, theme.muted),
-    };
-    div()
-        .id(SharedString::from(element_id))
-        .test_support()
-        .aria_label(state)
-        .flex_none()
-        .px_2()
-        .rounded_full()
-        .text_xs()
-        .text_color(fg)
-        .bg(bg)
-        .child(text)
-}
-
-/// Which way a job goes: from another PC to this one, or on this PC.
-fn direction_badge(card: &Card, cx: &App) -> impl IntoElement {
-    let local = card.job.as_ref().is_none_or(|j| j.from == "local");
-    let (text, name, badge) = if local {
-        ("⇄ This PC", "This PC", Badge::Local)
-    } else {
-        ("↓ Inbound", "Inbound", Badge::Inbound)
-    };
-    dir_badge(card.row.id, text, name, badge, cx)
 }
 
 /// A small dot in the color of the device with `key`.
-fn device_dot(key: &str, cx: &App) -> impl IntoElement {
+fn device_dot(key: &str) -> impl IntoElement + use<> {
     div()
         .flex_none()
         .size_2()
         .rounded_full()
-        .bg(crate::palette::device(key, cx))
-}
-
-/// The card's name and its state.
-fn title_line(
-    row: &JobRow,
-    name: String,
-    state: String,
-    badge: Badge,
-    cx: &App,
-) -> impl IntoElement {
-    h_flex()
-        .gap_2()
-        .min_w_0()
-        .child(
-            div()
-                .min_w_0()
-                .truncate()
-                .text_base()
-                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                .child(name),
-        )
-        .child(badge_el(row.id, state, row.state, badge, cx))
+        .bg(crate::palette::device(key))
 }
 
 /// A path on one line that keeps its last folder, the part that tells two
 /// apart: what does not fit is left out before it.
-fn path_line(path: &str) -> impl IntoElement + use<> {
+pub(super) fn path_line(path: &str) -> impl IntoElement + use<> {
     let end = path.trim_end_matches(['/', '\\']);
     let cut = end.rfind(['/', '\\']).unwrap_or(0);
     let (head, tail) = path.split_at(cut);
@@ -3361,7 +2184,7 @@ fn path_line(path: &str) -> impl IntoElement + use<> {
 }
 
 /// When a finished card ended, at the right of its line.
-fn ended_time(card: &Card, cx: &App) -> Option<impl IntoElement + use<>> {
+pub(super) fn ended_time(card: &Card, cx: &App) -> Option<impl IntoElement + use<>> {
     let secs = i64::try_from(card.when?).ok()?;
     Some(
         div()
@@ -3400,237 +2223,11 @@ fn place_of(path: &str) -> String {
     }
 }
 
-fn muted_line(text: String, cx: &App) -> impl IntoElement {
-    div()
-        .min_w_0()
-        .truncate()
-        .text_sm()
-        .text_color(cx.theme().muted_foreground)
-        .child(text)
-}
-
-/// The files in flight: the first few by name, the rest counted.
-fn current_line(current: &[String], cx: &App) -> impl IntoElement {
-    let mut text = current
-        .iter()
-        .take(CURRENT_SHOWN)
-        .map(|p| p.rsplit('/').next().unwrap_or(p).to_owned())
-        .collect::<Vec<_>>()
-        .join("  ·  ");
-    if current.len() > CURRENT_SHOWN {
-        text.push_str(&format!("  ·  +{} more", current.len() - CURRENT_SHOWN));
-    }
-    let all = SharedString::from(current.join("\n"));
-    div()
-        .id("card-current")
-        .min_w_0()
-        .truncate()
-        .text_xs()
-        .font_family("monospace")
-        .text_color(cx.theme().muted_foreground)
-        .child(format!("▸ {text}"))
-        .tooltip(move |window, cx| Tooltip::new(all.clone()).build(window, cx))
-}
-
-/// The last minute's speed, while there is enough of it to draw.
-fn speed_graph(card: &Card, cx: &App) -> Option<AnyElement> {
-    use gpui_kit::component::chart::AreaChart;
-    let trail = card.pace.as_ref()?.trail();
-    if trail.len() < 2 {
-        return None;
-    }
-    let theme = cx.theme();
-    let points: Vec<(String, f64)> = trail
-        .iter()
-        .map(|&(t, b)| (format!("{} s", t / 1000), b as f64))
-        .collect();
-    Some(
-        div()
-            .flex_none()
-            .w(px(240.))
-            .h(px(52.))
-            .child(
-                AreaChart::new(points)
-                    .id(("card-speed", card.row.id))
-                    .x(|p: &(String, f64)| SharedString::from(p.0.clone()))
-                    .y(|p: &(String, f64)| p.1)
-                    .stroke(theme.primary)
-                    .fill(theme.primary.opacity(0.18))
-                    .linear()
-                    .x_axis(false)
-                    .grid(false)
-                    .interactive(false)
-                    .appear(false),
-            )
-            .into_any_element(),
-    )
-}
-
-/// A job's state as a mark in a tinted square: the state never rests on
-/// color alone (the badge says it too).
-fn status_mark(status: RowStatus, cx: &App) -> impl IntoElement {
-    let theme = cx.theme();
-    let sem = crate::palette::semantic(cx);
-    let icon =
-        |name: Icon, color: Hsla| Icon::new(name).small().text_color(color).into_any_element();
-    let (mark, tint) = match status {
-        RowStatus::Running | RowStatus::Cancelling => (
-            Spinner::new()
-                .small()
-                .color(theme.primary)
-                .into_any_element(),
-            theme.primary,
-        ),
-        RowStatus::Done => (icon(IconName::Check.into(), sem.done), sem.done),
-        RowStatus::NeedsDecision => (
-            icon(IconName::TriangleAlert.into(), sem.attention),
-            sem.attention,
-        ),
-        RowStatus::DoneWithErrors => (icon(IconName::CircleAlert.into(), sem.failed), sem.failed),
-        RowStatus::Failed => (icon(IconName::Close.into(), sem.failed), sem.failed),
-        RowStatus::Cancelled => (
-            icon(IconName::Ban.into(), theme.muted_foreground),
-            theme.muted_foreground,
-        ),
-        RowStatus::Interrupted => (
-            icon(IconName::CircleAlert.into(), theme.muted_foreground),
-            theme.muted_foreground,
-        ),
-        RowStatus::Draft => (
-            icon(
-                gpui_kit::assets::IconName::CircleDashed.into(),
-                theme.muted_foreground,
-            ),
-            theme.muted_foreground,
-        ),
-        RowStatus::Queued => (
-            icon(
-                gpui_kit::assets::IconName::Clock.into(),
-                theme.muted_foreground,
-            ),
-            theme.muted_foreground,
-        ),
-        RowStatus::Paused => (
-            icon(IconName::Pause.into(), theme.muted_foreground),
-            theme.muted_foreground,
-        ),
-        RowStatus::Waiting => (
-            icon(gpui_kit::assets::IconName::Clock.into(), sem.attention),
-            sem.attention,
-        ),
-    };
-    div()
-        .flex_none()
-        .size_8()
-        .rounded_md()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(tint.opacity(0.12))
-        .child(mark)
-}
-
 fn capitalized(s: &str) -> String {
     let mut c = s.chars();
     c.next()
         .map(|f| f.to_uppercase().chain(c).collect())
         .unwrap_or_default()
-}
-
-/// A card's commands on right-click: the same as its buttons and the
-/// panel offer, so none of them depends on the menu.
-fn card_menu(
-    menu: PopupMenu,
-    row: &JobRow,
-    view: WeakEntity<JobsView>,
-    link: AgentLink,
-) -> PopupMenu {
-    let id = row.id;
-    if row.status == RowStatus::Draft {
-        let (start, delete) = (view.clone(), view);
-        return menu
-            .item(PopupMenuItem::new("Start").on_click(move |_, window, cx| {
-                let _ = start.update(cx, |v, cx| v.start_draft(id, window, cx));
-            }))
-            .separator()
-            .item(
-                PopupMenuItem::new("Delete draft")
-                    .danger()
-                    .on_click(move |_, window, cx| {
-                        let _ = delete.update(cx, |v, cx| v.delete_draft(id, window, cx));
-                    }),
-            );
-    }
-    let dest = row.dest.clone();
-    let (open, again, resume) = (view.clone(), view.clone(), view);
-    let pause_link = link.clone();
-    menu.item(
-        PopupMenuItem::new("Open details").on_click(move |_, window, cx| {
-            let _ = open.update(cx, |v, cx| v.open_detail(id, window, cx));
-        }),
-    )
-    .item(
-        PopupMenuItem::new("Open target folder")
-            .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest))),
-    )
-    .item(
-        PopupMenuItem::new("Copy again…")
-            .disabled(!row.can_copy_again)
-            .on_click(move |_, window, cx| {
-                let _ = again.update(cx, |v, cx| v.copy_again(id, window, cx));
-            }),
-    )
-    .when(row.resumable, |menu| {
-        let label = if row.status == RowStatus::Failed {
-            "Retry"
-        } else {
-            "Resume"
-        };
-        menu.item(PopupMenuItem::new(label).on_click(move |_, window, cx| {
-            let _ = resume.update(cx, |v, cx| v.resume(id, window, cx));
-        }))
-    })
-    .when(row.running, |menu| {
-        menu.separator()
-            .item(
-                PopupMenuItem::new("Pause")
-                    .disabled(row.cancelling)
-                    .on_click(move |_, _, _| pause_link.pause(id)),
-            )
-            .item(
-                PopupMenuItem::new("Cancel")
-                    .danger()
-                    .disabled(row.cancelling)
-                    .on_click({
-                        let name = row.source.clone();
-                        move |_, window, cx| {
-                            confirm_cancel(link.clone(), id, name.clone(), window, cx)
-                        }
-                    }),
-            )
-    })
-}
-
-/// Ask before cancelling job `id` (`name`): what was copied stays, and
-/// running it again continues where it stopped.
-fn confirm_cancel(link: AgentLink, id: u64, name: String, window: &mut Window, cx: &mut App) {
-    use gpui_kit::component::WindowExt as _;
-    window.open_alert_dialog(cx, move |alert, _, _| {
-        let link = link.clone();
-        alert
-            .title(format!("Cancel {name}?"))
-            .description(
-                "What was copied so far stays. Resume runs it again and copies only \
-                 what is missing.",
-            )
-            .ok_text("Cancel transfer")
-            .cancel_text("Keep copying")
-            .show_cancel(true)
-            .on_ok(move |_, _, _| {
-                link.cancel(id);
-                true
-            })
-    });
 }
 
 /// The frame of a From or To tile.

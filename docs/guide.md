@@ -39,18 +39,22 @@ failed, each original whose copy was verified (and that has not changed
 since) is deleted, then the folders that left empty. Originals the job did
 not copy, such as files skipped because they were already there, stay.
 
-`gannet-gui` shows the same jobs in a window. **New transfer** adds a draft
-card with a Source and a Target tile, each either this PC or a device, and
-the `gannet copy` options laid out below them. **Files & Filters** shows the
+`gannet-gui` shows the same jobs in a window: a table with a row for each
+transfer, and below it the selected one with its speed so far, its files and
+its log. The buttons above the table (**Pause**, **Resume**, **Cancel**, **Open
+folder**) are about the selected row. Escape closes the lower part; Enter, a
+double click or Ctrl+\ opens it again.
+
+**New transfer** adds a draft with a Source and a Target tile, each either this
+PC or a device, and the `gannet copy` options laid out below them. **Files & Filters** shows the
 folders as a tree to tick, and leaves files out by type, frame range, size or
 date (days on this PC's clock; `gannet copy` takes UTC), also when the target is
 a device: the other PC is then offered only the rest. Files dragged onto a tile
 go to that tile.
 `gannet-gui --api PATH` talks to an agent on another pipe or socket. Recent senders are offered as shortcuts
 (kept in `%LOCALAPPDATA%\gannet\gui\recent-peers.txt`, or
-`~/.local/state/gannet/gui/` elsewhere). The window's place and size and
-the light or dark choice (Settings → Appearance; default: same as the
-system) are kept in `prefs.txt` in the same folder.
+`~/.local/state/gannet/gui/` elsewhere). The window's place and size
+are kept in `prefs.txt` in the same folder.
 
 ## Settings and who may use the agent
 
@@ -109,8 +113,8 @@ it shares, the PCs nearby, and a
 address (`visible = false` in settings.toml). Both apply at once, as does a
 changed listen address; copies already running carry on. Each PC nearby
 has **Send…** (files or a folder), and files dropped onto a PC are sent
-to it. What other PCs send waits in the **Transfers** tab as a card with **Accept**,
-**Accept to…** and **Decline**. The same tab lists what this PC sent, with **Take back** while
+to it. What other PCs send waits in the **Transfers** tab; select it for
+**Accept**, **Accept to…** and **Decline**. The same tab lists what this PC sent, with **Take back** while
 it is not copied yet, and every copy; a received one shows the sending PC and what it
 sent.
 
