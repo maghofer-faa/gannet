@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use gannet_update::Version;
 use gpui_kit::{App, Bounds, Global, Pixels, point, px, size};
 
 /// The window's size when nothing is remembered.
@@ -51,6 +52,13 @@ pub struct Prefs {
     pub accent: crate::palette::Accent,
     /// The options new drafts start with (Save as default).
     pub defaults: Option<crate::copy_form::Defaults>,
+    /// Not to look for new versions by itself.
+    pub no_update_check: bool,
+    /// When it last found out which version is the newest (Unix seconds),
+    /// and which one that was.
+    pub update_checked: Option<(u64, Version)>,
+    /// The newer version whose notice was closed.
+    pub update_dismissed: Option<Version>,
 }
 
 impl Global for Prefs {}
@@ -98,6 +106,13 @@ impl Prefs {
                     prefs.accent = crate::palette::Accent::named(value).unwrap_or_default();
                 }
                 "defaults" => prefs.defaults = serde_json::from_str(value).ok(),
+                "check_updates" => prefs.no_update_check = value == "false",
+                "update_checked" => {
+                    prefs.update_checked = value
+                        .split_once(' ')
+                        .and_then(|(at, v)| Some((at.parse().ok()?, Version::parse(v)?)));
+                }
+                "update_dismissed" => prefs.update_dismissed = Version::parse(value),
                 _ => {}
             }
         }
@@ -131,6 +146,15 @@ impl Prefs {
             .and_then(|d| serde_json::to_string(d).ok())
         {
             text += &format!("defaults = {d}\n");
+        }
+        if self.no_update_check {
+            text += "check_updates = false\n";
+        }
+        if let Some((at, version)) = self.update_checked {
+            text += &format!("update_checked = {at} {version}\n");
+        }
+        if let Some(version) = self.update_dismissed {
+            text += &format!("update_dismissed = {version}\n");
         }
         text
     }
@@ -210,6 +234,9 @@ mod tests {
                 exclude: "*.tmp".into(),
                 ..Default::default()
             }),
+            no_update_check: true,
+            update_checked: Version::parse("0.4.0").map(|v| (1_797_000_000, v)),
+            update_dismissed: Version::parse("0.4.0"),
         };
         assert_eq!(Prefs::parse(&prefs.text()), prefs);
         let console = Prefs {

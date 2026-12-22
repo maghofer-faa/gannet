@@ -43,6 +43,10 @@ Get it from the [releases page](https://github.com/maghofer-faa/gannet/releases)
 The builds are not signed, so Windows and macOS may warn the first time you
 open them. `SHA256SUMS.txt` on each release lists the checksums.
 
+Once a day, the window asks GitHub which release is the newest, and says so if it
+is newer than yours. It sends nothing about you or your files, stays quiet when
+the PC is offline, and can be switched off in **Settings**.
+
 ## Use
 
 **In the window:** make a new transfer, choose a source and a target, and start

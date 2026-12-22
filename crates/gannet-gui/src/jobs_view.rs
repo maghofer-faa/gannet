@@ -46,6 +46,7 @@ use crate::prefs::{self, Prefs, WindowPlace};
 use crate::recent::{self, RecentPeers};
 use crate::remote_view::RemoteView;
 use crate::settings_view::{self, SettingsPanel};
+use crate::updates::{Finder, Updates};
 use gannet_api::v1::JobStatus;
 
 /// How often the window looks for news from the agent link: at most about
@@ -194,6 +195,7 @@ pub struct JobsView {
     new_copy: Entity<NewCopyForm>,
     detail: Entity<JobDetail>,
     settings: Entity<SettingsPanel>,
+    updates: Entity<Updates>,
     remote: Entity<RemoteView>,
     tab: WindowTab,
     connection: Connection,
@@ -303,7 +305,8 @@ impl JobsView {
         let drafts_path = recent.path().map(|p| p.with_file_name("drafts.json"));
         let new_copy = cx.new(|cx| NewCopyForm::new(link.clone(), recent, window, cx));
         let detail = cx.new(|_| JobDetail::new(link.clone()));
-        let settings = cx.new(|cx| SettingsPanel::new(link.clone(), window, cx));
+        let updates = cx.new(|_| Updates::new());
+        let settings = cx.new(|cx| SettingsPanel::new(link.clone(), updates.clone(), window, cx));
         let remote = cx.new(|cx| RemoteView::new(link.clone(), window, cx));
         bind_keys(cx);
         let refresh = cx.spawn_in(window, async move |this, cx| {
@@ -460,6 +463,7 @@ impl JobsView {
             new_copy,
             detail,
             settings,
+            updates,
             remote,
             tab: WindowTab::Local,
             connection: Connection::Connecting,
@@ -1411,6 +1415,11 @@ impl JobsView {
         self.updater = Some(updater);
     }
 
+    /// Look for new versions of gannet with `finder`, now and then.
+    pub fn look_for_updates(&mut self, finder: Finder, cx: &mut Context<'_, Self>) {
+        self.updates.update(cx, |u, cx| u.start(finder, cx));
+    }
+
     /// Whether the agent is known, and not older than this window.
     pub fn agent_is_current(&self) -> bool {
         self.info.is_some() && self.old_agent.is_none()
@@ -2315,6 +2324,7 @@ impl Render for JobsView {
                 1,
             )])))
             .child(self.render_header(window, cx))
+            .child(self.updates.clone())
             .child(
                 h_flex().flex_1().min_h_0().items_stretch().child(
                     v_flex()

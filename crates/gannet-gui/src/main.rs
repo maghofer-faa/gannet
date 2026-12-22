@@ -10,6 +10,7 @@ use gannet_gui::agent_link::AgentLink;
 use gannet_gui::agent_update::AgentUpdater;
 use gannet_gui::jobs_view::{AgentStarter, JobsView};
 use gannet_gui::prefs::{self, DEFAULT_SIZE, MIN_SIZE, Prefs};
+use gannet_gui::updates;
 use gpui_kit::{
     AppContext as _, Bounds, TaskExt as _, TitlebarOptions, WindowBounds, WindowOptions, px, size,
 };
@@ -90,6 +91,7 @@ fn main() {
                     if let Some(updater) = updater {
                         view.set_agent_updater(updater);
                     }
+                    view.look_for_updates(updates::published(), cx);
                     view
                 })
             })

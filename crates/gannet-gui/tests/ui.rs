@@ -3153,3 +3153,86 @@ async fn an_older_agent_started_elsewhere_is_left_alone(cx: &mut TestAppContext)
     settle(cx);
     assert!(shown(cx, handle, "old-agent"));
 }
+
+/// A newer version is announced until its notice is closed; Settings looks
+/// at once, says what came of it, and switches the daily look off.
+#[gpui_kit::test]
+async fn a_newer_version_is_announced_quietly(cx: &mut TestAppContext) {
+    use gannet_gui::prefs;
+    use gannet_update::{Release, Version};
+    type Answer = Result<Release, String>;
+    let newest = |v: &str| -> Answer {
+        Ok(Release {
+            version: Version::parse(v).unwrap(),
+        })
+    };
+    let (handle, view, _agent) = open(cx, "updates", RecentPeers::load(None)).await;
+    let answer = Arc::new(Mutex::new(Answer::Err(
+        "github.com can't be reached".into(),
+    )));
+    let looks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = || looks.load(std::sync::atomic::Ordering::Relaxed);
+    cx.update(|cx| {
+        view.update(cx, |v, cx| {
+            let (answer, looks) = (answer.clone(), looks.clone());
+            let finder = Arc::new(move || {
+                looks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                answer.lock().unwrap().clone()
+            });
+            v.look_for_updates(finder, cx);
+        });
+    });
+    // Offline: nothing is said, and it is tried again later.
+    wait_until(cx, "the first look", |_| count() == 1);
+    settle(cx);
+    assert!(!shown(cx, handle, "update-notice"));
+    *answer.lock().unwrap() = newest("99.0.0");
+    cx.executor().advance_clock(Duration::from_secs(31 * 60));
+    wait_until(cx, "the notice", |cx| shown(cx, handle, "update-notice"));
+    let label = label_of(cx, handle, "update-notice");
+    assert!(label.starts_with("gannet 99.0.0 is available"), "{label}");
+
+    // Known for today.
+    cx.executor().advance_clock(Duration::from_secs(31 * 60));
+    settle(cx);
+    assert_eq!(count(), 2);
+
+    // Closed, it stays away; another version is announced again.
+    click(cx, handle, "update-dismiss");
+    assert!(!shown(cx, handle, "update-notice"));
+    click(cx, handle, "settings");
+    wait_until(cx, "the settings", |cx| {
+        shown(cx, handle, "settings-check-now")
+    });
+    let state = |cx: &mut TestAppContext| label_of(cx, handle, "settings-update-state");
+    assert!(state(cx).starts_with("gannet 99.0.0 is available"));
+    *answer.lock().unwrap() = newest("99.1.0");
+    click(cx, handle, "settings-check-now");
+    wait_until(cx, "the next version", |cx| {
+        shown(cx, handle, "update-notice") && state(cx).starts_with("gannet 99.1.0")
+    });
+
+    // Asked for, a failure is shown.
+    *answer.lock().unwrap() = Err("github.com can't be reached".into());
+    click(cx, handle, "settings-check-now");
+    wait_until(cx, "the failure", |cx| {
+        state(cx) == "Couldn't look for a new version: github.com can't be reached."
+    });
+
+    // Up to date.
+    *answer.lock().unwrap() = newest(env!("CARGO_PKG_VERSION"));
+    click(cx, handle, "settings-check-now");
+    wait_until(cx, "up to date", |cx| {
+        state(cx).contains("is the newest version. Checked today")
+    });
+    assert!(!shown(cx, handle, "update-notice"));
+
+    // Switched off, it no longer looks by itself.
+    let looked = count();
+    click(cx, handle, "settings-check-updates");
+    cx.update(|cx| prefs::update(cx, |p| p.update_checked = None));
+    assert!(cx.read(|cx| prefs::current(cx).no_update_check));
+    cx.executor().advance_clock(Duration::from_secs(31 * 60));
+    settle(cx);
+    assert_eq!(count(), looked);
+}
