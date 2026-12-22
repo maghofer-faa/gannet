@@ -15,6 +15,9 @@ pub mod meta;
 #[cfg(unix)]
 pub mod process;
 #[cfg(windows)]
+#[path = "process_windows.rs"]
+pub mod process;
+#[cfg(windows)]
 pub mod service;
 
 pub use aligned::{ALIGN, AlignedBuf};
