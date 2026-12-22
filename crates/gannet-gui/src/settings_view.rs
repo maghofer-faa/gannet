@@ -1,9 +1,9 @@
-//! The Settings sheet: what new transfers start with,
+//! The Settings sheet: what new transfers start with, the accent color,
 //! where this PC listens (advanced), who may use the agent, and how the
 //! agent runs. This PC's name, exports and received files live in Devices &
 //! Exports.
 //!
-//! Transfer defaults apply at once and are kept on this PC.
+//! Transfer defaults and the accent apply at once and are kept on this PC.
 //! The rest is the agent's settings file: the sheet reads it each time it
 //! opens and sends all of it with Save (what it does not show, as read).
 //! The agent checks it; a refused value shows its message under its own
@@ -31,6 +31,7 @@ use gpui_kit::{
 };
 
 use crate::agent_link::AgentLink;
+use crate::palette::Accent;
 use crate::prefs;
 use crate::settings_model::{SaveError, SettingsValues, restart_note, sentence, service_facts};
 
@@ -495,6 +496,7 @@ impl Render for SettingsPanel {
             .gap_5()
             // Applies at once, and is what people come here for most.
             .child(render_defaults(cx))
+            .child(render_accent(cx))
             .child(self.render_network(cx))
             .child(self.render_users(cx))
             .child(self.render_agent(cx))
@@ -617,6 +619,44 @@ fn render_defaults(cx: &Context<'_, SettingsPanel>) -> AnyElement {
                     .label("Reset to gannet's defaults")
                     .on_click(|_, _, cx| prefs::update(cx, |p| p.defaults = None)),
             ),
+        )
+        .into_any_element()
+}
+
+/// The accent color. Applies at once and is kept on this PC, like the
+/// defaults above it.
+fn render_accent(cx: &Context<'_, SettingsPanel>) -> AnyElement {
+    let now = prefs::current(cx).accent;
+    v_flex()
+        .gap_2()
+        .child(section_title(
+            "Accent color",
+            "For the selection, the main buttons and progress. Green, amber and red keep \
+             their meaning.",
+            cx,
+        ))
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_x_4()
+                .gap_y_1()
+                .children(Accent::ALL.map(|accent| {
+                    h_flex()
+                        .gap_1p5()
+                        .child(
+                            Radio::new(SharedString::from(format!(
+                                "settings-accent-{}",
+                                accent.name()
+                            )))
+                            .label(accent.label())
+                            .checked(accent == now)
+                            .on_click(move |_, window, cx| {
+                                prefs::update(cx, |p| p.accent = accent);
+                                crate::palette::apply(window, cx);
+                            }),
+                        )
+                        .child(div().size_3().flex_none().bg(accent.swatch()))
+                })),
         )
         .into_any_element()
 }

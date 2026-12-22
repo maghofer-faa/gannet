@@ -47,6 +47,8 @@ pub struct Prefs {
     /// Clear finished was pressed at this time (Unix seconds): finished
     /// copies that ended before it are left out of the list.
     pub cleared_before: Option<u64>,
+    /// The accent color chosen in Settings.
+    pub accent: crate::palette::Accent,
     /// The options new drafts start with (Save as default).
     pub defaults: Option<crate::copy_form::Defaults>,
 }
@@ -92,6 +94,9 @@ impl Prefs {
                 "maximized" => prefs.maximized = value == "true",
                 "agent_service" => prefs.agent_service = Some(value.to_owned()),
                 "cleared_before" => prefs.cleared_before = value.parse().ok(),
+                "accent" => {
+                    prefs.accent = crate::palette::Accent::named(value).unwrap_or_default();
+                }
                 "defaults" => prefs.defaults = serde_json::from_str(value).ok(),
                 _ => {}
             }
@@ -116,6 +121,9 @@ impl Prefs {
         }
         if let Some(at) = self.cleared_before {
             text += &format!("cleared_before = {at}\n");
+        }
+        if self.accent != Default::default() {
+            text += &format!("accent = {}\n", self.accent.name());
         }
         if let Some(d) = self
             .defaults
@@ -196,6 +204,7 @@ mod tests {
             maximized: true,
             agent_service: Some("gannet-agent".into()),
             cleared_before: Some(1_797_000_000),
+            accent: crate::palette::Accent::Violet,
             defaults: Some(crate::copy_form::Defaults {
                 verify: true,
                 exclude: "*.tmp".into(),
@@ -208,7 +217,7 @@ mod tests {
             ..Prefs::default()
         };
         assert_eq!(Prefs::parse(&console.text()), console);
-        let odd = Prefs::parse("theme = light\nwindow = 1 2 x 4\nzoom = 2\n");
+        let odd = Prefs::parse("theme = light\naccent = red\nwindow = 1 2 x 4\nzoom = 2\n");
         assert_eq!(odd, Prefs::default());
         let dir = std::env::temp_dir().join(format!("gannet-prefs-{}", std::process::id()));
         let path = dir.join("gui").join("prefs.txt");

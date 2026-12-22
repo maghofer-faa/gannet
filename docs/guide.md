@@ -88,7 +88,9 @@ a name that does not resolve stops the agent with an error. A refused
 client says that this account is not allowed to use the agent and to ask an
 administrator to add it to `allowed_users`.
 
-In the window, **Settings** edits the same file through the agent: the listen
+In the window, **Settings** also holds what new transfers start with and the window's accent
+color; both apply at once and stay on this PC. The rest of it edits the same
+file through the agent: the listen
 address (empty: receive only) and `allowed_users`. It also shows how the agent runs (service or console,
 account, state folder, settings file, log). Save asks the agent to check and
 save everything; a refused value shows its reason under its field, and a
