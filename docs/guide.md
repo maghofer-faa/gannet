@@ -163,6 +163,13 @@ agent continues them by itself at its next start. A copy submitted with
 `gannet copy --no-auto-resume` (or with "Continue by itself if the agent
 restarts" unticked in the GUI) is left for you to run again.
 
+The Windows installer and uninstaller stop the installed agent too, but ask
+first while it copies in either direction, another PC is connected, or an
+offer or a request to pair waits for an answer. The installer can also wait
+and go on by itself once nothing would be interrupted. Run silently
+(`/SILENT` or `/VERYSILENT`), they change nothing in that case and end with
+exit code 7 (the uninstaller: 1); with `/STOPCOPIES` they go ahead.
+
 ### Windows
 
 From an administrator prompt:

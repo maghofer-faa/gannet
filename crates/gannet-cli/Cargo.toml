@@ -18,6 +18,10 @@ gannet-api.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 tokio-stream = "0.1.19"
 
+[target.'cfg(windows)'.dependencies]
+# Whether the agent can be stopped (the installer asks).
+gannet-sys.workspace = true
+
 [lib]
 path = "src/lib.rs"
 

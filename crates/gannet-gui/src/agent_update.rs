@@ -9,9 +9,9 @@
 
 use std::sync::Arc;
 
-use gannet_api::v1::{DropState, OfferState, PairingState};
+use gannet_api::busy::{self, Busy};
 
-use crate::model::{Snapshot, is_running};
+use crate::model::Snapshot;
 
 /// This window's version, which is also that of the agent beside it.
 pub const WINDOW_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -47,24 +47,18 @@ pub fn is_older(agent: &str, window: &str) -> bool {
 /// What replacing the agent now would cut off or lose, as the end of "It is
 /// updated by itself once …"; `None` when nothing is.
 pub fn waits_for(s: &Snapshot) -> Option<&'static str> {
-    // A copy that waits for the other PC to come back is tried again only by
-    // the agent that lost it.
-    let copying = |j: &gannet_api::v1::JobStatus| is_running(j) || j.retry_in_ms > 0;
-    if s.jobs.values().any(copying) || s.outbound.iter().any(|o| !o.ended) {
-        return Some("the running copies are done");
-    }
-    // Offers and pairings that wait are only in the agent's memory.
-    let mut offers = s.drops.iter().flat_map(|d| &d.offers);
-    if offers.any(|o| o.state == OfferState::OfferWaiting as i32) {
-        return Some("the waiting offers are answered");
-    }
-    let mut pairings = s.pairings.iter().flat_map(|p| &p.pairings);
-    if pairings.any(|p| p.state == PairingState::PairingWaiting as i32) {
-        return Some("the request to pair is answered");
-    }
-    let mut sent = s.drops.iter().flat_map(|d| &d.sent);
-    sent.any(|d| d.state == DropState::DropPreparing as i32)
-        .then_some("what you send is ready")
+    let busy = busy::busy(
+        s.jobs.values(),
+        &s.outbound,
+        s.drops.as_ref(),
+        s.pairings.as_ref(),
+    )?;
+    Some(match busy {
+        Busy::Copying => "the running copies are done",
+        Busy::OfferWaits => "the waiting offers are answered",
+        Busy::PairingWaits => "the request to pair is answered",
+        Busy::Preparing => "what you send is ready",
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -295,7 +289,7 @@ mod appimage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gannet_api::v1::{DropList, IncomingOffer, JobState, JobStatus, Outbound};
+    use gannet_api::v1::{DropList, IncomingOffer, JobState, JobStatus, OfferState, Outbound};
 
     #[test]
     fn versions_compare_by_number() {

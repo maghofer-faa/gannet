@@ -2,6 +2,9 @@
 //! It never performs file or network I/O itself; the agent does the copying.
 #![forbid(unsafe_code)]
 
+#[cfg(windows)]
+mod agent_busy;
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -155,6 +158,14 @@ enum Cmd {
         /// Start the new run and return its job ID without waiting.
         #[arg(long)]
         detach: bool,
+    },
+    /// Say what stopping an agent now would interrupt (the Windows installer
+    /// asks before it replaces the agent). Exit code 0: nothing.
+    #[cfg(windows)]
+    #[command(hide = true)]
+    AgentBusy {
+        /// The agent's program file. One that runs from elsewhere is ignored.
+        agent: PathBuf,
     },
 }
 
@@ -987,6 +998,17 @@ fn format_devices(list: &DeviceList) -> String {
 
 async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     let endpoint = cli.api.map_or_else(Endpoint::default_for_user, Endpoint);
+    // This one also has an answer when no agent runs.
+    #[cfg(windows)]
+    if let Cmd::AgentBusy { agent } = &cli.cmd {
+        return Ok(match agent_busy::reason(agent, &endpoint).await? {
+            Some(why) => {
+                println!("{why}");
+                ExitCode::from(agent_busy::BUSY)
+            }
+            None => ExitCode::SUCCESS,
+        });
+    }
     let mut client = match gannet_api::connect(&endpoint).await {
         Ok(c) => c,
         Err(e) if gannet_api::is_access_denied(&e) => anyhow::bail!(gannet_api::ACCESS_DENIED),
@@ -998,6 +1020,8 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
     };
 
     match cli.cmd {
+        #[cfg(windows)]
+        Cmd::AgentBusy { .. } => unreachable!("answered above"),
         Cmd::Copy { args, detach } => {
             let spec = args.spec()?;
             let mut ids = Vec::new();

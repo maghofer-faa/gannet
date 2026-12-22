@@ -7,6 +7,11 @@
 ; an optional desktop icon, `gannet` on PATH, and the agent started at
 ; logon so copies continue after a restart. The window starts the agent
 ; too when none runs.
+;
+; An update or an uninstall stops the agent. While that would interrupt a
+; copy (or something else, see `gannet agent-busy`), an update offers to wait
+; and an uninstall asks first. A silent one changes nothing and ends with an
+; exit code other than 0 (an update: 7), unless it is given /STOPCOPIES.
 
 #ifndef Version
   #define Version "0.0.0"
@@ -21,6 +26,9 @@
 #ifndef OutDir
   #define OutDir "..\..\dist"
 #endif
+
+; What `gannet agent-busy` ends with when the agent should not be stopped.
+#define BusyCode 3
 
 [Setup]
 AppId={{6C3E7B0A-4F1D-4B8E-9A52-2D7C1E9F0B31}
@@ -53,9 +61,10 @@ Name: "addpath"; Description: "Add the gannet command to PATH"
 Name: "desktopicon"; Description: "Create a desktop icon"; Flags: unchecked
 
 [Files]
+; First, as an update unpacks it early to ask whether the agent is busy.
+Source: "{#BinDir}\gannet.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\gannet-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\gannet-agent.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#BinDir}\gannet.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
@@ -128,17 +137,153 @@ var
 begin
   Agent := ExpandConstant('{app}\gannet-agent.exe');
   if not FileExists(Agent) then Exit;
+  // Inside single quotes, PowerShell takes two for one.
+  StringChangeEx(Agent, #39, #39#39, True);
   Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
     '-NoProfile -NonInteractive -Command "Get-Process gannet-agent -ErrorAction SilentlyContinue | ' +
     'Where-Object { $_.Path -eq ''' + Agent + ''' } | Stop-Process -Force"',
     '', SW_HIDE, ewWaitUntilTerminated, Code);
 end;
 
-// An update replaces the running agent.
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+function StopCopiesGiven: Boolean;
+var
+  I: Integer;
 begin
-  StopInstalledAgent;
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/STOPCOPIES') = 0 then Result := True;
+end;
+
+// What stopping the agent installed in {app} would interrupt now, as a
+// sentence; empty when nothing. Gannet is the gannet.exe to ask with.
+function BusyWith(Gannet: String): String;
+var
+  Code: Integer;
+  Agent: String;
+  Output: TExecOutput;
+begin
   Result := '';
+  Agent := ExpandConstant('{app}\gannet-agent.exe');
+  if not FileExists(Agent) then Exit;
+  Result := 'Setup can''t tell whether gannet is copying.';
+  try
+    if not ExecAndCaptureOutput(Gannet, 'agent-busy "' + Agent + '"', '', SW_HIDE,
+      ewWaitUntilTerminated, Code, Output) then
+      Log('Cannot run gannet agent-busy: ' + SysErrorMessage(Code))
+    else if Code = 0 then
+      Result := ''
+    else if (Code = {#BusyCode}) and (GetArrayLength(Output.StdOut) > 0) then
+      Result := Output.StdOut[0]
+    else
+      Log(Format('gannet agent-busy ended with exit code %d', [Code]));
+  except
+    Log('Cannot run gannet agent-busy: ' + GetExceptionMessage);
+  end;
+end;
+
+var
+  Waiting, StopWaiting: Boolean;
+
+// While Setup waits, Cancel ends the waiting and not Setup.
+procedure CancelButtonClick(CurPageID: Integer; var Cancel, Confirm: Boolean);
+begin
+  if Waiting then
+  begin
+    StopWaiting := True;
+    Cancel := False;
+    Confirm := False;
+  end;
+end;
+
+// Wait until the agent can be stopped, or until Cancel. Returns what it is
+// still busy with.
+function WaitForAgent(Gannet, Why: String): String;
+var
+  Page: TOutputMarqueeProgressWizardPage;
+  I: Integer;
+begin
+  Result := Why;
+  Page := CreateOutputMarqueeProgressPage('Waiting for gannet',
+    'The update goes on by itself as soon as nothing would be interrupted.');
+  StopWaiting := False;
+  Waiting := True;
+  Page.Show;
+  try
+    WizardForm.CancelButton.Visible := True;
+    WizardForm.CancelButton.Enabled := True;
+    while (Result <> '') and not StopWaiting do
+    begin
+      Page.SetText(Result, 'Cancel stops waiting; you can then still choose what to do.');
+      for I := 1 to 40 do
+        if not StopWaiting then
+        begin
+          Page.Animate;
+          Sleep(50);
+        end;
+      if not StopWaiting then Result := BusyWith(Gannet);
+    end;
+  finally
+    Waiting := False;
+    Page.Hide;
+  end;
+end;
+
+// An update replaces the running agent, but interrupts a copy only when
+// told to. A text returned here is shown, and Setup changes nothing.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Gannet, Why: String;
+begin
+  Result := '';
+  if not StopCopiesGiven and FileExists(ExpandConstant('{app}\gannet-agent.exe')) then
+  begin
+    ExtractTemporaryFile('gannet.exe');
+    Gannet := ExpandConstant('{tmp}\gannet.exe');
+    Why := BusyWith(Gannet);
+    while Why <> '' do
+    begin
+      Log('Not stopping the agent: ' + Why);
+      if WizardSilent then
+      begin
+        Result := Why + ' Nothing was changed. Run Setup again later, or with /STOPCOPIES to update anyway.';
+        Exit;
+      end;
+      case SuppressibleTaskDialogMsgBox('Update gannet now?',
+        Why + #13#10#13#10 +
+        'Updating now interrupts this. Copies to this PC go on when gannet runs again. ' +
+        'Another PC that copies from this one may have to start its copy again, and ' +
+        'an offer or a request to pair that waits for an answer is lost.',
+        mbConfirmation, MB_YESNOCANCEL, ['Wait'#13#10'Update as soon as nothing would be interrupted',
+        'Update now'#13#10'Interrupt what gannet is doing'], 0, IDCANCEL) of
+        IDYES: Why := WaitForAgent(Gannet, Why);
+        IDNO: Why := '';
+      else
+        begin
+          Result := Why + ' Nothing was changed. Go back to try again, or run Setup again later.';
+          Exit;
+        end;
+      end;
+    end;
+  end;
+  StopInstalledAgent;
+end;
+
+// Without the agent, nothing continues the copies: ask first.
+function InitializeUninstall: Boolean;
+var
+  Why: String;
+begin
+  Result := True;
+  if StopCopiesGiven then Exit;
+  Why := BusyWith(ExpandConstant('{app}\gannet.exe'));
+  if Why = '' then Exit;
+  Log('Not stopping the agent: ' + Why);
+  Result := not UninstallSilent;
+  if Result then
+    Result := SuppressibleTaskDialogMsgBox('Uninstall gannet now?',
+      Why + #13#10#13#10 +
+      'Uninstalling now interrupts this, and what is not copied yet stays uncopied.',
+      mbConfirmation, MB_OKCANCEL, ['Uninstall now'#13#10'Interrupt what gannet is doing'], 0, IDCANCEL) = IDOK;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
