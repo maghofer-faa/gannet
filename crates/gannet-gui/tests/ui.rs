@@ -53,6 +53,8 @@ struct FakeAgent {
     previews: Arc<Mutex<Vec<gannet_api::v1::PreviewRequest>>>,
     /// An agent from before drops had filters.
     old: Arc<std::sync::atomic::AtomicBool>,
+    /// A fresh install: no job, offer or sent item yet.
+    fresh: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// What the fake agent says about a second export.
@@ -62,9 +64,16 @@ const NO_SUCH_ACCOUNT: &str = "allowed_users[1]: no such account";
 const LISTEN_LATER: &str = "Listening on 0.0.0.0:7701 starts after a restart (now none).";
 
 impl FakeAgent {
+    fn is_fresh(&self) -> bool {
+        self.fresh.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// One offer from "Edit bay" until it is answered, and one folder sent
     /// to "Scanner room" until it is taken back.
     fn drops(&self) -> gannet_api::v1::DropList {
+        if self.is_fresh() {
+            return Default::default();
+        }
         use gannet_api::v1::{DropState, IncomingOffer, OfferState, SentDrop};
         let answered = !self.answered.lock().unwrap().is_empty();
         let unsent = !self.unsent.lock().unwrap().is_empty();
@@ -216,7 +225,11 @@ impl Agent for FakeAgent {
         _: Request<ListJobsRequest>,
     ) -> Result<Response<ListJobsResponse>, Status> {
         Ok(Response::new(ListJobsResponse {
-            jobs: vec![self.job(), self.done_job()],
+            jobs: if self.is_fresh() {
+                Vec::new()
+            } else {
+                vec![self.job(), self.done_job()]
+            },
         }))
     }
 
@@ -472,6 +485,9 @@ impl Agent for FakeAgent {
         _: Request<gannet_api::v1::ListOutboundRequest>,
     ) -> Result<Response<gannet_api::v1::OutboundList>, Status> {
         let stopped = !self.stops.lock().unwrap().is_empty();
+        if self.is_fresh() {
+            return Ok(Response::new(Default::default()));
+        }
         Ok(Response::new(gannet_api::v1::OutboundList {
             outbound: vec![gannet_api::v1::Outbound {
                 id: 9,
@@ -822,8 +838,17 @@ async fn open(
     tag: &str,
     recent: RecentPeers,
 ) -> (AnyWindowHandle, Entity<JobsView>, FakeAgent) {
+    open_on(cx, tag, recent, FakeAgent::default()).await
+}
+
+/// [`open`] on this fake agent.
+async fn open_on(
+    cx: &mut TestAppContext,
+    tag: &str,
+    recent: RecentPeers,
+    agent: FakeAgent,
+) -> (AnyWindowHandle, Entity<JobsView>, FakeAgent) {
     let endpoint = test_endpoint(tag);
-    let agent = FakeAgent::default();
     serve(endpoint.clone(), agent.clone());
     // The link runs on its own thread and wakes the window's tasks from
     // there: real concurrency the test scheduler must allow.
@@ -1714,7 +1739,7 @@ async fn escape_closes_the_detail_and_the_row_menu_copies_again(cx: &mut TestApp
     settle(cx);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(window.find_by_label("Open destination folder").visible());
+        assert!(window.find_by_label("Open target folder").visible());
         let item = window.find_by_label("Copy again…").bounds().center();
         window.pointer_down(item, MouseButton::Left, cx);
         window.pointer_up(item, MouseButton::Left, cx);
@@ -1931,7 +1956,7 @@ async fn the_filter_strip_counts_and_filters_the_jobs(cx: &mut TestAppContext) {
             window.try_find_by_label("Cancel").is_none(),
             "the running copy is filtered out"
         );
-        assert!(window.find_by_label("Overwrite").visible());
+        assert!(window.find_by_label("Replace").visible());
     })
     .unwrap();
 }
@@ -1988,11 +2013,7 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
     assert!(shown(cx, handle, "draft-missing"), "says what is missing");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert!(
-            window
-                .find_by_label("Draft · needs a destination")
-                .visible()
-        );
+        assert!(window.find_by_label("Draft · needs a target").visible());
     })
     .unwrap();
     // Its card is its whole setup: there is nothing to open.
@@ -2105,7 +2126,7 @@ async fn cards_are_selected_decided_and_started_in_place(cx: &mut TestAppContext
     // Overwrite on the card decides all of job 5's conflicts.
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        let at = window.find_by_label("Overwrite").bounds().center();
+        let at = window.find_by_label("Replace").bounds().center();
         window.pointer_down(at, MouseButton::Left, cx);
         window.pointer_up(at, MouseButton::Left, cx);
     })
@@ -2452,14 +2473,24 @@ async fn the_title_bar_fits_the_smallest_window(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn the_undo_notice_goes_by_itself(cx: &mut TestAppContext) {
     let (handle, view, _agent) = open(cx, "undodelete", RecentPeers::default()).await;
-    click(cx, handle, "new-copy");
-    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click(("draft-delete", draft), cx);
-    })
-    .unwrap();
-    settle(cx);
+    let new_then_delete = |cx: &mut TestAppContext, target: &'static str| {
+        click(cx, handle, "new-copy");
+        let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.edit_draft(draft, window, cx, |d| d.set(Field::Dest, target));
+            });
+            window.render_frame(cx);
+            window.click(("draft-delete", draft), cx);
+        })
+        .unwrap();
+        settle(cx);
+        cx.read(|cx| assert!(view.read(cx).drafts().is_empty()));
+    };
+    // Nothing was set: nothing to bring back.
+    new_then_delete(cx, "");
+    assert!(!shown(cx, handle, "undo-delete"));
+    new_then_delete(cx, "/out");
     assert!(shown(cx, handle, "undo-delete"));
     for _ in 0..70 {
         cx.executor().advance_clock(Duration::from_millis(100));
@@ -2468,4 +2499,99 @@ async fn the_undo_notice_goes_by_itself(cx: &mut TestAppContext) {
             .unwrap();
     }
     assert!(!shown(cx, handle, "undo-delete"));
+}
+
+/// A first run offers three ways to start; each is a new transfer with the
+/// right side already set to a device, and sending offers to make this PC
+/// visible right there.
+#[gpui_kit::test]
+async fn the_first_screen_starts_a_transfer_of_each_kind(cx: &mut TestAppContext) {
+    let agent = FakeAgent::default();
+    agent
+        .fresh
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let (handle, view, _agent) = open_on(cx, "firstrun", RecentPeers::load(None), agent).await;
+    settle(cx);
+    for (choice, local, banner) in [
+        ("start-copy", true, false),
+        ("start-send", true, true),
+        ("start-get", false, false),
+    ] {
+        click(cx, handle, choice);
+        settle(cx);
+        assert!(!shown(cx, handle, choice), "{choice}: the card replaces it");
+        let id = cx.read(|cx| {
+            let drafts = view.read(cx).drafts();
+            assert_eq!(drafts.len(), 1, "{choice}");
+            assert_eq!(drafts[0].values.local, local, "{choice}");
+            drafts[0].id
+        });
+        assert_eq!(shown(cx, handle, "reach-banner"), banner, "{choice}");
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| v.delete_draft(id, window, cx));
+        })
+        .unwrap();
+        settle(cx);
+        assert!(shown(cx, handle, choice), "{choice}: back without a card");
+    }
+}
+
+/// Each device in Devices & Exports starts a transfer to it or from it, and
+/// the address field shows only once asked for.
+#[gpui_kit::test]
+async fn a_device_row_sends_and_copies_from(cx: &mut TestAppContext) {
+    use gannet_gui::jobs_view::WindowTab;
+    let (handle, view, _agent) = open(cx, "devicerow", RecentPeers::load(None)).await;
+    let remote = cx.read(|cx| view.read(cx).remote_view().clone());
+    wait_until(cx, "the nearby list", |cx| {
+        cx.read(|cx| !remote.read(cx).rows().is_empty())
+    });
+    let row = cx.read(|cx| remote.read(cx).rows()[0].clone());
+    let to_devices = |cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let at = window
+                .find_by_label("Devices & Exports (1)")
+                .bounds()
+                .center();
+            window.pointer_down(at, MouseButton::Left, cx);
+            window.pointer_up(at, MouseButton::Left, cx);
+        })
+        .unwrap();
+        settle(cx);
+    };
+
+    to_devices(cx);
+    click(cx, handle, &format!("send-{}", row.key));
+    settle(cx);
+    let sent = cx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.tab(), WindowTab::Local);
+        v.drafts()[0].clone()
+    });
+    let to = sent.values.send_to.as_ref().unwrap();
+    assert_eq!(to.name, row.name);
+    assert_eq!(Some(&to.address), row.send_to.as_ref());
+    // This PC is still hidden: the card offers to change that.
+    assert!(shown(cx, handle, "reach-banner"));
+
+    to_devices(cx);
+    click(cx, handle, &format!("copy-from-{}", row.key));
+    settle(cx);
+    cx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.tab(), WindowTab::Local);
+        let from = v.drafts().iter().find(|d| d.id != sent.id).unwrap();
+        assert!(!from.values.local);
+        assert_eq!(from.values.get(Field::Peer), row.send_to.clone().unwrap());
+    });
+
+    to_devices(cx);
+    assert!(!shown(cx, handle, "add-address"));
+    click(cx, handle, "add-device-open");
+    settle(cx);
+    assert!(shown(cx, handle, "add-address"));
+    click(cx, handle, "add-device-cancel");
+    settle(cx);
+    assert!(!shown(cx, handle, "add-address"));
 }

@@ -262,7 +262,7 @@ impl JobsView {
                 DetailEvent::Close => this.close_detail(window, cx),
             },
         );
-        // Copy from… on a PC opens New copy on it.
+        // Send… and Copy from… on a device start a draft with it.
         let remote_events = cx.subscribe_in(
             &remote,
             window,
@@ -273,6 +273,15 @@ impl JobsView {
                     if let Some(id) = this.panel_draft {
                         this.copy_from_device(id, peer, window, cx);
                     }
+                }
+                crate::remote_view::RemoteEvent::SendTo(target) => {
+                    this.tab = WindowTab::Local;
+                    let values = FormValues {
+                        local: true,
+                        send_to: Some(target.clone()),
+                        ..FormValues::default()
+                    };
+                    this.new_draft(values, window, cx);
                 }
                 crate::remote_view::RemoteEvent::OpenSettings => {
                     settings_view::open_network(&this.settings, window, cx);
@@ -606,9 +615,12 @@ impl JobsView {
         }
     }
 
-    /// Remove draft `id` (never started). A notice offers to undo it.
+    /// Remove draft `id` (never started). A notice offers to undo it, unless
+    /// nothing had been set.
     pub fn delete_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if let Some(draft) = self.forget_draft(id, window, cx) {
+        if let Some(draft) = self.forget_draft(id, window, cx)
+            && draft.has_content()
+        {
             self.offer_undo(draft, window, cx);
         }
     }
@@ -792,7 +804,7 @@ impl JobsView {
                             div()
                                 .text_xs()
                                 .text_color(theme.muted_foreground)
-                                .child("Or drop onto a recent destination to copy there now"),
+                                .child("Or drop onto a recent target to copy there now"),
                         )
                         .child(h_flex().gap_2().children(
                             dests.into_iter().enumerate().map(|(i, dest)| {
@@ -1435,6 +1447,94 @@ impl JobsView {
             .into_any_element()
     }
 
+    /// The first screen's three ways to start, each a new draft with the
+    /// right tiles.
+    fn render_start_choices(&self, cx: &Context<'_, Self>) -> impl IntoElement {
+        use gpui_kit::assets::IconName as Asset;
+        let choice = |id: &'static str, icon: Asset, title: &'static str, what: &'static str| {
+            Button::new(id)
+                .outline()
+                .h_auto()
+                .flex_1()
+                .min_w(gpui_kit::rems(13.))
+                .p_4()
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap_2()
+                        .items_center()
+                        .child(Icon::new(icon).large().text_color(cx.theme().primary))
+                        .child(
+                            div()
+                                .text_base()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .text_xs()
+                                .text_center()
+                                .whitespace_normal()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(what),
+                        ),
+                )
+        };
+        let drop_area = h_flex()
+            .w_full()
+            .justify_center()
+            .py_4()
+            .rounded_lg()
+            .border_1()
+            .border_dashed()
+            .border_color(cx.theme().border)
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("Or drop files and folders anywhere in this window");
+        h_flex()
+            .w(gpui_kit::rems(46.))
+            .max_w_full()
+            .gap_3()
+            .flex_wrap()
+            .items_stretch()
+            .child(
+                choice(
+                    "start-copy",
+                    Asset::FolderInput,
+                    "Copy on this PC",
+                    "From one folder or drive to another",
+                )
+                .tooltip(shortcut_hint("New transfer", "N"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.new_draft(FormValues::default(), window, cx);
+                })),
+            )
+            .child(
+                choice(
+                    "start-send",
+                    Asset::MonitorUp,
+                    "Send to a device",
+                    "Its user accepts it first",
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.new_device_draft(true, window, cx);
+                })),
+            )
+            .child(
+                choice(
+                    "start-get",
+                    Asset::MonitorDown,
+                    "Get from a device",
+                    "From a folder it shares, to this PC",
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.new_device_draft(false, window, cx);
+                })),
+            )
+            .child(drop_area)
+    }
+
     fn render_body(&self, cx: &Context<'_, Self>) -> impl IntoElement {
         let (hint, command) = start_hint(prefs::current(cx).agent_service.as_deref());
         let access_help = access_denied_help(&this_account());
@@ -1448,10 +1548,7 @@ impl JobsView {
             }
             (Connection::Connected, false) => Some((
                 "Copy files between folders and PCs",
-                "Drop files or folders onto this window, or start with New transfer (Ctrl+N): \
-                 pick the source and the target, then Start (Ctrl+Enter). To send to other PCs \
-                 or copy from them, make this PC visible in Devices & Exports. Closing gannet \
-                 never stops a copy."
+                "Every file is checked as it is copied, and closing gannet never stops a copy."
                     .to_owned(),
                 None,
             )),
@@ -1520,34 +1617,7 @@ impl JobsView {
                         // A first run: the way to start, with its shortcut.
                         .when(
                             self.connection == Connection::Connected && !self.has_jobs,
-                            |this| {
-                                this.child(
-                                    h_flex()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("empty-new-copy")
-                                                .primary()
-                                                .icon(IconName::Plus)
-                                                .label("New transfer")
-                                                .tooltip(shortcut_hint("New transfer", "N"))
-                                                .on_click(|_, window, cx| {
-                                                    window.dispatch_action(Box::new(NewCopy), cx);
-                                                }),
-                                        )
-                                        .child(
-                                            Button::new("empty-devices")
-                                                .outline()
-                                                .label("Devices & Exports")
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.remote.update(cx, |r, cx| {
-                                                        r.load_settings(window, cx)
-                                                    });
-                                                    this.tab = WindowTab::Remote;
-                                                    cx.notify();
-                                                })),
-                                        ),
-                                )
-                            },
+                            |this| this.child(self.render_start_choices(cx)),
                         ),
                 ),
                 None => this.child(self.render_filters(cx)).child(

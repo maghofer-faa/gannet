@@ -75,7 +75,7 @@ impl Field {
             Self::Peer => "Sender",
             Self::Export => "Export",
             Self::SubPath => "Folder in export",
-            Self::Dest => "Destination",
+            Self::Dest => "Target",
             Self::Streams => "Streams",
             Self::Include => "Include",
             Self::Exclude => "Exclude",
@@ -105,15 +105,36 @@ impl Field {
     }
 }
 
-/// The conflict policies offered, in menu order, with their menu titles
-/// (the words `gannet copy --on-conflict` uses).
+/// The conflict policies offered, in menu order, with their titles.
 pub const POLICIES: [(ConflictPolicy, &str); 5] = [
     (ConflictPolicy::SkipIdentical, "Skip identical"),
-    (ConflictPolicy::Overwrite, "Overwrite"),
+    (ConflictPolicy::Overwrite, "Replace"),
     (ConflictPolicy::Skip, "Skip"),
     (ConflictPolicy::Rename, "Rename"),
     (ConflictPolicy::Ask, "Ask"),
 ];
+
+/// What each checkbox of a transfer does, by the key its ID ends in: the
+/// card and Settings explain it alike.
+pub fn option_help(key: &str) -> &'static str {
+    match key {
+        "verify" => {
+            "Read every copy back from the target's disk and check it again (takes longer). \
+             Without it each file is still checked while it is copied."
+        }
+        "hash" => {
+            "Tell whether a file is already there by reading both, instead of by size and time \
+             (takes longer)."
+        }
+        "created" => "Give each copy the original's created time. Modified times are always kept.",
+        "attributes" => "Copy read-only, hidden and other attributes too.",
+        "resume" => {
+            "If this PC restarts or the agent stops during the copy, carry on by itself \
+             afterwards."
+        }
+        _ => "",
+    }
+}
 
 /// One line on what a policy does with a file that is already there.
 pub fn policy_help(p: ConflictPolicy) -> &'static str {

@@ -487,7 +487,7 @@ impl JobDetail {
                             .flex_1()
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child("These files exist at the destination and differ."),
+                            .child("These files exist at the target and differ."),
                     )
                     .child({
                         let all: Vec<String> = job.conflicts.clone();
@@ -563,7 +563,7 @@ impl JobDetail {
                     .child(decide("resolve-skip", "Skip", ConflictPolicy::Skip))
                     .child(decide(
                         "resolve-overwrite",
-                        "Overwrite",
+                        "Replace",
                         ConflictPolicy::Overwrite,
                     ))
                     .child(
@@ -724,7 +724,7 @@ impl JobDetail {
         v_flex()
             .gap_3()
             .child(row("detail-source", "Source", source_location(job), false))
-            .child(row("detail-dest", "Destination", job.dest.clone(), true))
+            .child(row("detail-dest", "Target", job.dest.clone(), true))
     }
 }
 
