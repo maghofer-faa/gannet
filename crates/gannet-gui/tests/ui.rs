@@ -1625,43 +1625,8 @@ async fn a_rows_detail_lists_problems_and_resolves_conflicts(cx: &mut TestAppCon
     assert!(shown(cx, handle, "detail-pane"));
     assert!(shown(cx, handle, "job-row-5"), "the table stays in view");
 
-    // Scrolled down the pane, the report is in view too.
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.scroll(
-            "detail-body",
-            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-2000.))),
-            cx,
-        );
-    })
-    .unwrap();
-    settle(cx);
-    // The report comes from the agent on request.
-    click(cx, handle, "show-report");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !cx.read(|cx| {
-        detail
-            .read(cx)
-            .report()
-            .is_some_and(|r| r.json == "{\"job\": 5}")
-    }) {
-        assert!(Instant::now() < deadline, "the report did not arrive");
-        settle(cx);
-        std::thread::sleep(Duration::from_millis(20));
-    }
-
     // Tick one conflict and rename it: the agent gets exactly that, and the
     // detail moves to the new job.
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.scroll(
-            "detail-body",
-            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(2000.))),
-            cx,
-        );
-    })
-    .unwrap();
-    settle(cx);
     click(cx, handle, "conflict-r/b.dpx");
     cx.read(|cx| assert_eq!(detail.read(cx).selected().len(), 1));
     click(cx, handle, "resolve-rename");
@@ -2862,7 +2827,8 @@ async fn the_composer_tiles_and_options_follow_their_rules(cx: &mut TestAppConte
 }
 
 /// Files dragged over the window: without a draft a frame takes them; with
-/// one, its tiles stay free and take them.
+/// one, its tiles stay free and take them, and a frame over the table takes
+/// them to a new transfer.
 #[gpui_kit::test]
 async fn dragged_files_reach_the_tiles_of_a_draft(cx: &mut TestAppContext) {
     use gpui_kit::{FileDropEvent, InputEvent as _};
@@ -2910,10 +2876,10 @@ async fn dragged_files_reach_the_tiles_of_a_draft(cx: &mut TestAppContext) {
             },
         );
         send(cx, FileDropEvent::Pending { position });
-        assert!(!shown(cx, handle, "drop-overlay"), "{tile} stays free");
-        assert!(shown(cx, handle, "drop-hint"));
+        // The frame lies over the table only: the tile stays free.
+        assert!(shown(cx, handle, "drop-overlay"));
         send(cx, FileDropEvent::Submit { position });
-        assert!(!shown(cx, handle, "drop-hint"));
+        assert!(!shown(cx, handle, "drop-overlay"));
         if tile == "from-tile" {
             // The folder cannot go into itself: the target is another one.
             cx.read(|cx| {
@@ -2933,6 +2899,38 @@ async fn dragged_files_reach_the_tiles_of_a_draft(cx: &mut TestAppContext) {
         assert_eq!(drafts.len(), 1, "no other draft was made");
         assert_eq!(drafts[0].values.get(Field::Dest), dir.to_string_lossy());
     });
+
+    // Onto the frame over the table: a new transfer. The draft that was
+    // open stays, but one in which nothing was set gives way.
+    let drop_on_table = |cx: &mut TestAppContext| {
+        send(
+            cx,
+            FileDropEvent::Entered {
+                position: middle,
+                paths: paths(),
+            },
+        );
+        let position = cx
+            .update_window(handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.find("drop-new-copy").bounds().center()
+            })
+            .unwrap();
+        send(cx, FileDropEvent::Pending { position });
+        send(cx, FileDropEvent::Submit { position });
+        cx.read(|cx| {
+            let v = view.read(cx);
+            let shown = v.shown_draft().unwrap();
+            let values = &v.drafts().iter().find(|d| d.id == shown).unwrap().values;
+            assert_eq!(values.local_sources, [dir.to_string_lossy()]);
+            v.drafts().len()
+        })
+    };
+    assert_eq!(drop_on_table(cx), 2);
+    cx.read(|cx| assert!(view.read(cx).drafts().iter().any(|d| d.id == draft)));
+    click(cx, handle, "new-copy");
+    assert_eq!(cx.read(|cx| view.read(cx).drafts().len()), 3);
+    assert_eq!(drop_on_table(cx), 3);
     std::fs::remove_dir(&dir).unwrap();
 }
 

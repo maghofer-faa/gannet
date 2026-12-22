@@ -19,9 +19,8 @@ use gannet_api::v1::{
 };
 use gannet_api::v1::{
     AgentSettings, ConflictPolicy, DeviceAddress, DeviceList, GetAgentInfoRequest,
-    GetSettingsRequest, JobFiles, JobFilesRequest, JobRef, JobReport, ListDevicesRequest,
-    ListJobsRequest, PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, SubmitJobRequest,
-    Visibility,
+    GetSettingsRequest, JobFiles, JobFilesRequest, JobRef, ListDevicesRequest, ListJobsRequest,
+    PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, SubmitJobRequest, Visibility,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::StreamExt;
@@ -75,8 +74,6 @@ pub enum Command {
     /// Run an ended job again with decisions for its conflicts; the new
     /// job's ID goes back on the channel.
     Resolve(ResolveConflictsRequest, oneshot::Sender<SubmitResult>),
-    /// Fetch an ended job's report.
-    Report(u64, oneshot::Sender<Result<JobReport, String>>),
     /// Free and total space where a folder on this PC is.
     DiskSpace(String, oneshot::Sender<Result<TargetSpace, String>>),
     /// What a copy of files on this PC would take with a filter.
@@ -401,16 +398,6 @@ impl AgentLink {
     /// Stop listing what `cancel` names for previews.
     pub fn cancel_preview(&self, cancel: gannet_api::v1::PreviewCancel) {
         let _ = self.commands.send(Command::CancelPreview(cancel));
-    }
-
-    pub fn report(&self, id: u64) -> oneshot::Receiver<Result<JobReport, String>> {
-        let (tx, rx) = oneshot::channel();
-        if let Err(mpsc::error::SendError(Command::Report(_, tx))) =
-            self.commands.send(Command::Report(id, tx))
-        {
-            let _ = tx.send(Err(LINK_ENDED.into()));
-        }
-        rx
     }
 
     /// Fetch a page of a job's files and their state.
@@ -834,16 +821,6 @@ async fn serve(
                         Err(_) => Err("the agent did not answer in time".into()),
                     });
                 }
-                Command::Report(id, reply) => {
-                    let mut c = client.clone();
-                    let answer =
-                        tokio::time::timeout(CALL_TIMEOUT, c.get_job_report(JobRef { id })).await;
-                    let _ = reply.send(match answer {
-                        Ok(Ok(r)) => Ok(r.into_inner()),
-                        Ok(Err(status)) => Err(status.message().to_owned()),
-                        Err(_) => Err("the agent did not answer in time".into()),
-                    });
-                }
                 Command::Cancel(id) => {
                     let mut c = client.clone();
                     let result = c.cancel_job(JobRef { id }).await;
@@ -925,9 +902,6 @@ fn drain(
                 let mut s = lock(snapshot);
                 s.error = Some(format!("Couldn't pause job {id}: {why}"));
                 s.revision += 1;
-            }
-            Command::Report(_, reply) => {
-                let _ = reply.send(Err(why.to_owned()));
             }
             Command::Files(_, reply) => {
                 let _ = reply.send(Err(why.to_owned()));
