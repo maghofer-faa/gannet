@@ -513,6 +513,31 @@ enum Outcome {
     Paused,
 }
 
+impl Outcome {
+    /// Why the job counts as failed, if it does: it broke off, or it ran to
+    /// its end without delivering a single file. (One that delivered some
+    /// is done, and names the files that failed.)
+    fn failure(&self) -> Option<String> {
+        match self {
+            Outcome::Failed(why) => Some(why.clone()),
+            Outcome::Done(r) => nothing_delivered(r),
+            Outcome::Cancelled | Outcome::Paused => None,
+        }
+    }
+}
+
+fn nothing_delivered(r: &ReceiveReport) -> Option<String> {
+    let (path, why) = r.failed.first()?;
+    let there = r.verified + r.skipped + (r.kept.len() + r.conflicts.len()) as u64;
+    if there > 0 {
+        return None;
+    }
+    Some(match r.failed.len() + r.flagged.len() {
+        1 => format!("{path} could not be copied: {why}"),
+        n => format!("none of the {n} files could be copied; the first, {path}: {why}"),
+    })
+}
+
 /// Most log lines kept for one job (the first ones and the end).
 const LOG_MAX: usize = 200;
 
@@ -625,6 +650,10 @@ impl Job {
             None => {}
             Some(Outcome::Done(r)) => {
                 s.state = JobState::Done as i32;
+                if let Some(why) = nothing_delivered(&r) {
+                    s.state = JobState::Failed as i32;
+                    s.error = why;
+                }
                 s.verified = r.verified;
                 s.skipped = r.skipped;
                 s.sender_skipped = r.sender_skipped;
@@ -732,6 +761,10 @@ impl Job {
         };
         match outcome {
             Outcome::Done(d) => {
+                if let Some(why) = nothing_delivered(d) {
+                    r.state = "failed";
+                    r.error = why;
+                }
                 r.verified = d.verified;
                 r.skipped = d.skipped;
                 r.bytes = d.bytes;
@@ -1614,7 +1647,8 @@ impl AgentService {
                 *lock(&job.moved) = Some(moved);
             }
             let elapsed = job.elapsed_ms();
-            if let Outcome::Failed(why) = &outcome {
+            let failure = outcome.failure();
+            if let Some(why) = &failure {
                 inner.on_error.report(&format!(
                     "gannet job {} ({} -> {}) failed: {why}",
                     job.id, job.source, job.dest
@@ -1631,8 +1665,8 @@ impl AgentService {
                 *lock(&job.report_path) = Some(report_path.display().to_string());
             }
             // A drop that failed to copy can be accepted again.
-            if let (Outcome::Failed(why), Some(token), Some(drops)) = (
-                &outcome,
+            if let (Some(why), Some(token), Some(drops)) = (
+                &failure,
                 gannet_core::proto::drop_token(&job.request.root),
                 &inner.drops,
             ) {
