@@ -1,32 +1,10 @@
-//! Keep the window above all others (the title bar's pin). GPUI has no such
-//! setting: on Windows the window's handle is used directly, on Linux the
-//! desktop has to offer it, and of those only COSMIC does. Elsewhere the menu
-//! of the desktop itself (a right click on the title bar) often has it.
+//! Keep the window above all others (the title bar's pin). Windows only for
+//! now: GPUI has no such setting, so the window's handle is used directly.
 
 use gpui_kit::Window;
 
-#[cfg(target_os = "linux")]
-mod cosmic;
-
-/// What the pin says while it is off. COSMIC's pinned windows also stay when
-/// the workspace changes.
-pub const HINT: &str = if cfg!(target_os = "linux") {
-    "Keep gannet on top, on every workspace"
-} else {
-    "Keep gannet on top"
-};
-
-/// Whether a window can be pinned on top here.
-#[cfg(target_os = "linux")]
-pub fn supported() -> bool {
-    cosmic::supported()
-}
-
-/// Whether a window can be pinned on top here.
-#[cfg(not(target_os = "linux"))]
-pub const fn supported() -> bool {
-    cfg!(windows)
-}
+/// Whether this platform can pin a window on top.
+pub const SUPPORTED: bool = cfg!(windows);
 
 /// Put `window` above all others (`on`) or back among them. Returns
 /// whether that worked.
@@ -59,20 +37,7 @@ pub fn set_on_top(window: &Window, on: bool) -> bool {
     }
 }
 
-/// Put the window above all others (`on`) or back among them. Returns
-/// whether that worked.
-#[cfg(target_os = "linux")]
-pub fn set_on_top(_window: &Window, on: bool) -> bool {
-    match cosmic::set_sticky(crate::WINDOW_TITLE, on) {
-        Ok(()) => true,
-        Err(e) => {
-            eprintln!("gannet-gui: cannot change the pin: {e}");
-            false
-        }
-    }
-}
-
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(not(windows))]
 pub fn set_on_top(_window: &Window, _on: bool) -> bool {
     false
 }

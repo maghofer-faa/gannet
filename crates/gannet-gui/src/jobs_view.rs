@@ -2014,7 +2014,7 @@ impl JobsView {
                 )
             })
             // Keep gannet above other windows while copies are watched.
-            .when(crate::pin::supported(), |this| {
+            .when(crate::pin::SUPPORTED, |this| {
                 this.child(undraggable(
                     "pin-area",
                     Button::new("pin")
@@ -2025,7 +2025,7 @@ impl JobsView {
                         .tooltip(if self.pinned {
                             "Stop keeping gannet on top"
                         } else {
-                            crate::pin::HINT
+                            "Keep gannet on top"
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             let on = !this.pinned;

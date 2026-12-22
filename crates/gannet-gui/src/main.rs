@@ -86,7 +86,7 @@ fn main() {
             let options = WindowOptions {
                 window_decorations: Some(WindowDecorations::Client),
                 titlebar: Some(TitlebarOptions {
-                    title: Some(gannet_gui::WINDOW_TITLE.into()),
+                    title: Some("gannet".into()),
                     ..gpui_kit::component::TitleBar::title_bar_options()
                 }),
                 window_bounds: Some(window_bounds),
