@@ -118,13 +118,10 @@ impl Accent {
         format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
     }
 
-    /// The color to show it by in Settings.
+    /// The color to show it by in Settings: that of a checked box, the
+    /// theme's primary color.
     pub fn swatch(self) -> Hsla {
-        // Ice by a brighter shade: easy to tell from Teal.
-        let hex = self.shade(match self {
-            Self::Ice => "#4a90e2",
-            _ => "#346fb6",
-        });
+        let hex = self.shade("#4a90e2");
         u32::from_str_radix(&hex[1..], 16).map_or_else(|_| Hsla::default(), |v| rgb(v).into())
     }
 
@@ -219,21 +216,38 @@ mod tests {
         }
     }
 
+    /// The relative luminance of WCAG, of `#rrggbb`.
+    fn light(hex: &str) -> f32 {
+        let v = u32::from_str_radix(&hex[1..], 16).unwrap();
+        let part = |shift: u32| {
+            let c = ((v >> shift) & 0xff) as f32 / 255.;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+    }
+
+    #[test]
+    fn a_checked_box_has_the_color_shown_in_settings_and_a_tick_that_reads() {
+        for accent in Accent::ALL {
+            let theme: serde_json::Value = serde_json::from_str(&accent.theme()).unwrap();
+            let colors = &theme["themes"][0]["colors"];
+            let color = |key: &str| colors[key].as_str().unwrap_or_else(|| panic!("{key}"));
+            let fill = color("primary.background");
+            let value = u32::from_str_radix(&fill[1..], 16).unwrap();
+            assert_eq!(accent.swatch(), Hsla::from(rgb(value)), "{accent:?}");
+            let tick = color("primary.foreground");
+            assert_eq!(tick, "#1a1b1d");
+            let contrast = (light(fill) + 0.05) / (light(tick) + 0.05);
+            assert!(contrast >= 3.9, "{accent:?}: {contrast}");
+        }
+    }
+
     #[test]
     fn white_reads_on_every_accent() {
-        // The relative luminance and contrast of WCAG.
-        let light = |hex: &str| {
-            let v = u32::from_str_radix(&hex[1..], 16).unwrap();
-            let part = |shift: u32| {
-                let c = ((v >> shift) & 0xff) as f32 / 255.;
-                if c <= 0.04045 {
-                    c / 12.92
-                } else {
-                    ((c + 0.055) / 1.055).powf(2.4)
-                }
-            };
-            0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
-        };
         for accent in Accent::ALL {
             // Buttons and selected rows, and the filled part of a bar.
             for blue in ["#26466e", "#2b5080", "#2b5f9e"] {
