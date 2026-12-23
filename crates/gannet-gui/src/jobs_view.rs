@@ -1432,9 +1432,10 @@ impl JobsView {
         }
         let rows = self.cards.clone();
         let marked = self.marked.clone();
+        let selected = at.map(|ix| rows[ix].row.id);
         let clearing = &mut self.clearing;
         self.table.update(cx, |t, cx| {
-            t.delegate_mut().set_rows(rows, marked);
+            t.delegate_mut().set_rows(rows, selected, marked);
             match at {
                 Some(ix) if t.selected_row() != Some(ix) => {
                     // Selecting a row forgets that its menu is opening.

@@ -654,8 +654,8 @@ fn render_accent(cx: &Context<'_, SettingsPanel>) -> AnyElement {
         .gap_2()
         .child(section_title(
             "Accent color",
-            "For the selection, the main buttons and progress. Green, amber and red keep \
-             their meaning.",
+            "For what is selected or checked, the main buttons and progress. Green, amber \
+             and red keep their meaning.",
             cx,
         ))
         .child(

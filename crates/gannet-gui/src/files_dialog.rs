@@ -15,8 +15,7 @@ use std::time::Duration;
 use gannet_api::copy::{Picks, api_picks, parse_size};
 use gannet_api::v1::{PickList, PreviewPage, PreviewRequest};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     calendar::Date,
     checkbox::Checkbox,
@@ -886,7 +885,11 @@ impl FilesDialog {
         let rows = self.rows.clone();
         let picks = Rc::new(self.values.source_picks());
         let view = cx.entity().downgrade();
-        let (muted, border) = (theme.muted_foreground, theme.border);
+        let (gray, white, border) = (
+            theme.muted_foreground,
+            theme.primary_foreground,
+            theme.border,
+        );
         div()
             .id("files-tree")
             .test_support()
@@ -901,8 +904,13 @@ impl FilesDialog {
                     this.tick_selected(window, cx);
                 }
             }))
-            .child(tree(&self.tree, move |ix, item, _, _, _| {
-                let row = ListItem::new(ix).px_2().py_0p5().text_sm();
+            .child(tree(&self.tree, move |ix, item, selected, _, _| {
+                // In a selected row all is white: other colors don't read on
+                // the accent.
+                let ink = |color| if selected { white } else { color };
+                let muted = ink(gray);
+                let row = (ListItem::new(ix).px_2().py_0p5().text_sm())
+                    .when(selected, |this| this.text_color(white));
                 let indent = px(16. * item.depth() as f32);
                 match rows.get(&item.item().id) {
                     Some(Row::Entry(place, e)) => {
@@ -950,26 +958,37 @@ impl FilesDialog {
                                     )
                                 }))
                                 .child(
-                                    Checkbox::new(SharedString::from(format!(
-                                        "files-tick-{}",
-                                        place.id()
-                                    )))
-                                    .accessibility_label(format!("Copy {}", e.name))
-                                    .tab_stop(false)
-                                    // Ticked, but a rule leaves it out.
-                                    .disabled(why.is_some())
-                                    .checked(ticked)
-                                    .indeterminate(mixed)
-                                    .on_click(
-                                        move |ticked: &bool, window, cx| {
-                                            // The row itself opens the folder.
-                                            cx.stop_propagation();
-                                            let ticked = *ticked;
-                                            let _ = view.update(cx, |this, cx| {
-                                                this.tick(&to, ticked, window, cx);
-                                            });
-                                        },
-                                    ),
+                                    // The box has the color of a selected row: an outline
+                                    // sets it off.
+                                    div()
+                                        .flex_none()
+                                        .rounded_sm()
+                                        .border_1()
+                                        .border_color(if selected {
+                                            white.opacity(0.6)
+                                        } else {
+                                            gpui_kit::transparent_black()
+                                        })
+                                        .child(
+                                            Checkbox::new(SharedString::from(format!(
+                                                "files-tick-{}",
+                                                place.id()
+                                            )))
+                                            .accessibility_label(format!("Copy {}", e.name))
+                                            .tab_stop(false)
+                                            // Ticked, but a rule leaves it out.
+                                            .disabled(why.is_some())
+                                            .checked(ticked)
+                                            .indeterminate(mixed)
+                                            .on_click(move |ticked: &bool, window, cx| {
+                                                // The row itself opens the folder.
+                                                cx.stop_propagation();
+                                                let ticked = *ticked;
+                                                let _ = view.update(cx, |this, cx| {
+                                                    this.tick(&to, ticked, window, cx);
+                                                });
+                                            }),
+                                        ),
                                 )
                                 .when(e.dir, |this| {
                                     this.child(
@@ -982,7 +1001,7 @@ impl FilesDialog {
                                         div()
                                             .flex_none()
                                             .text_xs()
-                                            .text_color(attention)
+                                            .text_color(ink(attention))
                                             .child(why),
                                     )
                                 })
@@ -1153,7 +1172,7 @@ impl FilesDialog {
 /// One of a few values offered: the one set has the color of a selected row.
 fn pick(button: Button, on: bool) -> Button {
     if on {
-        button.primary().selected(true)
+        button.primary()
     } else {
         button.outline()
     }
