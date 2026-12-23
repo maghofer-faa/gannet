@@ -102,6 +102,8 @@ fn widths(width: f32) -> [f32; 9] {
 /// The rows, and what their commands need.
 pub struct Transfers {
     rows: Rc<[Card]>,
+    /// The row shown in the pane, if it is listed.
+    selected: Option<u64>,
     /// The selected rows, while there are several.
     marked: BTreeSet<u64>,
     widths: [f32; 9],
@@ -113,6 +115,7 @@ impl Transfers {
     pub fn new(view: WeakEntity<JobsView>, link: AgentLink) -> Self {
         Self {
             rows: Rc::new([]),
+            selected: None,
             marked: BTreeSet::new(),
             widths: widths(crate::prefs::DEFAULT_SIZE.0),
             view,
@@ -120,8 +123,9 @@ impl Transfers {
         }
     }
 
-    pub fn set_rows(&mut self, rows: Rc<[Card]>, marked: BTreeSet<u64>) {
+    pub fn set_rows(&mut self, rows: Rc<[Card]>, selected: Option<u64>, marked: BTreeSet<u64>) {
         self.rows = rows;
+        self.selected = selected;
         self.marked = marked;
     }
 
@@ -195,7 +199,11 @@ impl TableDelegate for Transfers {
     ) -> impl IntoElement {
         let width = self.widths[col];
         let col = Col::ALL[col];
-        let content = self.rows.get(row).map(|card| cell(card, col, width, cx));
+        let content = self.rows.get(row).map(|card| {
+            let id = card.row.id;
+            let selected = self.selected == Some(id) || self.marked.contains(&id);
+            cell(card, col, width, selected, cx)
+        });
         // The table puts a cell's content at its top.
         h_flex()
             .size_full()
@@ -251,13 +259,16 @@ impl TableDelegate for Transfers {
     }
 }
 
-fn cell(card: &Card, col: Col, width: f32, cx: &App) -> AnyElement {
+/// In a selected row all text and marks are white: other colors don't read
+/// on the accent.
+fn cell(card: &Card, col: Col, width: f32, selected: bool, cx: &App) -> AnyElement {
     let dim = cx.theme().muted_foreground;
+    let on_accent = selected.then_some(cx.theme().primary_foreground);
     let text = |text: String, color: Option<Hsla>| {
         div()
             .min_w_0()
             .truncate()
-            .when_some(color, |this, c| this.text_color(c))
+            .when_some(on_accent.or(color), |this, c| this.text_color(c))
             .child(text)
             .into_any_element()
     };
@@ -266,11 +277,13 @@ fn cell(card: &Card, col: Col, width: f32, cx: &App) -> AnyElement {
         text(crate::model::fit_path(path, room), Some(dim))
     };
     match col {
-        Col::Mark => mark(card, cx),
+        Col::Mark => mark(card, cx)
+            .when_some(on_accent, |this, c| this.text_color(c))
+            .into_any_element(),
         Col::Name => text(card.name(), None),
         Col::From => path(&card.from()),
         Col::To => path(&card.to()),
-        Col::Progress => progress(card, cx),
+        Col::Progress => progress(card, on_accent, cx),
         // Of an ended copy it is the average.
         Col::Speed => text(card.row.speed.clone(), (!card.row.running).then_some(dim)),
         Col::Time => text(time(card).unwrap_or_default(), None),
@@ -308,7 +321,7 @@ fn size(card: &Card) -> String {
 }
 
 /// The state as a mark; the word is in the Progress column.
-pub fn mark(card: &Card, cx: &App) -> AnyElement {
+pub fn mark(card: &Card, cx: &App) -> Icon {
     use gpui_kit::assets::IconName as Asset;
     let dim = cx.theme().muted_foreground;
     let sem = crate::palette::semantic(cx);
@@ -316,7 +329,7 @@ pub fn mark(card: &Card, cx: &App) -> AnyElement {
         RowStatus::Running if card.outbound.is_some() => (Asset::ArrowUp.into(), sem.outbound),
         RowStatus::Running if card.sent.is_some() => (Asset::ArrowUp.into(), sem.outbound),
         RowStatus::Running if card.row.reading_back => (IconName::Play.into(), sem.done),
-        RowStatus::Running => (IconName::Play.into(), cx.theme().link),
+        RowStatus::Running => (IconName::Play.into(), cx.theme().primary),
         RowStatus::Cancelling => (IconName::Play.into(), dim),
         RowStatus::Done => (IconName::Check.into(), sem.done),
         RowStatus::NeedsDecision => (IconName::TriangleAlert.into(), sem.attention),
@@ -329,15 +342,13 @@ pub fn mark(card: &Card, cx: &App) -> AnyElement {
         RowStatus::Paused => (IconName::Pause.into(), dim),
         RowStatus::Waiting => (Asset::Clock.into(), sem.attention),
     };
-    icon.with_size(px(13.))
-        .flex_none()
-        .text_color(color)
-        .into_any_element()
+    icon.with_size(px(13.)).flex_none().text_color(color)
 }
 
 /// How far it is: a bar with the share on it where the share says something,
-/// else the state in a word.
-fn progress(card: &Card, cx: &App) -> AnyElement {
+/// else the state in a word. `on_accent` is the color for text in a selected
+/// row; a bar there gets an outline, as its filled part has the row's color.
+fn progress(card: &Card, on_accent: Option<Hsla>, cx: &App) -> AnyElement {
     let row = &card.row;
     let sem = crate::palette::semantic(cx);
     let dim = cx.theme().muted_foreground;
@@ -345,10 +356,14 @@ fn progress(card: &Card, cx: &App) -> AnyElement {
     let share = row.percent / 100.;
     let percent = format!("{:.0}%", row.percent.floor());
     let known = card.bytes() > 0 || card.files().1 > 0;
+    let bar = |text: String, color: Hsla| {
+        crate::ui::bar(share, text, color, cx)
+            .when_some(on_accent, |this, c| this.border_color(c.opacity(0.6)))
+            .into_any_element()
+    };
     let shown = match row.status {
         RowStatus::Running if row.reading_back => {
-            let text = format!("Reading back {percent}");
-            crate::ui::bar(share, text, sem.reading_back, cx).into_any_element()
+            bar(format!("Reading back {percent}"), sem.reading_back)
         }
         RowStatus::Running if known && row.show_bar => {
             let color = if card.outbound.is_some() {
@@ -356,13 +371,12 @@ fn progress(card: &Card, cx: &App) -> AnyElement {
             } else {
                 cx.theme().progress_bar
             };
-            crate::ui::bar(share, percent, color, cx).into_any_element()
+            bar(percent, color)
         }
         RowStatus::Cancelling | RowStatus::Paused | RowStatus::Interrupted
             if known && row.show_bar =>
         {
-            crate::ui::bar(share, format!("{} {percent}", row.state), sem.idle, cx)
-                .into_any_element()
+            bar(format!("{} {percent}", row.state), sem.idle)
         }
         status => {
             let word = match status {
@@ -376,11 +390,15 @@ fn progress(card: &Card, cx: &App) -> AnyElement {
                 RowStatus::Failed | RowStatus::DoneWithErrors => sem.failed,
                 _ => dim,
             };
+            let color = on_accent.unwrap_or(color);
             h_flex()
                 .min_w_0()
                 .gap_1p5()
                 .child(div().truncate().text_color(color).child(word))
-                .children(cards::ended_time(card, cx))
+                .children(
+                    cards::ended_time(card, cx)
+                        .map(|time| time.when_some(on_accent, |this, c| this.text_color(c))),
+                )
                 .into_any_element()
         }
     };

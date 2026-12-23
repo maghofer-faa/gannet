@@ -3,36 +3,59 @@
 //! what needs you, what failed and what is done. Each is
 //! paired with an icon or a word, so nothing rests on color alone.
 //!
-//! The accent (selection, main buttons, progress) can be chosen in Settings.
-//! The colors that carry meaning stay the same with each.
+//! The accent can be chosen in Settings. Everything filled with it has the
+//! same color, with white on it: what is selected or checked, the main
+//! buttons, progress. The colors that carry meaning stay the same with each.
 
 use std::rc::Rc;
 
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode, ThemeSet};
-use gpui_kit::{App, Hsla, Rgba, Window, rgb};
+use gpui_kit::{App, Hsla, Window, rgb};
 
 /// The theme, in gpui-kit's format.
 const GANNET_THEME: &str = include_str!("../assets/themes/gannet.json");
 
-/// The accent's shades as the theme has them; another accent changes these
-/// and nothing else. An alpha may follow one.
-const BLUES: [&str; 8] = [
-    "#1d3658", "#26466e", "#2b5080", "#2b5f9e", "#346fb6", "#3b7cc8", "#4a90e2", "#6ba6ea",
-];
+/// An accent's shades, as `#rrggbb`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Shades {
+    /// The accent itself: all that is filled with it, and lines and marks.
+    fill: &'static str,
+    /// A button under the pointer.
+    hover: &'static str,
+    /// A button held down.
+    pressed: &'static str,
+    /// Text on the window, for which the accent is too dark.
+    text: &'static str,
+}
 
-/// Ice's shades, in the order of [`BLUES`]. Its bright ones are paler than a
-/// change of hue would make them.
-const ICE: [&str; 8] = [
-    "#193947", "#214b5c", "#265669", "#28667c", "#2f7890", "#5fb0ca", "#7cc6dd", "#a9dceb",
-];
+impl Shades {
+    const fn new(
+        fill: &'static str,
+        hover: &'static str,
+        pressed: &'static str,
+        text: &'static str,
+    ) -> Self {
+        Self {
+            fill,
+            hover,
+            pressed,
+            text,
+        }
+    }
+
+    fn all(self) -> [&'static str; 4] {
+        [self.fill, self.hover, self.pressed, self.text]
+    }
+}
 
 /// The accents offered: none is green, amber or red, which mean something.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Accent {
-    /// The pale blue of the eye in gannet's icon.
+    /// The pale blue of gannet's icon, deep enough for white text. The theme
+    /// has its shades.
     #[default]
     Ice,
-    /// As the theme has it.
+    /// Blue.
     Blue,
     /// Between blue and green.
     Teal,
@@ -84,51 +107,28 @@ impl Accent {
         Self::ALL.into_iter().find(|a| a.name() == name)
     }
 
-    /// Hue in degrees, and how much of the blue's saturation and lightness
-    /// it has, so that white reads on each as well as on the blue. Ice has its
-    /// own list, [`ICE`].
-    fn tint(self) -> Option<(f32, f32, f32)> {
+    fn shades(self) -> Shades {
         match self {
-            Self::Ice | Self::Blue => None,
-            Self::Teal => Some((186., 0.85, 0.85)),
-            Self::Violet => Some((262., 0.85, 1.05)),
-            Self::Magenta => Some((308., 0.7, 0.95)),
-            Self::Gray => Some((215., 0.1, 1.)),
+            Self::Ice => Shades::new("#3a7c9d", "#367291", "#316883", "#7cc6dd"),
+            Self::Blue => Shades::new("#2275d7", "#1f6bc6", "#1c61b3", "#5395e3"),
+            Self::Teal => Shades::new("#21818c", "#1e7681", "#1b6b75", "#31bece"),
+            Self::Violet => Shades::new("#8a5cd7", "#804fd4", "#7641d0", "#a481e0"),
+            Self::Magenta => Shades::new("#c13faf", "#b239a1", "#a13492", "#d070c3"),
+            Self::Gray => Shades::new("#6f7681", "#666c77", "#5d626c", "#8e959e"),
         }
     }
 
-    /// `blue` (a color of the theme, `#rrggbb`) in this accent.
-    fn shade(self, blue: &str) -> String {
-        if self == Self::Ice
-            && let Some(at) = BLUES.iter().position(|b| *b == blue)
-        {
-            return ICE[at].to_owned();
-        }
-        let (Some((hue, saturation, lightness)), Ok(value)) =
-            (self.tint(), u32::from_str_radix(&blue[1..], 16))
-        else {
-            return blue.to_owned();
-        };
-        let mut color = Hsla::from(rgb(value));
-        color.h = hue / 360.;
-        color.s *= saturation;
-        color.l *= lightness;
-        let c = Rgba::from(color);
-        let byte = |v: f32| (v.clamp(0., 1.) * 255.).round() as u8;
-        format!("#{:02x}{:02x}{:02x}", byte(c.r), byte(c.g), byte(c.b))
-    }
-
-    /// The color to show it by in Settings: that of a checked box, the
-    /// theme's primary color.
+    /// The accent itself, to show it by in Settings.
     pub fn swatch(self) -> Hsla {
-        let hex = self.shade("#4a90e2");
-        u32::from_str_radix(&hex[1..], 16).map_or_else(|_| Hsla::default(), |v| rgb(v).into())
+        let value = u32::from_str_radix(&self.shades().fill[1..], 16);
+        value.map_or_else(|_| Hsla::default(), |v| rgb(v).into())
     }
 
     /// The theme in this accent.
     fn theme(self) -> String {
-        BLUES.iter().fold(GANNET_THEME.to_owned(), |theme, blue| {
-            theme.replace(blue, &self.shade(blue))
+        let (from, to) = (Self::Ice.shades().all(), self.shades().all());
+        (from.iter().zip(to)).fold(GANNET_THEME.to_owned(), |theme, (from, to)| {
+            theme.replace(from, to)
         })
     }
 }
@@ -151,7 +151,10 @@ pub fn apply(window: &mut Window, cx: &mut App) {
     }
     Theme::change(ThemeMode::Dark, Some(window), cx);
     // The library washes a selected row's color out; here it is plain.
-    Theme::update(cx, |theme| theme.table_active = theme.button_primary);
+    Theme::update(cx, |theme| {
+        theme.table_active = theme.primary;
+        theme.list_active = theme.primary;
+    });
 }
 
 /// The meaningful colors.
@@ -197,63 +200,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_accent_changes_the_blues_and_nothing_else() {
-        assert_eq!(Accent::Blue.theme(), GANNET_THEME);
+    fn an_accent_changes_its_shades_and_nothing_else() {
+        let ice = Accent::Ice.shades().all();
+        assert_eq!(Accent::Ice.theme(), GANNET_THEME);
         for accent in Accent::ALL {
             assert_eq!(Accent::named(accent.name()), Some(accent));
             let theme = accent.theme();
             serde_json::from_str::<ThemeSet>(&theme).expect("still a theme");
-            let changed: Vec<_> = GANNET_THEME
-                .lines()
-                .zip(theme.lines())
-                .filter(|(was, is)| was != is)
-                .map(|(was, _)| was)
-                .collect();
-            assert_eq!(changed.is_empty(), accent == Accent::Blue);
-            for was in changed {
-                assert!(BLUES.iter().any(|b| was.contains(b)), "{was}");
+            for (was, is) in GANNET_THEME.lines().zip(theme.lines()) {
+                let has_one = ice.iter().any(|shade| was.contains(shade));
+                assert_eq!(was != is, has_one && accent != Accent::Ice, "{was}");
             }
         }
     }
 
-    /// The relative luminance of WCAG, of `#rrggbb`.
-    fn light(hex: &str) -> f32 {
-        let v = u32::from_str_radix(&hex[1..], 16).unwrap();
-        let part = |shift: u32| {
-            let c = ((v >> shift) & 0xff) as f32 / 255.;
-            if c <= 0.04045 {
-                c / 12.92
-            } else {
-                ((c + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
-    }
-
     #[test]
-    fn a_checked_box_has_the_color_shown_in_settings_and_a_tick_that_reads() {
+    fn everything_filled_with_the_accent_has_the_same_color() {
         for accent in Accent::ALL {
             let theme: serde_json::Value = serde_json::from_str(&accent.theme()).unwrap();
-            let colors = &theme["themes"][0]["colors"];
-            let color = |key: &str| colors[key].as_str().unwrap_or_else(|| panic!("{key}"));
-            let fill = color("primary.background");
+            let color = |key: &str| theme["themes"][0]["colors"][key].as_str().unwrap();
+            let fill = accent.shades().fill;
+            for key in [
+                "primary.background",
+                "button.primary.background",
+                "table.active.background",
+                "list.active.background",
+                "progress.bar.background",
+            ] {
+                assert_eq!(color(key), fill, "{accent:?} {key}");
+            }
+            for key in ["primary.foreground", "button.primary.foreground"] {
+                assert_eq!(color(key), "#ffffff", "{accent:?} {key}");
+            }
             let value = u32::from_str_radix(&fill[1..], 16).unwrap();
             assert_eq!(accent.swatch(), Hsla::from(rgb(value)), "{accent:?}");
-            let tick = color("primary.foreground");
-            assert_eq!(tick, "#1a1b1d");
-            let contrast = (light(fill) + 0.05) / (light(tick) + 0.05);
-            assert!(contrast >= 3.9, "{accent:?}: {contrast}");
         }
     }
 
     #[test]
-    fn white_reads_on_every_accent() {
+    fn text_reads_on_every_accent_and_in_it() {
+        // The relative luminance and contrast of WCAG.
+        let light = |hex: &str| {
+            let v = u32::from_str_radix(&hex[1..], 16).unwrap();
+            let part = |shift: u32| {
+                let c = ((v >> shift) & 0xff) as f32 / 255.;
+                if c <= 0.04045 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * part(16) + 0.7152 * part(8) + 0.0722 * part(0)
+        };
+        let theme: serde_json::Value = serde_json::from_str(GANNET_THEME).unwrap();
+        let window = light(theme["themes"][0]["colors"]["background"].as_str().unwrap());
         for accent in Accent::ALL {
-            // Buttons and selected rows, and the filled part of a bar.
-            for blue in ["#26466e", "#2b5080", "#2b5f9e"] {
-                let contrast = 1.05 / (light(&accent.shade(blue)) + 0.05);
-                assert!(contrast >= 4.5, "{accent:?} {blue}: {contrast}");
+            let shades = accent.shades();
+            for fill in [shades.fill, shades.hover, shades.pressed] {
+                let contrast = 1.05 / (light(fill) + 0.05);
+                assert!(contrast >= 4.5, "white on {accent:?} {fill}: {contrast}");
             }
+            let contrast = (light(shades.text) + 0.05) / (window + 0.05);
+            assert!(contrast >= 4.5, "{accent:?} on the window: {contrast}");
         }
     }
 }

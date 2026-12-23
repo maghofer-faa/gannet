@@ -1,7 +1,7 @@
 //! Small pieces every form uses, so they look and behave the same.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{InputState, Position},
@@ -98,13 +98,14 @@ pub fn set_path(input: &Entity<InputState>, text: &str, window: &mut Window, cx:
 }
 
 /// One of a few views to choose from, as a flat button: the one shown has
-/// the color of a selected row.
+/// the color of a selected row (`selected` would give it that of a button
+/// held down).
 pub fn choice(
     id: impl Into<gpui_kit::ElementId>,
     label: impl Into<SharedString>,
     on: bool,
 ) -> Button {
-    let button = Button::new(id).small().label(label).selected(on);
+    let button = Button::new(id).small().label(label);
     if on { button.primary() } else { button.ghost() }
 }
 
@@ -119,7 +120,7 @@ pub fn online_dot(online: bool, cx: &App) -> impl IntoElement + use<> {
 }
 
 /// A flat bar with `text` on it.
-pub fn bar(share: f32, text: String, color: Hsla, cx: &App) -> impl IntoElement {
+pub fn bar(share: f32, text: String, color: Hsla, cx: &App) -> gpui_kit::Div {
     let sem = crate::palette::semantic(cx);
     div()
         .relative()

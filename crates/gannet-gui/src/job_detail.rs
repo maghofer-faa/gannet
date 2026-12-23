@@ -877,7 +877,11 @@ fn file_row(
                             this.child(mark("file-copied", IconName::Check, sem.done))
                         })
                         .when(copying, |this| {
-                            let color = if reading_back { sem.done } else { theme.link };
+                            let color = if reading_back {
+                                sem.done
+                            } else {
+                                theme.primary
+                            };
                             this.child(mark("file-copying", IconName::Play, color))
                         }),
                 )

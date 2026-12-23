@@ -556,11 +556,8 @@ impl Render for GraphView {
         let width = self.width.clone();
         let theme = cx.theme();
         let track = crate::palette::semantic(cx).track;
-        let (edge, area, rule): (Hsla, Hsla, Hsla) = (
-            theme.link,
-            theme.progress_bar.opacity(0.75),
-            theme.chart_grid,
-        );
+        let (edge, area, rule): (Hsla, Hsla, Hsla) =
+            (theme.primary, theme.primary.opacity(0.38), theme.chart_grid);
         // The label stays at its speed while the scale changes.
         let label_at = HEIGHT * (1. - (top as f64 / shown.top) as f32);
         div()

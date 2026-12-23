@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gannet_api::v1::{DropState, JobStatus, Outbound, SentDrop};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
     h_flex,
     radio::Radio,
@@ -514,7 +514,7 @@ impl JobsView {
             (false, ..) => sem.idle,
             (_, true, _) => sem.inbound,
             (_, _, true) => sem.outbound,
-            _ => cx.theme().drag_border,
+            _ => cx.theme().primary,
         };
         let what = match (
             values.send_to.is_some(),
@@ -804,7 +804,6 @@ impl JobsView {
             Button::new(SharedString::from(format!("dest-favorites-{id}")))
                 .small()
                 .label("Favorites")
-                .selected(self.favorites_open == Some(id))
                 .when(self.favorites_open == Some(id), |b| b.primary())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.toggle_favorites(id, cx);
@@ -1183,7 +1182,7 @@ impl JobsView {
                 div()
                     .flex_none()
                     .text_xs()
-                    .text_color(theme.drag_border)
+                    .text_color(theme.link)
                     .child(frames)
             }))
             .child(
@@ -1390,10 +1389,16 @@ impl JobsView {
             ]
         } else {
             vec![
-                self.place_row(&dest, room, SharedString::from(format!("star-{id}")), cx)
-                    .id(SharedString::from(format!("dest-{id}")))
-                    .test_support()
-                    .into_any_element(),
+                self.place_row(
+                    &dest,
+                    room,
+                    SharedString::from(format!("star-{id}")),
+                    false,
+                    cx,
+                )
+                .id(SharedString::from(format!("dest-{id}")))
+                .test_support()
+                .into_any_element(),
             ]
         };
         let foot = (!choosing)
@@ -1452,8 +1457,11 @@ impl JobsView {
         place: &str,
         room: usize,
         star: SharedString,
+        selected: bool,
         cx: &Context<'_, Self>,
     ) -> gpui_kit::Div {
+        let theme = cx.theme();
+        let on_accent = selected.then_some(theme.primary_foreground);
         let starred = crate::favorites::current(cx).contains(place);
         let to = place.to_owned();
         h_flex()
@@ -1462,6 +1470,9 @@ impl JobsView {
             .pl_2()
             .pr_1()
             .gap_2()
+            .when_some(on_accent, |this, c| {
+                this.bg(theme.list_active).text_color(c)
+            })
             .child(
                 div()
                     .flex_1()
@@ -1469,7 +1480,10 @@ impl JobsView {
                     .truncate()
                     .child(crate::model::fit_path(place, room.saturating_sub(20))),
             )
-            .children(self.space_line(place, cx))
+            .children(
+                self.space_line(place, cx)
+                    .map(|line| line.when_some(on_accent, |this, c| this.text_color(c))),
+            )
             // A path being typed is no folder yet.
             .when(std::path::Path::new(place).is_absolute(), |this| {
                 this.child(
@@ -1482,7 +1496,9 @@ impl JobsView {
                             } else {
                                 IconName::Star
                             })
-                            .when(starred, |i| i.text_color(cx.theme().primary)),
+                            .when(starred, |i| {
+                                i.text_color(on_accent.unwrap_or(theme.primary))
+                            }),
                         )
                         .tooltip(if starred {
                             "Remove from favorites"
@@ -1514,10 +1530,12 @@ impl JobsView {
         let row = |(ix, place): (usize, &String)| {
             let to = place.clone();
             let whole = SharedString::from(place.clone());
+            let selected = crate::favorites::same_place(place, dest);
             self.place_row(
                 place,
                 room,
                 SharedString::from(format!("favorite-star-{ix}")),
+                selected,
                 cx,
             )
             .id(SharedString::from(format!("favorite-{ix}")))
@@ -1526,10 +1544,9 @@ impl JobsView {
             .cursor_pointer()
             .focusable()
             .tab_stop(true)
-            .focus_visible(|s| s.bg(theme.list_hover))
-            .hover(|s| s.bg(theme.list_hover))
-            .when(crate::favorites::same_place(place, dest), |this| {
-                this.bg(theme.list_active)
+            .when(!selected, |this| {
+                this.focus_visible(|s| s.bg(theme.list_hover))
+                    .hover(|s| s.bg(theme.list_hover))
             })
             .tooltip(move |window, cx| {
                 gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
@@ -1632,7 +1649,7 @@ impl JobsView {
     }
 
     /// Free space where `dest` is, once the agent told.
-    fn space_line(&self, dest: &str, cx: &Context<'_, Self>) -> Option<impl IntoElement + use<>> {
+    fn space_line(&self, dest: &str, cx: &Context<'_, Self>) -> Option<gpui_kit::Div> {
         let (text, low) = match *self.disk_space.get(dest)? {
             TargetSpace::There { free, total, .. } => (
                 format!("{} free", human_bytes(free)),
@@ -2214,7 +2231,10 @@ impl JobsView {
 }
 
 /// When a finished card ended, at the right of its line.
-pub(super) fn ended_time(card: &Card, cx: &App) -> Option<impl IntoElement + use<>> {
+pub(super) fn ended_time(
+    card: &Card,
+    cx: &App,
+) -> Option<impl IntoElement + gpui_kit::Styled + use<>> {
     let secs = i64::try_from(card.when?).ok()?;
     Some(
         div()

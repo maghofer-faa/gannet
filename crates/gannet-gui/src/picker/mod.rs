@@ -1216,6 +1216,14 @@ impl FilePicker {
                 .text_color(theme.muted_foreground)
                 .child(text)
         };
+        // Gray does not read on the accent.
+        let dim = |at: bool| {
+            if at {
+                theme.primary_foreground
+            } else {
+                theme.muted_foreground
+            }
+        };
         let favorites = crate::favorites::current(cx).places();
         let mut rows: Vec<AnyElement> = Vec::new();
         if !favorites.is_empty() {
@@ -1223,14 +1231,10 @@ impl FilePicker {
         }
         for (ix, place) in favorites.iter().enumerate() {
             let path = Place::Here(place.into());
-            let name = path.name();
+            let (name, at) = (path.name(), is_at(&path));
             rows.push(
-                self.side_row(format!("picker-favorite-{ix}"), &path, is_at(&path), cx)
-                    .child(
-                        Icon::new(IconName::StarFill)
-                            .xsmall()
-                            .text_color(theme.muted_foreground),
-                    )
+                self.side_row(format!("picker-favorite-{ix}"), &path, at, cx)
+                    .child(Icon::new(IconName::StarFill).xsmall().text_color(dim(at)))
                     .child(div().flex_1().min_w_0().truncate().child(name))
                     .into_any_element(),
             );
@@ -1253,15 +1257,16 @@ impl FilePicker {
         }
         for (ix, row) in self.drives.iter().enumerate() {
             let path = Place::Here(row.drive.path.clone());
+            let at = is_at(&path);
             rows.push(
-                self.side_row(format!("picker-drive-{ix}"), &path, is_at(&path), cx)
+                self.side_row(format!("picker-drive-{ix}"), &path, at, cx)
                     .child(Icon::new(drive_icon(row.drive.kind)).xsmall())
                     .child(div().flex_1().min_w_0().truncate().child(row.name()))
                     .children(row.space.map(|(free, _)| {
                         div()
                             .flex_none()
                             .text_xs()
-                            .text_color(theme.muted_foreground)
+                            .text_color(dim(at))
                             .child(format!("{} free", human_bytes(free)))
                     }))
                     .children(row.space.map(|(free, total)| used_bar(free, total, cx)))
@@ -1338,6 +1343,7 @@ impl FilePicker {
             .map(|this| {
                 if at {
                     this.bg(theme.list_active)
+                        .text_color(theme.primary_foreground)
                 } else {
                     this.hover(|s| s.bg(theme.list_hover))
                 }
@@ -1455,17 +1461,18 @@ impl FilePicker {
         let (size, changed) = contents.totals(row);
         let selected = contents.is_selected(row);
         let can = contents.selectable(ix);
-        let muted = if selected {
-            theme.foreground
-        } else {
-            theme.muted_foreground
+        // In a selected row all is white: other colors don't read on the accent.
+        let ink = |color| {
+            if selected {
+                theme.primary_foreground
+            } else {
+                color
+            }
         };
+        let muted = ink(theme.muted_foreground);
         let (icon, color) = match row {
-            Row::Frames(_) => (
-                IconName::Film,
-                if selected { muted } else { theme.drag_border },
-            ),
-            Row::One(_) if dir => (IconName::Folder, folder_color(cx)),
+            Row::Frames(_) => (IconName::Film, ink(theme.primary)),
+            Row::One(_) if dir => (IconName::Folder, ink(folder_color(cx))),
             Row::One(_) => (IconName::File, muted),
         };
         let fold = |id: &'static str, icon, tip: &'static str, unfold| {
@@ -1492,6 +1499,7 @@ impl FilePicker {
             .map(|this| {
                 if selected {
                     this.bg(theme.tokens.table_active)
+                        .text_color(theme.primary_foreground)
                 } else {
                     this.when(ix % 2 == 1, |this| this.bg(theme.list_even))
                         .when(can, |this| this.hover(|s| s.bg(theme.list_hover)))
@@ -1521,7 +1529,11 @@ impl FilePicker {
                         div()
                             .flex_none()
                             .text_xs()
-                            .text_color(if can { color } else { muted.opacity(0.7) })
+                            .text_color(if can {
+                                ink(theme.link)
+                            } else {
+                                muted.opacity(0.7)
+                            })
                             .child(text),
                     )
                     .child(fold(

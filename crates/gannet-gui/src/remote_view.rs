@@ -1676,14 +1676,10 @@ impl RemoteView {
         let why = r.exports_error.clone();
         table_row(format!("device-{}", r.key), ix, cx)
             .when(can_drop, |row| {
-                row.drag_over::<ExternalPaths>(|style, _, _, cx| {
-                    style.bg(cx.theme().button_primary)
-                })
-                .on_drop(cx.listener(
-                    move |this, paths: &ExternalPaths, window, cx| {
+                row.drag_over::<ExternalPaths>(|style, _, _, cx| style.bg(cx.theme().drop_target))
+                    .on_drop(cx.listener(move |this, paths: &ExternalPaths, window, cx| {
                         this.send_paths(&dropped, paths.paths().to_vec(), window, cx);
-                    },
-                ))
+                    }))
             })
             .child(
                 h_flex()
