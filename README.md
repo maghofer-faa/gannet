@@ -77,6 +77,11 @@ gannet send D:\scans\reel1 --to "Scanner room"
 gannet copy --from scanner:7700 --src scans/reel1 --dest E:\incoming\reel1
 ```
 
+After a copy, **Save checksums…** (right-click on the finished transfer, or
+`gannet checksums JOB`) writes a text file with the checksum of every copied
+file. It is in the format of `xxh128sum`, so the files can be checked with it
+anywhere, also without gannet.
+
 Run the same copy again and gannet skips what is already there. The
 [guide](docs/guide.md) covers filters, conflicts, moving, sharing folders,
 settings and running the agent as a service.

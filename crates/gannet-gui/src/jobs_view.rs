@@ -829,6 +829,18 @@ impl JobsView {
         }
     }
 
+    /// Open Save checksums for finished job `id`.
+    pub fn save_checksums(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let listed = self.cards.iter().find(|c| c.row.id == id);
+        let Some(card) = listed
+            .or(self.shown.as_ref().filter(|c| c.row.id == id))
+            .filter(|c| pane::can_save_checksums(c))
+        else {
+            return;
+        };
+        crate::checksums_dialog::open(self.link.clone(), id, &card.name(), window, cx);
+    }
+
     /// Open New copy filled in like job `id`: same sender, source and
     /// destination, so the copy can be run again or changed first.
     pub fn copy_again(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {

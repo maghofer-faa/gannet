@@ -164,7 +164,7 @@ pub fn parse(data: &[u8], name: &str) -> Result<List, ListError> {
 /// UTF-16 when output goes to a file.
 fn decode(data: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     let wide = |data: &[u8], unit: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = data.chunks_exact(2).map(|c| unit([c[0], c[1]])).collect();
+        let units: Vec<u16> = data.as_chunks().0.iter().map(|&u| unit(u)).collect();
         String::from_utf16_lossy(&units).into_bytes().into()
     };
     match data {
@@ -242,7 +242,7 @@ fn tagged(line: &str) -> Option<(&str, Expected)> {
         _ => None,
     };
     let mut value = match (unhex(digits), kind) {
-        (Some(v), Some(k)) if v.len() == k.len() => v,
+        (Some(v), Some(k)) if v.len() == k.size() => v,
         (_, Some(_)) => return None,
         // Another algorithm, perhaps in base64: it can't be checked.
         (v, None) => v.unwrap_or_default(),
@@ -269,16 +269,16 @@ fn untagged(line: &str, hint: Option<HashKind>) -> Option<(&str, Expected)> {
     };
     let value = unhex(digits)?;
     let kinds: Vec<HashKind> = if xxh3 {
-        if value.len() != HashKind::Xxh3.len() {
+        if value.len() != HashKind::Xxh3.size() {
             return None;
         }
         vec![HashKind::Xxh3]
     } else {
-        match hint.filter(|k| k.len() == value.len()) {
+        match hint.filter(|k| k.size() == value.len()) {
             Some(kind) => vec![kind],
             None => HashKind::ALL
                 .into_iter()
-                .filter(|k| k.len() == value.len())
+                .filter(|k| k.size() == value.len())
                 .collect(),
         }
     };

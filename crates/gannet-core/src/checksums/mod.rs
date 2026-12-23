@@ -44,7 +44,7 @@ impl HashKind {
     ];
 
     /// Its length in bytes.
-    pub fn len(self) -> usize {
+    pub fn size(self) -> usize {
         match self {
             Self::Xxh32 => 4,
             Self::Xxh64 | Self::Xxh3 => 8,
@@ -94,8 +94,10 @@ pub fn unhex(digits: &str) -> Option<Vec<u8>> {
         return None;
     }
     let nibble = |b: u8| char::from(b).to_digit(16);
-    d.chunks_exact(2)
-        .map(|c| u8::try_from(nibble(c[0])? * 16 + nibble(c[1])?).ok())
+    d.as_chunks()
+        .0
+        .iter()
+        .map(|&[high, low]| u8::try_from(nibble(high)? * 16 + nibble(low)?).ok())
         .collect()
 }
 

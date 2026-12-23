@@ -223,6 +223,13 @@ impl JobsView {
                     ),
                 )
             })
+            .when(can_save_checksums(card), |this| {
+                this.child(
+                    small_button(format!("save-checksums-{id}"), "Save checksums…").on_click(
+                        cx.listener(move |this, _, window, cx| this.save_checksums(id, window, cx)),
+                    ),
+                )
+            })
             .when(
                 row.can_copy_again && matches!(row.status, RowStatus::Done | RowStatus::Cancelled),
                 |this| {
@@ -569,6 +576,13 @@ pub fn row_menu(
         PopupMenuItem::new("Open target folder")
             .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest))),
     )
+    .when(!row.running, |menu| {
+        menu.item(
+            PopupMenuItem::new("Save checksums…")
+                .disabled(!can_save_checksums(card))
+                .on_click(on_view(JobsView::save_checksums)),
+        )
+    })
     .item(
         PopupMenuItem::new("Copy again…")
             .disabled(!row.can_copy_again)
@@ -592,6 +606,12 @@ pub fn row_menu(
             )
     })
     .when_some(delete, |menu, delete| menu.separator().item(delete))
+}
+
+/// Whether `card` is a copy that ran to its end, also one that left files
+/// out: there is a checksum for each file it copied.
+pub fn can_save_checksums(card: &Card) -> bool {
+    (card.job.as_ref()).is_some_and(|j| j.state == gannet_api::v1::JobState::Done as i32)
 }
 
 /// Whether Cancel does something for `card`: a job that runs or waits,
