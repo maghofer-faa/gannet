@@ -59,11 +59,13 @@ that isn't finished is stopped, after a question. **Undo**, for a few seconds,
 brings the rows back.
 
 **New transfer** adds a draft and sets it up in the lower part: From and To side
-by side, each either this PC or a device, with the `gannet copy` options below
-them. The star beside the target makes it a favorite. **Favorites** lists those
+by side, each either this PC or a device, with an arrow between them that says
+what happens (gray until both are chosen) and the `gannet copy` options below.
+The star beside the target makes it a favorite. **Favorites** lists those
 with their free space: a click on one makes it the target, a click on its star
-takes it out of the list. The bottom line
-says how much is copied and whether it fits. **Files & Filters** shows the
+takes it out of the list. The line at the bottom of From says how much is
+copied, the one at the bottom of To where it arrives and whether it fits.
+**Files & Filters**, in From, shows the
 folders as a tree to tick, and leaves files out by type, frame range, size or
 date (days on this PC's clock; `gannet copy` takes UTC), also when the target is
 a device: the other PC is then offered only the rest. Files dragged onto From or

@@ -1308,6 +1308,62 @@ async fn files_dropped_on_the_window_become_one_local_job(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+async fn from_and_to_take_the_room_there_is_with_an_arrow_between(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "tiles", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let reel = if cfg!(windows) {
+        r"C:\scans\reel"
+    } else {
+        "/scans/reel"
+    };
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.copy_here(vec![reel.into()], window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    let bounds = |cx: &mut TestAppContext, id: &str| -> Bounds<Pixels> {
+        let id = SharedString::from(id.to_owned());
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(id).bounds()
+        })
+        .unwrap()
+    };
+    let tile = |cx: &mut TestAppContext, name: &'static str| -> Bounds<Pixels> {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find((name, draft)).bounds()
+        })
+        .unwrap()
+    };
+    let mut heights = Vec::new();
+    for (width, height) in [(820., 480.), (1100., 700.), (1600., 1000.)] {
+        cx.simulate_window_resize(handle, size(px(width), px(height)));
+        settle(cx);
+        let (from, to) = (tile(cx, "from-tile"), tile(cx, "to-tile"));
+        let arrow = bounds(cx, &format!("way-{draft}"));
+        assert_eq!((from.top(), from.bottom()), (to.top(), to.bottom()));
+        assert!(from.right() <= arrow.left() && arrow.right() <= to.left());
+        // Files & Filters is in From, Start below everything.
+        let files = bounds(cx, &format!("chip-more-{draft}"));
+        assert!(from.contains(&files.center()));
+        assert!(bounds(cx, "new-copy-start").top() >= from.bottom());
+        heights.push(from.size.height);
+    }
+    assert!(heights.is_sorted() && heights[2] > px(300.), "{heights:?}");
+    assert_eq!(label_of(cx, handle, &format!("way-{draft}")), "Copy");
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.edit_draft(draft, window, cx, |d| d.move_sources = true);
+        });
+    })
+    .unwrap();
+    settle(cx);
+    assert_eq!(label_of(cx, handle, &format!("way-{draft}")), "Move");
+}
+
+#[gpui_kit::test]
 async fn files_and_filters_shows_what_a_filter_leaves_out_and_applies_it(cx: &mut TestAppContext) {
     let (handle, view, agent) = open(cx, "files", RecentPeers::load(None)).await;
     pump(cx, &view, |v| v.has_jobs());
