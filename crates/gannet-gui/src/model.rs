@@ -201,6 +201,19 @@ impl Snapshot {
             .collect()
     }
 
+    /// The name of the PC at `address`, if this one knows it.
+    pub fn name_at(&self, address: &str) -> Option<String> {
+        let known = self.devices.as_ref().and_then(|d| {
+            (d.devices.iter()).find(|dev| dev.addresses.iter().any(|a| a == address))
+        });
+        if let Some(dev) = known.filter(|d| !d.name.is_empty()) {
+            return Some(dev.name.clone());
+        }
+        (self.info.as_ref())
+            .is_some_and(|i| !i.listen.is_empty() && i.listen == address)
+            .then(|| "This PC".to_owned())
+    }
+
     /// A job that copies something another PC sent is named by what it is
     /// and who sent it, not by the drop's token.
     pub fn name_drop(&self, row: &mut JobRow) {
@@ -213,21 +226,9 @@ impl Snapshot {
             return;
         }
         if !row.source.starts_with("drop/") {
-            // A PC this one knows goes by its name, not its address; the
-            // detail keeps the address.
-            let known = self.devices.as_ref().and_then(|d| {
-                d.devices
-                    .iter()
-                    .find(|dev| dev.addresses.contains(&row.from))
-            });
-            if let Some(dev) = known.filter(|d| !d.name.is_empty()) {
-                row.from = dev.name.clone();
-            } else if self
-                .info
-                .as_ref()
-                .is_some_and(|i| !i.listen.is_empty() && i.listen == row.from)
-            {
-                row.from = "This PC".to_owned();
+            // The detail keeps the address.
+            if let Some(name) = self.name_at(&row.from) {
+                row.from = name;
             }
             return;
         }
@@ -1539,6 +1540,22 @@ mod tests {
             streams: 3,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_known_pc_goes_by_its_name() {
+        let mut s = Snapshot::default();
+        assert_eq!(s.name_at("10.0.0.5:7700"), None);
+        s.devices = Some(gannet_api::v1::DeviceList {
+            devices: vec![gannet_api::v1::Device {
+                name: "Scanner room".into(),
+                addresses: vec!["10.0.0.5:7700".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(s.name_at("10.0.0.5:7700").as_deref(), Some("Scanner room"));
+        assert_eq!(s.name_at("10.0.0.6:7700"), None);
     }
 
     #[test]

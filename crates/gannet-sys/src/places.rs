@@ -343,10 +343,11 @@ fn xdg_dir(text: &str, key: &str, home: &Path) -> Option<PathBuf> {
 }
 
 /// The disks and shares a person would look for in the text of
-/// `/proc/self/mounts`: not the system's own mounts.
+/// `/proc/self/mounts`: not the system's own mounts, nor a second one of a
+/// disk (a btrfs subvolume) below the first.
 #[cfg(any(target_os = "linux", test))]
 fn mounted(text: &str) -> Vec<Drive> {
-    let mut found: Vec<Drive> = Vec::new();
+    let mut found: Vec<(&str, Drive)> = Vec::new();
     for line in text.lines() {
         let mut parts = line.split(' ');
         let (Some(device), Some(path), Some(fs)) = (parts.next(), parts.next(), parts.next())
@@ -364,7 +365,7 @@ fn mounted(text: &str) -> Vec<Drive> {
         let disk = device.starts_with("/dev/") && !device.starts_with("/dev/loop")
             || matches!(fs, "zfs" | "btrfs");
         let system = [
-            "/boot", "/efi", "/var", "/usr", "/etc", "/nix", "/snap", "/tmp",
+            "/boot", "/efi", "/var", "/usr", "/etc", "/nix", "/snap", "/tmp", "/swap",
         ]
         .iter()
         .any(|p| path == *p || path.starts_with(&format!("{p}/")));
@@ -383,13 +384,23 @@ fn mounted(text: &str) -> Vec<Drive> {
             kind,
         };
         // Mounted over: the later one is what is seen there.
-        match found.iter_mut().find(|d| d.path == drive.path) {
-            Some(d) => *d = drive,
-            None => found.push(drive),
+        match found.iter_mut().find(|(_, d)| d.path == drive.path) {
+            Some(d) => *d = (device, drive),
+            None => found.push((device, drive)),
         }
     }
-    found.sort_by(|a, b| a.path.cmp(&b.path));
-    found
+    found.sort_by(|(_, a), (_, b)| a.path.cmp(&b.path));
+    // The one above comes first, has the same free space and leads there.
+    let mut drives: Vec<(&str, Drive)> = Vec::new();
+    for (device, drive) in found {
+        let again = drive.kind != DriveKind::Network
+            && (drives.iter())
+                .any(|(d, above)| *d == device && drive.path.starts_with(&above.path));
+        if !again {
+            drives.push((device, drive));
+        }
+    }
+    drives.into_iter().map(|(_, d)| d).collect()
 }
 
 /// A field of `/proc/self/mounts`: spaces and the like are written `\040`.
@@ -476,6 +487,23 @@ gvfsd-fuse /run/user/1000/gvfs fuse.gvfsd-fuse rw 0 0
                 ("/run/media/me/MY STICK".to_owned(), DriveKind::Removable),
             ]
         );
+    }
+
+    #[test]
+    fn a_disks_subvolumes_are_one_drive() {
+        let text = "\
+/dev/nvme0n1p3 /home btrfs rw,subvol=/@home 0 0
+/dev/nvme0n1p3 / btrfs rw,subvol=/@ 0 0
+/dev/nvme0n1p3 /swap btrfs rw,subvol=/@swap 0 0
+/dev/nvme0n1p3 /srv/reels btrfs rw,subvol=/@reels 0 0
+/dev/sda1 /srv/raid btrfs rw,subvol=/a 0 0
+/dev/sda1 /srv/raid2 btrfs rw,subvol=/b 0 0
+/dev/sdc1 /swap btrfs rw 0 0
+";
+        let found: Vec<_> = mounted(text).into_iter().map(|d| d.path).collect();
+        // Neither of the raid's two is inside the other.
+        let expected: [PathBuf; 3] = ["/".into(), "/srv/raid".into(), "/srv/raid2".into()];
+        assert_eq!(found, expected);
     }
 
     #[test]
