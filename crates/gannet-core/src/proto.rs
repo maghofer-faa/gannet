@@ -71,9 +71,10 @@ pub fn drop_root(token: &str) -> String {
 pub fn drop_token(root: &str) -> Option<&str> {
     root.strip_prefix(DROP_ROOT_PREFIX)
 }
-/// Most entries a [`Msg::DirListing`] carries; a larger folder is cut off
-/// (and says so) to stay well under [`MAX_CONTROL`].
-pub const MAX_LISTING: usize = 5000;
+/// Most bytes of entries a [`Msg::DirListing`] carries, about 50,000 files; a
+/// larger folder is cut off (and says so). That keeps it well under
+/// [`MAX_CONTROL`], and under what the local API takes in one answer.
+pub const MAX_LISTING: usize = 3 << 20;
 /// Oldest protocol version this build still accepts.
 pub const MIN_PROTO_VERSION: u32 = 2;
 
@@ -154,6 +155,13 @@ pub struct WireDirEntry {
     pub size: u64,
     /// Modification time.
     pub mtime: UnixNanos,
+}
+
+impl WireDirEntry {
+    /// The most bytes it takes in a message, here and in the local API.
+    pub fn wire_len(&self) -> usize {
+        self.name.len() + 32
+    }
 }
 
 impl From<&ManifestEntry> for WireEntry {
@@ -392,7 +400,8 @@ pub enum Msg {
         /// Entries that can be copied (names a copy would leave out, and
         /// links, are not listed).
         entries: Vec<WireDirEntry>,
-        /// Whether the folder had more than [`MAX_LISTING`] entries.
+        /// Whether the folder had more than fit in [`MAX_LISTING`], or could
+        /// be read in time.
         truncated: bool,
     },
     /// Receiver → sender (protocol 7), right after the `Hello`s: its
