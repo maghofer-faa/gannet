@@ -45,7 +45,7 @@ use crate::proto::{
     self, ErrorCode, Frame, FrameReader, MAX_CHUNK, Msg, ProtoError, WireEntry, WireMeta,
     write_data, write_msg,
 };
-use crate::scan::{join_rel, to_unix_nanos};
+use crate::scan::{Found, join_rel, to_unix_nanos};
 use crate::sources::Source;
 
 /// Sender settings.
@@ -588,7 +588,7 @@ impl Sender {
                         }
                     }
                     Msg::ListFiles { root, path } if version >= proto::LIST_FILES_VERSION => {
-                        self.list_files(&mut conn, &root, path.as_deref(), peer.as_ref())?;
+                        self.list_files(&mut conn, &root, path.as_deref(), peer.as_ref(), version)?;
                     }
                     Msg::Pair { name } if auth::authenticates(version) => {
                         write_msg(&mut conn, &self.pair(peer, &name))?;
@@ -825,6 +825,7 @@ impl Sender {
         root: &str,
         path: Option<&str>,
         peer: Option<&Fingerprint>,
+        version: u32,
     ) -> Result<(), ProtoError> {
         let Some((export, filter)) = self.root_path(root, peer) else {
             return send_error(conn, None, ErrorCode::NoSuchRoot, not_exported(root));
@@ -843,26 +844,32 @@ impl Sender {
         };
         let stop = std::sync::atomic::AtomicBool::new(false);
         let mut batch = Vec::new();
+        let mut empty_dirs = Vec::new();
         let mut sent = std::time::Instant::now();
         let mut failed: Option<ProtoError> = None;
         let folder = folder_of(path, &dir);
-        let scanned = crate::scan::scan_stream_stoppable(&dir, &stop, |e| {
-            if failed.is_some() || left_out(&filter, folder, &e) {
+        let scanned = crate::scan::scan_stream_stoppable(&dir, &stop, |found| {
+            if failed.is_some() || left_out(&filter, folder, &found) {
                 return;
             }
-            batch.push(proto::WireEntry::from(&e));
-            if batch.len() >= proto::MAX_FILE_LIST_BATCH
+            match found {
+                Found::File(e) => batch.push(proto::WireEntry::from(&e)),
+                Found::EmptyDir(d) => empty_dirs.push(d),
+            }
+            if batch.len() + empty_dirs.len() >= proto::MAX_FILE_LIST_BATCH
                 || sent.elapsed() >= std::time::Duration::from_secs(1)
             {
                 let entries = std::mem::take(&mut batch);
-                if let Err(e) = write_msg(
-                    conn,
-                    &Msg::FileList {
-                        entries,
-                        last: false,
-                        skipped: 0,
-                    },
-                ) {
+                if let Err(e) = send_empty_dirs(conn, &mut empty_dirs, version).and_then(|_| {
+                    write_msg(
+                        conn,
+                        &Msg::FileList {
+                            entries,
+                            last: false,
+                            skipped: 0,
+                        },
+                    )
+                }) {
                     failed = Some(e);
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -873,14 +880,17 @@ impl Sender {
             return Err(e);
         }
         match scanned {
-            Ok(issues) => write_msg(
-                conn,
-                &Msg::FileList {
-                    entries: batch,
-                    last: true,
-                    skipped: issues.len() as u64,
-                },
-            ),
+            Ok(issues) => {
+                send_empty_dirs(conn, &mut empty_dirs, version)?;
+                write_msg(
+                    conn,
+                    &Msg::FileList {
+                        entries: batch,
+                        last: true,
+                        skipped: issues.len() as u64,
+                    },
+                )
+            }
             Err(e) => send_error(
                 conn,
                 None,
@@ -1062,6 +1072,9 @@ impl Sender {
     ) -> Result<bool, ProtoError> {
         let batch = self.cfg.manifest_batch.max(1);
         let mut pending: Vec<ManifestEntry> = Vec::new();
+        let mut empty_dirs: Vec<String> = Vec::new();
+        // Empty folders an older receiver is not told of by name.
+        let mut untold = 0u64;
         let mut last_flush = Instant::now();
         let mut failed: Option<ProtoError> = None;
         let flush = |pending: &mut Vec<ManifestEntry>, conn: &mut dyn Write| {
@@ -1085,8 +1098,8 @@ impl Sender {
             Source::Several(_) => None,
         };
         let mut next_id: FileId = 0;
-        let scanned = target.scan(|mut e| {
-            if failed.is_some() || left_out(&job.filter, folder, &e) {
+        let scanned = target.scan(|found| {
+            if failed.is_some() || left_out(&job.filter, folder, &found) {
                 return;
             }
             if !self.cfg.scan_delay.is_zero() {
@@ -1094,12 +1107,20 @@ impl Sender {
             }
             // The scan numbers every file it finds; the receiver asks for
             // files by their place in what it is told, without gaps.
-            e.id = next_id;
-            next_id += 1;
-            pending.push(e);
-            if pending.len() >= batch || last_flush.elapsed() >= MANIFEST_FLUSH {
-                if let Err(err) = flush(&mut pending, conn) {
-                    failed = Some(err);
+            match found {
+                Found::File(mut e) => {
+                    e.id = next_id;
+                    next_id += 1;
+                    pending.push(e);
+                }
+                Found::EmptyDir(d) => empty_dirs.push(d),
+            }
+            if pending.len() + empty_dirs.len() >= batch || last_flush.elapsed() >= MANIFEST_FLUSH {
+                match send_empty_dirs(conn, &mut empty_dirs, version)
+                    .and_then(|n| flush(&mut pending, conn).map(|()| n))
+                {
+                    Ok(n) => untold += n,
+                    Err(err) => failed = Some(err),
                 }
                 last_flush = Instant::now();
             }
@@ -1130,12 +1151,13 @@ impl Sender {
                 .bytes_total
                 .store(entries.iter().map(|e| e.size).sum(), Ordering::Relaxed);
         }
+        untold += send_empty_dirs(conn, &mut empty_dirs, version)?;
         write_msg(
             conn,
             &Msg::ManifestBatch {
                 entries: pending.iter().map(WireEntry::from).collect(),
                 last: true,
-                skipped: issues.len() as u64,
+                skipped: issues.len() as u64 + untold,
             },
         )?;
         send_meta(conn, &pending, version)?;
@@ -1160,12 +1182,34 @@ fn folder_of<'a>(path: Option<&'a str>, target: &Path) -> Option<&'a str> {
     }
 }
 
-/// Whether `filter` leaves out `e`, found by a scan of `folder` of a root.
-fn left_out(filter: &Filter, folder: Option<&str>, e: &ManifestEntry) -> bool {
+/// Whether `filter` leaves out what a scan of `folder` of a root found.
+fn left_out(filter: &Filter, folder: Option<&str>, found: &Found) -> bool {
     !filter.is_empty()
-        && filter
-            .left_out(&in_root(folder, &e.rel_path), e.size, e.mtime)
-            .is_some()
+        && match found {
+            Found::File(e) => filter
+                .left_out(&in_root(folder, &e.rel_path), e.size, e.mtime)
+                .is_some(),
+            Found::EmptyDir(d) => !filter.keeps_empty_dir(&in_root(folder, d)),
+        }
+}
+
+/// Name the empty folders in `dirs`, which is empty afterwards, to a
+/// receiver that knows of them. Returns how many one that does not was not
+/// told of.
+fn send_empty_dirs(
+    conn: &mut (impl Write + ?Sized),
+    dirs: &mut Vec<String>,
+    version: u32,
+) -> Result<u64, ProtoError> {
+    let paths = std::mem::take(dirs);
+    if paths.is_empty() {
+        return Ok(0);
+    }
+    if version < proto::EMPTY_DIRS_VERSION {
+        return Ok(paths.len() as u64);
+    }
+    write_msg(conn, &Msg::EmptyDirs { paths })?;
+    Ok(0)
 }
 
 /// Protocol 4: the metadata of the batch just sent.
@@ -1793,6 +1837,9 @@ mod tests {
         fr: FrameReader,
         version: u32,
         metas: Vec<WireMeta>,
+        empty_dirs: Vec<String>,
+        /// What the last batch said.
+        skipped: u64,
     }
 
     #[derive(Debug, PartialEq)]
@@ -1818,6 +1865,8 @@ mod tests {
                 fr: FrameReader::new(),
                 version,
                 metas: Vec::new(),
+                empty_dirs: Vec::new(),
+                skipped: 0,
             };
             c.send(&Msg::Hello {
                 min_version: proto::MIN_PROTO_VERSION,
@@ -1885,10 +1934,14 @@ mod tests {
             let mut batches = 0;
             loop {
                 match self.recv() {
+                    Got::Msg(Msg::EmptyDirs { paths }) => self.empty_dirs.extend(paths),
                     Got::Msg(Msg::ManifestBatch {
-                        entries: e, last, ..
+                        entries: e,
+                        last,
+                        skipped,
                     }) => {
                         batches += 1;
+                        self.skipped = skipped;
                         // Protocol 4: the batch's metadata follows it.
                         match if self.version >= 4 {
                             self.recv()
@@ -2143,6 +2196,22 @@ mod tests {
         assert_eq!(c.metas[0], WireMeta::from(&crate::scan::file_meta(&first)));
         assert_eq!(c.metas[0].mode.is_some(), cfg!(unix));
         assert_eq!(c.metas[0].attrs.is_some(), cfg!(windows));
+    }
+
+    #[test]
+    fn empty_folders_are_named_or_only_counted_for_older_peers() {
+        let f = fixture(2);
+        for d in ["later/a", "later/b", "zz"] {
+            fs::create_dir_all(f.root.join(d)).unwrap();
+        }
+        let mut c = Client::connect(f.addr);
+        assert_eq!(c.open(None).1.len(), FILES.len());
+        assert_eq!(c.empty_dirs, ["later/a", "later/b", "zz"]);
+        assert_eq!(c.skipped, 0);
+        let mut c = Client::connect_as(f.addr, proto::EMPTY_DIRS_VERSION - 1);
+        assert_eq!(c.open(None).1.len(), FILES.len());
+        assert!(c.empty_dirs.is_empty());
+        assert_eq!(c.skipped, 3);
     }
 
     #[test]

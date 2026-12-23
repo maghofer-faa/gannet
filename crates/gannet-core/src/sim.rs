@@ -74,6 +74,8 @@ pub struct SimFs {
     plan: Rc<CrashPlan>,
     next_ino: u64,
     names: BTreeMap<String, u64>,
+    /// Folders made on their own; those of files are not kept track of.
+    dirs: std::collections::BTreeSet<String>,
     durable_names: BTreeMap<String, u64>,
     inodes: HashMap<u64, Inode>,
 }
@@ -84,6 +86,7 @@ impl SimFs {
             plan,
             next_ino: 1,
             names: BTreeMap::new(),
+            dirs: Default::default(),
             durable_names: BTreeMap::new(),
             inodes: HashMap::new(),
         }
@@ -131,6 +134,15 @@ impl DestFs for SimFs {
         self.next_ino += 1;
         self.inodes.insert(ino, Inode::default());
         self.names.insert(path.to_string(), ino);
+        Ok(())
+    }
+
+    fn create_dir(&mut self, path: &str) -> io::Result<()> {
+        self.plan.tick()?;
+        if self.names.contains_key(path) {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        self.dirs.insert(path.to_string());
         Ok(())
     }
 

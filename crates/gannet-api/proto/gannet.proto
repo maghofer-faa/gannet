@@ -185,6 +185,9 @@ message PreviewPage {
   // does not know `tree` leaves both empty.
   repeated TreeEntry sources = 10;
   repeated TreeFolderPage folders = 11;
+  // Folders with nothing in them, and those of them copied.
+  uint64 empty_folders = 12;
+  uint64 included_empty_folders = 13;
 }
 
 message TreeFolderPage {
@@ -206,6 +209,10 @@ message TreeEntry {
   uint64 included_bytes = 6;
   // For a file left out: why.
   string why = 7;
+  // For a folder: the empty ones in it at any depth (1 for one that is
+  // empty itself), and those copied.
+  uint64 empty_folders = 8;
+  uint64 included_empty_folders = 9;
 }
 
 message ExtensionCount {
@@ -854,6 +861,8 @@ message JobStatus {
   // does not count them.
   uint64 bytes_to_read_back = 36;
   uint64 bytes_read_back = 37;
+  // Empty folders of the source that are at the destination now.
+  uint64 empty_folders = 38;
 }
 
 message LogLine {

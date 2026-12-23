@@ -2,7 +2,7 @@
 //!
 //! The scanner produces a [`Manifest`]: every regular file under the root, in
 //! a stable order (depth-first, names sorted within each directory), with sizes and mtimes taken at
-//! scan time. Entries whose names cannot be written safely on any destination
+//! scan time, and every directory with nothing in it. Entries whose names cannot be written safely on any destination
 //! platform are not silently dropped; they are reported as [`ScanIssue`]s so
 //! the caller can show them and decide whether to proceed.
 //!
@@ -98,6 +98,15 @@ pub fn validate_rel_path(rel: &str) -> Result<(), PathProblem> {
     Ok(())
 }
 
+/// Check that `rel` is a safe, portable, `/`-separated relative directory
+/// path. Unlike a file, a directory may be called `x.partial`.
+pub fn validate_rel_dir(rel: &str) -> Result<(), PathProblem> {
+    if rel.is_empty() {
+        return Err(PathProblem::Empty);
+    }
+    rel.split('/').try_for_each(check_component)
+}
+
 /// Join a validated relative path onto a platform root.
 pub fn join_rel(root: &Path, rel: &str) -> PathBuf {
     let mut p = root.to_path_buf();
@@ -138,12 +147,25 @@ pub enum ScanIssue {
     },
 }
 
+/// What a scan hands on, as soon as it is known.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Found {
+    /// A file to transfer.
+    File(ManifestEntry),
+    /// A directory below the root with nothing at all in it, by its path
+    /// relative to the root. One whose content was left out (a link, a bad
+    /// name) is not empty.
+    EmptyDir(String),
+}
+
 /// Result of scanning a source tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
     /// Files to transfer in manifest order (depth-first, names sorted within
     /// each directory), with IDs `0..len`.
     pub entries: Vec<ManifestEntry>,
+    /// Directories below the root with nothing in them, in the same order.
+    pub empty_dirs: Vec<String>,
     /// Everything that was left out or needs attention.
     pub issues: Vec<ScanIssue>,
 }
@@ -215,18 +237,21 @@ pub(crate) fn to_unix_nanos(t: SystemTime) -> UnixNanos {
 ///
 /// Only a failure to read `root` itself is an error; problems below it are
 /// collected in [`Manifest::issues`]. Symlinks are not followed (they are
-/// reported as skipped). Empty directories are not recorded.
+/// reported as skipped).
 pub fn scan(root: &Path) -> io::Result<Manifest> {
-    let mut entries = Vec::new();
-    let issues = scan_stream(root, |e| entries.push(e))?;
-    Ok(Manifest { entries, issues })
+    let mut found = Manifest::default();
+    found.issues = scan_stream(root, |f| match f {
+        Found::File(e) => found.entries.push(e),
+        Found::EmptyDir(d) => found.empty_dirs.push(d),
+    })?;
+    Ok(found)
 }
 
 /// Like [`scan`], but hands each entry to `emit` as soon as it is known, so
-/// a transfer can start before the scan ends. Entries come in manifest order
+/// a transfer can start before the scan ends. Files come in manifest order
 /// (depth-first, names sorted within each directory) with IDs `0, 1, 2, …`.
 /// Returns the issues, sorted by path.
-pub fn scan_stream(root: &Path, emit: impl FnMut(ManifestEntry)) -> io::Result<Vec<ScanIssue>> {
+pub fn scan_stream(root: &Path, emit: impl FnMut(Found)) -> io::Result<Vec<ScanIssue>> {
     scan_until(root, None, emit)
 }
 
@@ -235,7 +260,7 @@ pub fn scan_stream(root: &Path, emit: impl FnMut(ManifestEntry)) -> io::Result<V
 pub fn scan_stream_stoppable(
     root: &Path,
     stop: &std::sync::atomic::AtomicBool,
-    emit: impl FnMut(ManifestEntry),
+    emit: impl FnMut(Found),
 ) -> io::Result<Vec<ScanIssue>> {
     scan_until(root, Some(stop), emit)
 }
@@ -243,7 +268,7 @@ pub fn scan_stream_stoppable(
 fn scan_until(
     root: &Path,
     stop: Option<&std::sync::atomic::AtomicBool>,
-    mut emit: impl FnMut(ManifestEntry),
+    mut emit: impl FnMut(Found),
 ) -> io::Result<Vec<ScanIssue>> {
     let meta = fs::symlink_metadata(root)?;
     let mut w = Walker {
@@ -289,7 +314,7 @@ fn scan_until(
 /// with. One that cannot be read is an issue, the others are listed.
 pub(crate) fn scan_several<'a>(
     sources: impl IntoIterator<Item = (&'a str, &'a Path)>,
-    mut emit: impl FnMut(ManifestEntry),
+    mut emit: impl FnMut(Found),
 ) -> Vec<ScanIssue> {
     let mut w = Walker {
         emit: &mut emit,
@@ -317,7 +342,7 @@ pub(crate) fn scan_several<'a>(
 }
 
 struct Walker<'a> {
-    emit: &'a mut dyn FnMut(ManifestEntry),
+    emit: &'a mut dyn FnMut(Found),
     next_id: FileId,
     /// Lowercased path → first path seen with it (case collisions).
     seen: HashMap<String, String>,
@@ -340,13 +365,13 @@ impl Walker<'_> {
         }
         let id = self.next_id;
         self.next_id += 1;
-        (self.emit)(ManifestEntry {
+        (self.emit)(Found::File(ManifestEntry {
             id,
             rel_path,
             size: meta.len(),
             mtime: meta.modified().map_or(0, to_unix_nanos),
             meta: file_meta(meta),
-        });
+        }));
     }
 
     fn walk(&mut self, dir: &Path, prefix: &str) {
@@ -364,14 +389,23 @@ impl Walker<'_> {
         // time (on a share especially), so sort names first and emit each
         // file as soon as its metadata is in.
         let mut listed = Vec::new();
+        let mut unread = false;
         for entry in rd {
             match entry {
                 Ok(e) => listed.push(e),
-                Err(e) => self.issues.push(ScanIssue::Io {
-                    path: prefix.to_owned(),
-                    msg: e.to_string(),
-                }),
+                Err(e) => {
+                    unread = true;
+                    self.issues.push(ScanIssue::Io {
+                        path: prefix.to_owned(),
+                        msg: e.to_string(),
+                    });
+                }
             }
+        }
+        // The root itself is always there at the destination.
+        let rel = prefix.trim_end_matches('/');
+        if listed.is_empty() && !unread && !rel.is_empty() {
+            (self.emit)(Found::EmptyDir(rel.to_owned()));
         }
         listed.sort_by_key(|e| e.file_name());
         for entry in listed {
@@ -489,8 +523,11 @@ mod tests {
         write(root, "reel1/f_0000.dpx", 5);
         write(root, "top.mov", 1);
         fs::create_dir_all(root.join("empty")).unwrap();
+        fs::create_dir_all(root.join("reel1/later/a.partial")).unwrap();
 
         let m = scan(root).unwrap();
+        // Only those with nothing in them: the others come with these.
+        assert_eq!(m.empty_dirs, ["empty", "reel1/later/a.partial"]);
         let paths: Vec<_> = m.entries.iter().map(|e| e.rel_path.as_str()).collect();
         assert_eq!(
             paths,
@@ -514,6 +551,17 @@ mod tests {
         );
         assert_eq!(m.entries[3].mtime, want);
         assert!(want > 0);
+    }
+
+    #[test]
+    fn a_folder_with_only_things_left_out_is_not_empty() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(tmp.path(), "a/x.dpx.partial", 3);
+        let m = scan(tmp.path()).unwrap();
+        assert_eq!((m.empty_dirs.len(), m.issues.len()), (0, 1), "{m:?}");
+        // An empty root has no name to tell.
+        fs::remove_dir_all(tmp.path().join("a")).unwrap();
+        assert_eq!(scan(tmp.path()).unwrap(), Manifest::default());
     }
 
     #[test]

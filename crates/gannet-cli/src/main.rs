@@ -250,6 +250,12 @@ fn report(s: &JobStatus) -> ExitCode {
             for r in &s.renamed {
                 println!("RENAMED {} -> {}", r.path, r.new_path);
             }
+            if s.empty_folders > 0 {
+                println!(
+                    "empty folders created or already there: {}",
+                    s.empty_folders
+                );
+            }
             if s.filtered > 0 {
                 println!("{} files left out by the filter", s.filtered);
             }

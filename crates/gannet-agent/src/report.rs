@@ -106,6 +106,8 @@ pub struct JobReport {
     pub flagged: Vec<FileNote>,
     /// Files that failed (not copied).
     pub failed: Vec<FileNote>,
+    /// Empty folders of the source that are at the destination now.
+    pub empty_folders: u64,
     /// Entries the sender's scan left out (bad names, links, unreadable).
     pub sender_skipped: u64,
     /// Files the job's filter left out.
@@ -205,6 +207,7 @@ mod tests {
                 reason: "changed at source".into(),
             }],
             failed: vec![],
+            empty_folders: 0,
             sender_skipped: 0,
             filtered: 2,
             filter: "include *.dpx".into(),

@@ -668,6 +668,8 @@ async fn files_a_filter_leaves_out_are_not_sent() {
     for f in left_out {
         std::fs::write(reel.join(f), b"private").unwrap();
     }
+    std::fs::create_dir_all(reel.join("later")).unwrap();
+    std::fs::create_dir_all(reel.join("proxy/later")).unwrap();
     let filter = Filter {
         exclude: vec!["*.txt".into(), "proxy/**".into()],
         ..Default::default()
@@ -729,6 +731,7 @@ async fn files_a_filter_leaves_out_are_not_sent() {
         assert!(!got.join(f).exists(), "{f}");
     }
     assert!(!got.join("proxy").exists());
+    assert!(got.join("later").is_dir(), "an empty folder goes along");
 
     // Nothing left to send: say so instead of offering an empty folder.
     a.send_drop(SendDropRequest {

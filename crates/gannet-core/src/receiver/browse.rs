@@ -141,8 +141,8 @@ pub fn list_dir(
     }
 }
 
-/// Every file under `path` of export `root` (protocol 9), handed to
-/// `emit` batch by batch as the sender scans. Stops (and hangs up) soon
+/// Every file under `path` of export `root` (protocol 9), and every empty
+/// folder (protocol 10), handed to `emit` batch by batch as the sender scans. Stops (and hangs up) soon
 /// after `stop` is set. Returns how many entries a copy would skip.
 pub fn list_files(
     addr: SocketAddr,
@@ -150,7 +150,7 @@ pub fn list_files(
     root: &str,
     path: Option<&str>,
     stop: &std::sync::atomic::AtomicBool,
-    mut emit: impl FnMut(Vec<proto::WireEntry>),
+    mut emit: impl FnMut(Vec<proto::WireEntry>, Vec<String>),
 ) -> Result<u64> {
     let (mut conn, mut fr, version, _) = open(addr, cfg)?;
     if version < proto::LIST_FILES_VERSION {
@@ -180,12 +180,13 @@ pub fn list_files(
                 last,
                 skipped,
             } => {
-                emit(entries);
+                emit(entries, Vec::new());
                 if last {
                     let _ = write_msg(&mut conn, &Msg::Bye);
                     return Ok(skipped);
                 }
             }
+            Msg::EmptyDirs { paths } => emit(Vec::new(), paths),
             Msg::Error { msg, .. } => return Err(Error::Network(msg)),
             other => return Err(unexpected(&other)),
         }
