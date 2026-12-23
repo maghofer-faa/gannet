@@ -1,4 +1,4 @@
-![gannet](docs/images/banner.jpg)
+![gannet](docs/images/banner.png)
 
 # gannet
 

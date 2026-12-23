@@ -107,3 +107,9 @@ needs a release that everyone installs by hand.
 The icon files are in `crates/gannet-gui/assets/icon`: `gannet.ico` for the
 Windows program, window and installer, `gannet-64.png` for the title bar,
 `gannet-256.png` for the AppImage and `gannet-1024.png` for the macOS app.
+
+They are drawn from two sources there. `gannet.svg` is the icon, and
+`gannet-small.svg` is a simpler drawing, without pupils, for where the icon is
+24 pixels or less: the 16, 20 and 24 pixel images in `gannet.ico`, and
+`gannet-64.png`, which the title bar shows at 16. The banner in the README is
+`docs/images/banner.png`, drawn from `banner.svg` beside it.
