@@ -3709,6 +3709,7 @@ fn bars_fit(window: &mut Window, cx: &mut App, start: Pixels, end: Pixels) {
     let mut left = start;
     for id in [
         "new-copy",
+        "check-files",
         "tool-pause",
         "tool-resume",
         "tool-cancel",

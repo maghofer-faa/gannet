@@ -1949,7 +1949,7 @@ impl JobsView {
                 Button::new("new-copy")
                     .small()
                     .icon(IconName::Plus)
-                    .label("New transfer")
+                    .label(if narrow { "New" } else { "New transfer" })
                     .tooltip(shortcut_hint("New transfer", "N"))
                     .disabled(!connected)
                     .on_click(cx.listener(|this, _, window, cx| {
