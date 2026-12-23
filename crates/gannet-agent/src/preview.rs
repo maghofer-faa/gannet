@@ -14,6 +14,7 @@ use gannet_api::v1::{
 };
 use gannet_core::filter::{Filter, extension};
 use gannet_core::receiver::browse::BrowseConfig;
+use gannet_core::scan::Found;
 
 /// What a preview lists.
 #[derive(Debug, Clone)]
@@ -78,6 +79,9 @@ pub struct Listing {
     sources: Vec<String>,
     source: Source,
     files: Mutex<Vec<Item>>,
+    /// Folders with nothing in them: the source, and the path inside it
+    /// ("" for the source itself).
+    empty_dirs: Mutex<Vec<(usize, String)>>,
     /// The sources, once looked at.
     roots: Mutex<Vec<Root>>,
     done: AtomicBool,
@@ -111,6 +115,12 @@ fn count(entry: &mut TreeEntry, size: u64, included: bool) {
     }
 }
 
+/// Count an empty folder in `entry`.
+fn count_empty_dir(entry: &mut TreeEntry, included: bool) {
+    entry.empty_folders += 1;
+    entry.included_empty_folders += u64::from(included);
+}
+
 #[derive(Debug)]
 struct Item {
     source: usize,
@@ -138,6 +148,7 @@ impl Previews {
             sources,
             source,
             files: Mutex::new(Vec::new()),
+            empty_dirs: Mutex::new(Vec::new()),
             roots: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -196,7 +207,8 @@ impl Listing {
                     root,
                     path.as_deref(),
                     &self.stop,
-                    |batch| {
+                    |batch, dirs| {
+                        lock(&self.empty_dirs).extend(dirs.into_iter().map(|d| (0, d)));
                         let mut files = lock(&self.files);
                         if files.len() + batch.len() > MAX_FILES {
                             self.stop.store(true, Ordering::Relaxed);
@@ -239,7 +251,13 @@ impl Listing {
         *lock(&self.roots) = roots;
         for (ix, source) in paths.iter().enumerate() {
             let path = Path::new(source);
-            let result = gannet_core::scan::scan_stream_stoppable(path, &self.stop, |e| {
+            let mut found_any = false;
+            let result = gannet_core::scan::scan_stream_stoppable(path, &self.stop, |found| {
+                found_any = true;
+                let e = match found {
+                    Found::File(e) => e,
+                    Found::EmptyDir(d) => return lock(&self.empty_dirs).push((ix, d)),
+                };
                 let mut files = lock(&self.files);
                 if files.len() >= MAX_FILES {
                     self.stop.store(true, Ordering::Relaxed);
@@ -252,8 +270,18 @@ impl Listing {
                     mtime: e.mtime,
                 });
             });
-            if let Err(e) = result {
-                *lock(&self.error) = Some(format!("{source}: {e}"));
+            match result {
+                Ok(issues) => {
+                    // The source itself is empty, which the scan doesn't tell.
+                    if !found_any
+                        && issues.is_empty()
+                        && !self.stop.load(Ordering::Relaxed)
+                        && path.is_dir()
+                    {
+                        lock(&self.empty_dirs).push((ix, String::new()));
+                    }
+                }
+                Err(e) => *lock(&self.error) = Some(format!("{source}: {e}")),
             }
             if self.stop.load(Ordering::Relaxed) {
                 if lock(&self.files).len() >= MAX_FILES {
@@ -368,6 +396,25 @@ impl Listing {
                 });
             }
             page.shown += 1;
+        }
+        let empty_dirs = lock(&self.empty_dirs);
+        for (source, rel) in empty_dirs.iter() {
+            let included = filter_of(*source).keeps_empty_dir(rel);
+            page.empty_folders += 1;
+            page.included_empty_folders += u64::from(included);
+            if let Some(root) = page.sources.get_mut(*source) {
+                count_empty_dir(root, included);
+            }
+            // The folders it is in, from its source down, and itself.
+            let ends = rel.match_indices('/').map(|(i, _)| i).chain([rel.len()]);
+            let mut folder = "";
+            for end in ends.filter(|_| !rel.is_empty() && !wanted.is_empty()) {
+                if let Some(&ix) = wanted.get(&(*source, folder)) {
+                    let name = rel[folder.len()..end].trim_start_matches('/');
+                    count_empty_dir(children[ix].dirs.entry(name).or_default(), included);
+                }
+                folder = &rel[..end];
+            }
         }
         let mut exts: Vec<ExtensionCount> = by_ext
             .into_iter()
@@ -489,6 +536,60 @@ mod tests {
         // Keeping other files keeps the sound.
         filter.frames_keep_other = true;
         assert_eq!(l.page(&[filter], &show(0, 1)).included, 3);
+    }
+
+    #[test]
+    fn empty_folders_are_counted_and_in_the_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in ["a/later/one", "a/later/two", "bare"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        std::fs::write(dir.path().join("a/x.mov"), b"xy").unwrap();
+        let source = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+        let l = wait(Source::Local(vec![source("a"), source("bare")]));
+        let filters = [
+            Filter {
+                picks: gannet_core::filter::Picks::new([("later/two".to_owned(), false)]),
+                ..Default::default()
+            },
+            Filter::default(),
+        ];
+        let folder = |path: &str| TreeFolder {
+            source: 0,
+            path: path.into(),
+            limit: 9,
+        };
+        let p = l.page(
+            &filters,
+            &Ask {
+                tree: true,
+                folders: vec![folder(""), folder("later")],
+                ..Default::default()
+            },
+        );
+        assert_eq!((p.files, p.included), (1, 1));
+        assert_eq!((p.empty_folders, p.included_empty_folders), (3, 2));
+        let short = |v: &[TreeEntry]| -> Vec<(String, bool, u64, u64, u64)> {
+            v.iter()
+                .map(|e| {
+                    let (all, some) = (e.empty_folders, e.included_empty_folders);
+                    (e.name.clone(), e.dir, e.files, all, some)
+                })
+                .collect()
+        };
+        let row = |n: &str, dir, files, all, some| (n.to_owned(), dir, files, all, some);
+        assert_eq!(
+            short(&p.sources),
+            [row("a", true, 1, 2, 1), row("bare", true, 0, 1, 1)]
+        );
+        assert_eq!(
+            short(&p.folders[0].entries),
+            [row("later", true, 0, 2, 1), row("x.mov", false, 1, 0, 0)]
+        );
+        assert_eq!(
+            short(&p.folders[1].entries),
+            [row("one", true, 0, 1, 1), row("two", true, 0, 1, 0)]
+        );
     }
 
     #[test]

@@ -2414,6 +2414,7 @@ dependencies = [
  "prost",
  "rcgen",
  "rpassword",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",

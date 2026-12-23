@@ -19,6 +19,7 @@ use gannet_api::identity::{fingerprint_hex, parse_fingerprint};
 use gannet_api::v1::Filter as ApiFilter;
 use gannet_core::auth::{Expect, Fingerprint, LocalKey, random_token};
 use gannet_core::receiver::browse::{self, BrowseConfig};
+use gannet_core::scan::Found;
 use gannet_core::sender::{DropExport, DropHandler, Offer, Sender};
 use serde::{Deserialize, Serialize};
 
@@ -532,17 +533,19 @@ impl Drops {
             Err(why) => return fail(why),
         };
         let (mut files, mut bytes, mut left_out) = (0u64, 0u64, 0u64);
-        if let Err(e) = gannet_core::scan::scan_stream(&d.path, |e| {
-            if filter.keeps(&e) {
+        let mut empty_dirs = 0u64;
+        if let Err(e) = gannet_core::scan::scan_stream(&d.path, |found| match found {
+            Found::File(e) if filter.keeps(&e) => {
                 files += 1;
                 bytes += e.size;
-            } else {
-                left_out += 1;
             }
+            Found::File(_) => left_out += 1,
+            Found::EmptyDir(d) if filter.keeps_empty_dir(&d) => empty_dirs += 1,
+            Found::EmptyDir(_) => {}
         }) {
             return fail(format!("cannot read {}: {e}", d.path.display()));
         }
-        if files == 0 && left_out > 0 {
+        if files == 0 && empty_dirs == 0 && left_out > 0 {
             return fail("the filters leave out every file".into());
         }
         // Who is at the address, unless the caller said.

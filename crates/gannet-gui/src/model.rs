@@ -201,6 +201,19 @@ impl Snapshot {
             .collect()
     }
 
+    /// The name of the PC at `address`, if this one knows it.
+    pub fn name_at(&self, address: &str) -> Option<String> {
+        let known = self.devices.as_ref().and_then(|d| {
+            (d.devices.iter()).find(|dev| dev.addresses.iter().any(|a| a == address))
+        });
+        if let Some(dev) = known.filter(|d| !d.name.is_empty()) {
+            return Some(dev.name.clone());
+        }
+        (self.info.as_ref())
+            .is_some_and(|i| !i.listen.is_empty() && i.listen == address)
+            .then(|| "This PC".to_owned())
+    }
+
     /// A job that copies something another PC sent is named by what it is
     /// and who sent it, not by the drop's token.
     pub fn name_drop(&self, row: &mut JobRow) {
@@ -213,21 +226,9 @@ impl Snapshot {
             return;
         }
         if !row.source.starts_with("drop/") {
-            // A PC this one knows goes by its name, not its address; the
-            // detail keeps the address.
-            let known = self.devices.as_ref().and_then(|d| {
-                d.devices
-                    .iter()
-                    .find(|dev| dev.addresses.contains(&row.from))
-            });
-            if let Some(dev) = known.filter(|d| !d.name.is_empty()) {
-                row.from = dev.name.clone();
-            } else if self
-                .info
-                .as_ref()
-                .is_some_and(|i| !i.listen.is_empty() && i.listen == row.from)
-            {
-                row.from = "This PC".to_owned();
+            // The detail keeps the address.
+            if let Some(name) = self.name_at(&row.from) {
+                row.from = name;
             }
             return;
         }
@@ -1308,6 +1309,20 @@ pub fn files_text(n: u64) -> String {
     format!("{} file{}", thousands(n), if n == 1 { "" } else { "s" })
 }
 
+/// What is copied: "1,240 files", "1,240 files, 2 empty folders", or only
+/// "2 empty folders". `files` is their number as text, for `n` of them.
+pub fn with_empty_folders(files: String, n: u64, empty: u64) -> String {
+    let folders = match empty {
+        0 => return files,
+        1 => "1 empty folder".to_owned(),
+        _ => format!("{} empty folders", thousands(empty)),
+    };
+    match n {
+        0 => folders,
+        _ => format!("{files}, {folders}"),
+    }
+}
+
 /// How the two sides of a conflict differ, in two words, and each side in
 /// a line: size and when it was changed, in this PC's time.
 pub fn conflict_lines(c: &gannet_api::v1::ConflictFile) -> (String, String, String) {
@@ -1384,11 +1399,12 @@ pub fn detail_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
         facts.push(("Streams", job.streams.to_string()));
     }
     // Every file the job looked at lands in one of these, so they add up to
-    // the files total once it ended.
+    // the files total once it ended. (Empty folders are no files.)
     let counts = [
         ("Verified", job.verified),
         ("Skipped", job.skipped),
         ("Already there", job.identical),
+        ("Empty folders", job.empty_folders),
         ("Conflicts", job.conflicts.len() as u64),
         ("Failed", job.failed.len() as u64),
         ("Changed during the copy", job.flagged.len() as u64),
@@ -1539,6 +1555,22 @@ mod tests {
             streams: 3,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn a_known_pc_goes_by_its_name() {
+        let mut s = Snapshot::default();
+        assert_eq!(s.name_at("10.0.0.5:7700"), None);
+        s.devices = Some(gannet_api::v1::DeviceList {
+            devices: vec![gannet_api::v1::Device {
+                name: "Scanner room".into(),
+                addresses: vec!["10.0.0.5:7700".into()],
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        assert_eq!(s.name_at("10.0.0.5:7700").as_deref(), Some("Scanner room"));
+        assert_eq!(s.name_at("10.0.0.6:7700"), None);
     }
 
     #[test]
@@ -2142,5 +2174,14 @@ mod tests {
             "{help}"
         );
         assert!(access_denied_help("").starts_with("This account may not use"));
+    }
+
+    #[test]
+    fn empty_folders_are_told_beside_the_files() {
+        let text = |n, empty| with_empty_folders(files_text(n), n, empty);
+        assert_eq!(text(1240, 0), "1,240 files");
+        assert_eq!(text(1, 1), "1 file, 1 empty folder");
+        assert_eq!(text(0, 1200), "1,200 empty folders");
+        assert_eq!(text(0, 0), "0 files");
     }
 }

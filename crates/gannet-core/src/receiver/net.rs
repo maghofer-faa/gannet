@@ -366,6 +366,11 @@ pub struct ReceiveReport {
     pub bytes: u64,
     /// Entries the sender's scan left out (bad names, links, unreadable).
     pub sender_skipped: u64,
+    /// Folders with nothing in them at the source that are at the
+    /// destination now, made by this run or there before.
+    pub empty_dirs: Vec<String>,
+    /// The sender is too old to say which of its folders are empty.
+    pub empty_dirs_untold: bool,
     /// Files the job's [`Filter`] left out.
     pub filtered: u64,
     /// Part of `skipped`: files not copied because the destination already
@@ -449,6 +454,8 @@ enum Event {
     WorkerDone { error: Option<Stop> },
     /// More of the manifest arrived.
     Batch(Vec<ManifestEntry>),
+    /// Folders of the source with nothing in them.
+    EmptyDirs(Vec<String>),
     /// The manifest is complete; its stream can now fetch files too.
     ManifestEnd { conn: Box<Conn>, skipped: u64 },
     /// The manifest stream failed; files already listed are still fetched.
@@ -668,6 +675,7 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
     };
     // Older senders cannot continue a file part way.
     let can_resume = first.version >= 5;
+    let empty_dirs_untold = first.version < proto::EMPTY_DIRS_VERSION;
     if cfg.metadata.any() && first.version < 4 {
         return Err(Error::Network(
             "the sender's agent is too old to copy creation times or attributes \
@@ -681,7 +689,10 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
     recover(journal, fs)?;
     let mut planner = Planner::new(journal)?;
     let progress = cfg.progress.clone().unwrap_or_default();
-    let mut report = ReceiveReport::default();
+    let mut report = ReceiveReport {
+        empty_dirs_untold,
+        ..Default::default()
+    };
 
     let auto = cfg.streams == 0;
     let mut tuner = Tuner::new(
@@ -789,6 +800,8 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         let mut window_bytes = progress.bytes_done.load(Ordering::Relaxed);
         // An event read while gathering a commit group, handled next.
         let mut held: Option<Event> = None;
+        // Files and bytes of the manifest that are fetched, for the sender.
+        let mut wanted = (0u64, 0u64);
 
         while workers > 0 || listing.load(Ordering::Relaxed) {
             if auto && window_start.elapsed() >= cfg.tune_window {
@@ -984,6 +997,8 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                     }
                     let total: u64 = entries.iter().map(|e| e.size).sum();
                     let pending: u64 = work.iter().map(|w| w.entry.size - w.resume_at).sum();
+                    wanted.0 += work.len() as u64;
+                    wanted.1 += pending;
                     Progress::add(&progress.files_total, entries.len() as u64);
                     Progress::add(&progress.bytes_total, total);
                     Progress::add(&progress.files_done, skipped + kept);
@@ -1020,9 +1035,29 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                         }
                     }
                 }
+                Event::EmptyDirs(paths) => {
+                    for path in paths {
+                        if !cfg.filter.keeps_empty_dir(&path) {
+                            continue;
+                        }
+                        match fs.create_dir(&path) {
+                            Ok(()) => report.empty_dirs.push(path),
+                            Err(e) => {
+                                Progress::add(&progress.files_failed, 1);
+                                report
+                                    .failed
+                                    .push((path, format!("cannot create the folder: {e}")));
+                            }
+                        }
+                    }
+                }
                 Event::ManifestEnd { mut conn, skipped } => {
                     report.sender_skipped = skipped;
                     listing.store(false, Ordering::Relaxed);
+                    if conn.version >= proto::WANTED_VERSION {
+                        let (files, bytes) = wanted;
+                        let _ = conn.send(&Msg::Wanted { files, bytes });
+                    }
                     if workers < tuner.streams() && !progress.is_cancelled() {
                         start(*conn, &mut workers);
                         tuner.set_actual(pool.running.load(Ordering::Relaxed));
@@ -1109,6 +1144,9 @@ fn read_manifest(mut conn: Conn, tx: &mpsc::Sender<Event>) {
                     });
                     return;
                 }
+            }
+            Ok(Msg::EmptyDirs { paths }) => {
+                let _ = tx.send(Event::EmptyDirs(paths));
             }
             Ok(Msg::Error { msg, .. }) => {
                 let _ = tx.send(Event::ManifestFailed(format!("sender: {msg}").into()));

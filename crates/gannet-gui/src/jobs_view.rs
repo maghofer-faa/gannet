@@ -425,6 +425,10 @@ impl JobsView {
                     if matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. })
                         && this.editing_dest.take().is_some()
                     {
+                        // The field is gone; the shortcuts keep working.
+                        if matches!(event, InputEvent::PressEnter { .. }) {
+                            this.focus.focus(window, cx);
+                        }
                         cx.notify();
                     }
                     // Ctrl+Enter in the target field starts the draft.
@@ -1320,7 +1324,13 @@ impl JobsView {
             .iter()
             .map(|id| extra[id].row.clone())
             .collect();
-        rows.extend(self.drafts.list().iter().map(crate::drafts::row));
+        rows.extend(self.drafts.list().iter().map(|d| {
+            let mut row = crate::drafts::row(d);
+            if let Some(name) = snapshot.name_at(&row.from) {
+                row.from = name;
+            }
+            row
+        }));
         rows.extend(later.iter().map(|(_, id)| extra[id].row.clone()));
         rows.extend(snapshot.rows());
         let ended_at = |id: u64| -> Option<u64> {

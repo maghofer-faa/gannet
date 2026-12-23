@@ -8,8 +8,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::manifest::ManifestEntry;
-use crate::scan::{self, PathProblem, ScanIssue, join_rel, validate_rel_path};
+use crate::scan::{self, Found, PathProblem, ScanIssue, join_rel, validate_rel_path};
 
 /// Several files and folders copied as one job, by the names they get.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,7 +63,7 @@ impl Several {
         self.0.iter().map(|(n, p)| (n.as_str(), p.as_path()))
     }
 
-    /// The file the manifest calls `rel`.
+    /// The file or folder the manifest calls `rel`.
     fn file(&self, rel: &str) -> Option<PathBuf> {
         let (name, inside) = match rel.split_once('/') {
             Some((name, inside)) => (name, Some(inside)),
@@ -102,7 +101,7 @@ impl Source {
         }
     }
 
-    /// Where the file called `rel` in the manifest is.
+    /// Where the file or folder called `rel` in the manifest is.
     pub fn file(&self, rel: &str) -> Option<PathBuf> {
         match self {
             Self::One(p) if p.is_file() => Some(p.clone()),
@@ -111,8 +110,8 @@ impl Source {
         }
     }
 
-    /// List its files, like [`scan::scan_stream`].
-    pub(crate) fn scan(&self, emit: impl FnMut(ManifestEntry)) -> io::Result<Vec<ScanIssue>> {
+    /// List what is in it, like [`scan::scan_stream`].
+    pub(crate) fn scan(&self, emit: impl FnMut(Found)) -> io::Result<Vec<ScanIssue>> {
         match self {
             Self::One(p) => scan::scan_stream(p, emit),
             Self::Several(s) => Ok(scan::scan_several(s.iter(), emit)),
@@ -149,6 +148,8 @@ mod tests {
         let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
         std::fs::create_dir_all(a.join("reel1/sub")).unwrap();
         std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(a.join("later/empty")).unwrap();
+        std::fs::create_dir_all(a.join("bare")).unwrap();
         std::fs::write(a.join("reel1/1.dpx"), b"1").unwrap();
         std::fs::write(a.join("reel1/sub/2.dpx"), b"22").unwrap();
         std::fs::write(b.join("take.mov"), b"333").unwrap();
@@ -157,11 +158,22 @@ mod tests {
                 ("take.mov".to_owned(), b.join("take.mov")),
                 ("reel1".to_owned(), a.join("reel1")),
                 ("gone".to_owned(), a.join("gone")),
+                ("later".to_owned(), a.join("later")),
+                ("bare".to_owned(), a.join("bare")),
             ])
             .unwrap(),
         );
-        let mut entries = Vec::new();
-        let issues = source.scan(|e| entries.push(e)).unwrap();
+        let (mut entries, mut empty) = (Vec::new(), Vec::new());
+        let issues = source
+            .scan(|f| match f {
+                Found::File(e) => entries.push(e),
+                Found::EmptyDir(d) => empty.push(d),
+            })
+            .unwrap();
+        assert_eq!(empty, ["later/empty", "bare"]);
+        for d in &empty {
+            assert!(source.file(d).unwrap().is_dir(), "{d}");
+        }
         let listed: Vec<_> = entries
             .iter()
             .map(|e| (e.id, e.rel_path.as_str()))

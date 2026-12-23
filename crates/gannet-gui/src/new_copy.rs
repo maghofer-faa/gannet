@@ -58,15 +58,15 @@ impl NewCopyForm {
                 subscriptions.push(cx.subscribe_in(
                     &input,
                     window,
-                    move |this: &mut Self, input, event: &InputEvent, window, cx| match event {
-                        InputEvent::Change => {
+                    // Enter starts nothing here: only the list knows which
+                    // draft is being started.
+                    move |this: &mut Self, input, event: &InputEvent, _, cx| {
+                        if matches!(event, InputEvent::Change) {
                             this.values.set(f, input.read(cx).value().to_string());
                             // A field being corrected no longer shows its error.
                             this.errors.retain(|(e, _)| *e != f);
                             cx.notify();
                         }
-                        InputEvent::PressEnter { .. } => this.submit(window, cx),
-                        _ => {}
                     },
                 ));
                 input

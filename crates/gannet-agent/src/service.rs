@@ -554,7 +554,7 @@ impl std::fmt::Debug for Launch {
 
 #[derive(Debug, Clone)]
 enum Outcome {
-    Done(ReceiveReport),
+    Done(Box<ReceiveReport>),
     Failed {
         why: String,
         /// The other PC could not be reached or the connection to it was
@@ -637,6 +637,22 @@ impl Job {
                             "{} files exist at the destination and differ; waiting for a decision",
                             r.conflicts.len()
                         ),
+                    );
+                }
+                if !r.empty_dirs.is_empty() {
+                    self.note(
+                        "info",
+                        format!(
+                            "Empty folders created or already there: {}",
+                            thousands(r.empty_dirs.len() as u64)
+                        ),
+                    );
+                }
+                if r.empty_dirs_untold {
+                    self.note(
+                        "info",
+                        "The other PC has an older gannet, which does not tell about empty \
+                         folders. If there are any, they were not copied",
                     );
                 }
                 let moved = lock(&self.moved).clone();
@@ -738,6 +754,7 @@ impl Job {
                 }
                 s.verified = r.verified;
                 s.skipped = r.skipped;
+                s.empty_folders = r.empty_dirs.len() as u64;
                 s.sender_skipped = r.sender_skipped;
                 s.filtered = r.filtered;
                 s.identical = r.identical;
@@ -807,6 +824,7 @@ impl Job {
             bytes_done: self.progress.bytes_done.load(Ordering::Relaxed),
             flagged: Vec::new(),
             failed: Vec::new(),
+            empty_folders: 0,
             sender_skipped: 0,
             filtered: 0,
             filter: self.filter.clone(),
@@ -852,6 +870,7 @@ impl Job {
                 r.bytes = d.bytes;
                 r.flagged = notes(&d.flagged);
                 r.failed = notes(&d.failed);
+                r.empty_folders = d.empty_dirs.len() as u64;
                 r.sender_skipped = d.sender_skipped;
                 r.filtered = d.filtered;
                 r.identical = d.identical;
@@ -1284,6 +1303,7 @@ impl AgentService {
                     started_unix: j.started_unix,
                     stopped: j.stopped,
                     ended: j.ended,
+                    wanted_known: j.wanted_known,
                 }
             })
             .collect();
@@ -1713,7 +1733,12 @@ impl AgentService {
                 (&outcome, &job.served, job.request.r#move)
             {
                 let moved = if report.failed.is_empty() && report.flagged.is_empty() {
-                    crate::moving::delete_originals(source, &dest, &journal_path)
+                    crate::moving::delete_originals(
+                        source,
+                        &dest,
+                        &journal_path,
+                        &report.empty_dirs,
+                    )
                 } else {
                     crate::moving::Moved::kept_all(
                         source,
@@ -3274,7 +3299,7 @@ fn run_job(
         })
     };
     match run() {
-        Ok(report) => Outcome::Done(report),
+        Ok(report) => Outcome::Done(Box::new(report)),
         Err(_) if job.progress.is_cancelled() => Outcome::Cancelled,
         Err((why, lost)) => Outcome::Failed { why, lost },
     }

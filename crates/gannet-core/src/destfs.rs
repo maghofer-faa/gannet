@@ -13,6 +13,10 @@ use crate::manifest::{FileMeta, UnixNanos};
 pub trait DestFs {
     /// Create `path` empty, truncating it if it exists. Creates parent dirs.
     fn create(&mut self, path: &str) -> io::Result<()>;
+    /// Make sure there is a folder at `path`, creating it and its parents.
+    /// Anything else at `path` is an error. Durable when it returns, where
+    /// [`sync_dir`](Self::sync_dir) can make it so.
+    fn create_dir(&mut self, path: &str) -> io::Result<()>;
     /// Write `data` at `offset` into an existing file.
     fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> io::Result<()>;
     /// Flush file data and size to stable storage.
@@ -176,6 +180,23 @@ impl DestFs for StdFs {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::File::create(p).map(drop)
+    }
+
+    fn create_dir(&mut self, path: &str) -> io::Result<()> {
+        let p = self.path(path);
+        if p.is_dir() {
+            return Ok(());
+        }
+        std::fs::create_dir_all(p)?;
+        // Each folder on the way may be new.
+        let mut at = path;
+        loop {
+            at = at.rsplit_once('/').map_or("", |(dir, _)| dir);
+            self.sync_dir(at)?;
+            if at.is_empty() {
+                return Ok(());
+            }
+        }
     }
 
     fn write_at(&mut self, path: &str, offset: u64, data: &[u8]) -> io::Result<()> {
