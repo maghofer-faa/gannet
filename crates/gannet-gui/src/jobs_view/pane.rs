@@ -86,8 +86,15 @@ impl JobsView {
                     .px_2()
                     .pt_1p5()
                     .gap_1()
-                    .child(place("From", from, cx))
-                    .child(place("To", to, cx))
+                    .map(|this| {
+                        if card.is_check() {
+                            this.child(place("List", from, cx))
+                                .child(place("Files in", to, cx))
+                        } else {
+                            this.child(place("From", from, cx))
+                                .child(place("To", to, cx))
+                        }
+                    })
                     .child(self.stats_line(card, cx))
                     .when(
                         card.graph.as_ref().is_some_and(SpeedGraph::has_line),
@@ -144,14 +151,16 @@ impl JobsView {
                     if job.streams == 1 { "" } else { "s" }
                 ));
             }
-            how.push(
+            how.push(if let Some(check) = &job.check {
+                check.checksum.clone()
+            } else {
                 if job.request.as_ref().is_some_and(|r| r.verify_read_back) {
                     "every file read back"
                 } else {
                     "every file checked"
                 }
-                .to_owned(),
-            );
+                .to_owned()
+            });
             return line
                 .child(
                     div()
@@ -165,8 +174,15 @@ impl JobsView {
                 .into_any_element();
         }
         // Why a failed copy failed, in words; the agent's own on hover.
-        let help = (row.status == RowStatus::Failed && !row.error.is_empty())
-            .then(|| crate::model::failure_help(&row.error, &row.dest));
+        let help = (row.status == RowStatus::Failed && !row.error.is_empty()).then(|| {
+            match card.is_check() {
+                true => crate::model::FailureHelp {
+                    text: crate::model::plain_error(&row.error),
+                    change_target: false,
+                },
+                false => crate::model::failure_help(&row.error, &row.dest),
+            }
+        });
         let change_target = row.can_copy_again && help.as_ref().is_some_and(|h| h.change_target);
         let color = match row.status {
             RowStatus::Failed | RowStatus::DoneWithErrors => sem.failed,
@@ -223,6 +239,13 @@ impl JobsView {
                     ),
                 )
             })
+            .when(can_check_again(card), |this| {
+                this.child(
+                    small_button(format!("check-again-{id}"), "Check again…").on_click(
+                        cx.listener(move |this, _, window, cx| this.check_again(id, window, cx)),
+                    ),
+                )
+            })
             .when(can_save_checksums(card), |this| {
                 this.child(
                     small_button(format!("save-checksums-{id}"), "Save checksums…").on_click(
@@ -252,7 +275,7 @@ impl JobsView {
 
     /// "2.1 TB free, 1.9 TB after this copy", while it runs.
     fn space_after(&self, card: &Card) -> Option<String> {
-        let job = card.job.as_ref().filter(|j| is_running(j))?;
+        let job = (card.job.as_ref()).filter(|j| is_running(j) && !card.is_check())?;
         let TargetSpace::There { free, .. } = *self.disk_space.get(job.dest.trim())? else {
             return None;
         };
@@ -464,7 +487,7 @@ fn place(label: &'static str, what: impl IntoElement, cx: &App) -> impl IntoElem
         .child(
             div()
                 .flex_none()
-                .w(px(48.))
+                .w(px(52.))
                 .text_color(cx.theme().muted_foreground)
                 .child(label),
         )
@@ -572,6 +595,28 @@ pub fn row_menu(
         };
     }
     let dest = row.dest.clone();
+    if card.is_check() {
+        return menu
+            .item(
+                PopupMenuItem::new("Open folder")
+                    .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest))),
+            )
+            .map(|menu| {
+                if row.running {
+                    menu.separator().item(
+                        PopupMenuItem::new("Cancel")
+                            .danger()
+                            .disabled(row.cancelling)
+                            .on_click(on_view(JobsView::cancel_row)),
+                    )
+                } else {
+                    menu.item(
+                        PopupMenuItem::new("Check again…").on_click(on_view(JobsView::check_again)),
+                    )
+                }
+            })
+            .when_some(delete, |menu, delete| menu.separator().item(delete));
+    }
     menu.item(
         PopupMenuItem::new("Open target folder")
             .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest))),
@@ -611,7 +656,38 @@ pub fn row_menu(
 /// Whether `card` is a copy that ran to its end, also one that left files
 /// out: there is a checksum for each file it copied.
 pub fn can_save_checksums(card: &Card) -> bool {
-    (card.job.as_ref()).is_some_and(|j| j.state == gannet_api::v1::JobState::Done as i32)
+    (card.job.as_ref())
+        .is_some_and(|j| j.state == gannet_api::v1::JobState::Done as i32 && !card.is_check())
+}
+
+/// Whether `card` is a check that has ended, however it did.
+pub fn can_check_again(card: &Card) -> bool {
+    card.is_check() && !card.row.running
+}
+
+/// Ask before cancelling check `id` of the list `name`: what it found so far
+/// is lost.
+pub fn confirm_cancel_check(
+    link: AgentLink,
+    id: u64,
+    name: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    use gpui_kit::component::WindowExt as _;
+    window.open_alert_dialog(cx, move |alert, _, _| {
+        let link = link.clone();
+        alert
+            .title(format!("Cancel the check of {name}?"))
+            .description("It gives no result then. Checking again starts from the beginning.")
+            .ok_text("Cancel check")
+            .cancel_text("Keep checking")
+            .show_cancel(true)
+            .on_ok(move |_, _, _| {
+                link.cancel(id);
+                true
+            })
+    });
 }
 
 /// Whether Cancel does something for `card`: a job that runs or waits,

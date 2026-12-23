@@ -147,6 +147,8 @@ pub enum Remember {
     From,
     /// The one a target was picked in.
     To,
+    /// The one a checksum list was picked in.
+    Lists,
 }
 
 /// What is picked, and what the dialog calls it.
@@ -159,6 +161,8 @@ pub struct Ask {
     /// One folder, no files. The words before its path in the footer:
     /// "Copy to". `None` picks files and folders, as many as wanted.
     pub folder: Option<SharedString>,
+    /// One file, and no folder.
+    pub one_file: bool,
     /// Where to start; else where it was the last time.
     pub start: Option<Place>,
     pub remember: Option<Remember>,
@@ -171,8 +175,20 @@ impl Ask {
             title: "Add to the transfer".into(),
             button: "Add".into(),
             folder: None,
+            one_file: false,
             start: None,
             remember: Some(Remember::From),
+        }
+    }
+
+    /// One file.
+    pub fn file(title: impl Into<SharedString>, button: impl Into<SharedString>) -> Self {
+        Self {
+            title: title.into(),
+            button: button.into(),
+            one_file: true,
+            remember: None,
+            ..Self::sources()
         }
     }
 
@@ -196,6 +212,7 @@ impl Ask {
             title: title.into(),
             button: button.into(),
             folder: Some(words.into()),
+            one_file: false,
             start: None,
             remember: None,
         }
@@ -221,6 +238,7 @@ impl Ask {
         let last = self.remember.and_then(|what| match what {
             Remember::From => prefs.browse_from,
             Remember::To => prefs.browse_to,
+            Remember::Lists => prefs.browse_lists,
         });
         Place::Here(
             last.map(PathBuf::from)
@@ -794,6 +812,9 @@ impl FilePicker {
     /// Whether the button has something to take, with nothing selected or
     /// with what is.
     fn can_pick(&self, nothing: bool) -> bool {
+        if self.ask.one_file {
+            return matches!(&self.contents.selection()[..], [one] if !one.dir);
+        }
         if nothing {
             let failed = matches!(self.reading, Reading::Failed(_));
             // Not a whole drive by mistake.
@@ -831,6 +852,7 @@ impl FilePicker {
             crate::prefs::update(cx, |p| match what {
                 Remember::From => p.browse_from = here,
                 Remember::To => p.browse_to = here,
+                Remember::Lists => p.browse_lists = here,
             });
         }
         let on_pick = self.on_pick.clone();
@@ -943,6 +965,12 @@ impl FilePicker {
                 format!("{words} {}", to.text()),
                 free.map_or(String::new(), |f| format!("{} free", human_bytes(f))),
             );
+        }
+        if self.ask.one_file {
+            return match &selected[..] {
+                [one] if !one.dir => (one.name.clone(), human_bytes(one.size)),
+                _ => (String::new(), "Select a file".into()),
+            };
         }
         if selected.is_empty() {
             return match self.can_pick(true) {

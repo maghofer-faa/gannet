@@ -62,6 +62,8 @@ struct FakeAgent {
     /// Checksum lists asked for: the folder, or the file.
     planned: Arc<Mutex<Vec<String>>>,
     listed: Arc<Mutex<Vec<String>>>,
+    /// Checks started; the last one is job 9, which has ended.
+    checks: Arc<Mutex<Vec<gannet_api::v1::CheckFilesRequest>>>,
     /// Its version, when it is one started beside a window (else a service).
     version: Arc<Mutex<Option<String>>>,
 }
@@ -98,6 +100,39 @@ fn ended_jobs() -> [JobStatus; 2] {
         ..failed.clone()
     };
     [failed, done]
+}
+
+/// A check of `r` that found a changed and a missing file.
+fn ended_check(r: &gannet_api::v1::CheckFilesRequest) -> JobStatus {
+    let bad = |path: &str| FailedFile {
+        path: path.into(),
+        reason: String::new(),
+    };
+    JobStatus {
+        id: 9,
+        state: JobState::Done as i32,
+        from: "local".into(),
+        source: r.manifest.clone(),
+        dest: r.folder.clone(),
+        started_unix: 1_797_000_900,
+        elapsed_ms: 2_000,
+        files_total: 1_200,
+        files_done: 1_200,
+        bytes_total: 5_000,
+        bytes_done: 5_000,
+        failed: vec![bad("scan.0003.dpx"), bad("scan.0004.dpx")],
+        files_failed: 2,
+        check: Some(gannet_api::v1::CheckResult {
+            manifest: r.manifest.clone(),
+            folder: r.folder.clone(),
+            checksum: "XXH128".into(),
+            ok: 1_198,
+            changed: 1,
+            missing: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 impl FakeAgent {
@@ -242,6 +277,31 @@ impl Agent for FakeAgent {
     type SaveChecksumsStream =
         tokio_stream::Iter<std::vec::IntoIter<Result<gannet_api::v1::SaveChecksumsUpdate, Status>>>;
 
+    /// Any list but notes.txt has no checksums in it.
+    async fn plan_check(
+        &self,
+        r: Request<gannet_api::v1::PlanCheckRequest>,
+    ) -> Result<Response<gannet_api::v1::CheckPlan>, Status> {
+        let manifest = std::path::PathBuf::from(r.into_inner().manifest);
+        if !manifest.ends_with("notes.txt") {
+            return Err(Status::invalid_argument("there are no checksums in it"));
+        }
+        Ok(Response::new(gannet_api::v1::CheckPlan {
+            folder: manifest.parent().unwrap().to_string_lossy().into_owned(),
+            files: 1_200,
+            checksum: "XXH128".into(),
+            unusable: 0,
+        }))
+    }
+
+    async fn check_files(
+        &self,
+        r: Request<gannet_api::v1::CheckFilesRequest>,
+    ) -> Result<Response<JobRef>, Status> {
+        self.checks.lock().unwrap().push(r.into_inner());
+        Ok(Response::new(JobRef { id: 9 }))
+    }
+
     async fn plan_checksums(
         &self,
         r: Request<gannet_api::v1::PlanChecksumsRequest>,
@@ -311,10 +371,10 @@ impl Agent for FakeAgent {
         &self,
         r: Request<JobRef>,
     ) -> Result<Response<Self::WatchJobStream>, Status> {
-        let job = if r.into_inner().id == 5 {
-            self.done_job()
-        } else {
-            self.job()
+        let job = match r.into_inner().id {
+            5 => self.done_job(),
+            9 => ended_check(self.checks.lock().unwrap().last().unwrap()),
+            _ => self.job(),
         };
         Ok(Response::new(tokio_stream::once(Ok(job))))
     }
@@ -331,6 +391,7 @@ impl Agent for FakeAgent {
                 if self.broken.load(std::sync::atomic::Ordering::Relaxed) {
                     jobs.extend(ended_jobs());
                 }
+                jobs.extend(self.checks.lock().unwrap().last().map(ended_check));
                 jobs
             },
         }))
@@ -817,6 +878,18 @@ impl Agent for FakeAgent {
             return Ok(Response::new(gannet_api::v1::JobFiles {
                 files: copying.chain(done).chain(waiting).collect(),
                 total: 200,
+            }));
+        }
+        if r.job == 9 {
+            let ok = file("scan.0001.dpx", "ok", "");
+            let mut files = vec![
+                file("scan.0003.dpx", "different", "it is different now"),
+                file("scan.0004.dpx", "missing", ""),
+            ];
+            files.extend((!r.problems_only).then_some(ok));
+            return Ok(Response::new(gannet_api::v1::JobFiles {
+                total: files.len() as u32,
+                files,
             }));
         }
         let all = vec![
@@ -2611,6 +2684,93 @@ async fn a_finished_transfers_checksums_are_saved(cx: &mut TestAppContext) {
     assert_eq!(agent.planned.lock().unwrap()[1], dir.to_string_lossy());
     click(cx, handle, "checksums-close");
     assert!(!shown(cx, handle, "checksums-result"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Check files…: the list is picked first, its folder is filled in, and the
+/// check is a row that offers nothing a copy does.
+#[gpui_kit::test]
+async fn files_are_checked_against_a_list(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "check", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let dir = scans("check");
+    std::fs::write(dir.join("list.txt"), b"no checksums").unwrap();
+    let pick = |cx: &mut TestAppContext, row: &str| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            dir.display().to_string(),
+        ));
+        wait_until(cx, "the picker", |cx| shown(cx, handle, "picker-path"));
+        press(cx, handle, "ctrl-v");
+        picker_at(cx, handle, &dir, Some("reel_1"));
+        // A folder is no list.
+        click(cx, handle, "picker-row-0");
+        click(cx, handle, "picker-accept");
+        assert!(shown(cx, handle, "picker-path"));
+        click(cx, handle, row);
+        click(cx, handle, "picker-accept");
+    };
+    click(cx, handle, "check-files");
+    pick(cx, "picker-row-2");
+    wait_until(cx, "why it is no list", |cx| {
+        shown(cx, handle, "check-error")
+    });
+    click(cx, handle, "check-start");
+    assert!(agent.checks.lock().unwrap().is_empty());
+
+    click(cx, handle, "check-change-list");
+    pick(cx, "picker-row-3");
+    wait_until(cx, "what is in the list", |cx| {
+        shown(cx, handle, "check-contents")
+            && label_of(cx, handle, "check-contents") == "1,200 files, XXH128"
+    });
+    let list = dir.join("notes.txt").display().to_string();
+    let folder = dir.display().to_string();
+    assert_eq!(label_of(cx, handle, "check-list"), list);
+    assert_eq!(label_of(cx, handle, "check-folder"), folder);
+    click(cx, handle, "check-start");
+    wait_until(cx, "the check's row", |cx| shown(cx, handle, "job-row-9"));
+    wait_until(cx, "its files", |cx| {
+        shown(cx, handle, "file-bad-scan.0003.dpx")
+    });
+    assert!(!shown(cx, handle, "check-start"));
+    {
+        let checks = agent.checks.lock().unwrap();
+        assert_eq!((&checks[0].manifest, &checks[0].folder), (&list, &folder));
+    }
+    assert_eq!(
+        label_of(cx, handle, "job-stats-9"),
+        "1 changed, 1 missing, 1,198 OK"
+    );
+    for of_copies in [
+        "save-checksums-9",
+        "copy-again-9",
+        "resume-9",
+        "tab-setup",
+        "tab-options",
+    ] {
+        assert!(!shown(cx, handle, of_copies), "{of_copies}");
+    }
+    // Nor by another way.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.copy_again(9, window, cx);
+            v.save_checksums(9, window, cx);
+        });
+    })
+    .unwrap();
+    settle(cx);
+    assert!(cx.read(|cx| view.read(cx).shown_draft().is_none()));
+    assert!(!shown(cx, handle, "checksums-path"));
+
+    // Once more, the same.
+    click(cx, handle, "check-again-9");
+    wait_until(cx, "the list again", |cx| {
+        shown(cx, handle, "check-folder") && label_of(cx, handle, "check-folder") == folder
+    });
+    assert_eq!(label_of(cx, handle, "check-list"), list);
+    click(cx, handle, "check-cancel");
+    assert!(!shown(cx, handle, "check-folder"));
+    assert_eq!(agent.checks.lock().unwrap().len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 

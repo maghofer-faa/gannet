@@ -217,7 +217,7 @@ impl TableDelegate for Transfers {
         let card = self.rows.get(row)?;
         let text = match Col::ALL[col] {
             Col::Mark => return None,
-            Col::Name => card.name(),
+            Col::Name => card.title(),
             Col::From => card.from(),
             Col::To => card.to(),
             Col::Progress if card.row.progress.is_empty() => card.row.state.to_owned(),
@@ -280,7 +280,7 @@ fn cell(card: &Card, col: Col, width: f32, selected: bool, cx: &App) -> AnyEleme
         Col::Mark => mark(card, cx)
             .when_some(on_accent, |this, c| this.text_color(c))
             .into_any_element(),
-        Col::Name => text(card.name(), None),
+        Col::Name => text(card.title(), None),
         Col::From => path(&card.from()),
         Col::To => path(&card.to()),
         Col::Progress => progress(card, on_accent, cx),
@@ -380,9 +380,10 @@ fn progress(card: &Card, on_accent: Option<Hsla>, cx: &App) -> AnyElement {
         }
         status => {
             let word = match status {
+                RowStatus::Running if card.is_check() => "Reading the list…",
                 RowStatus::Running if card.job.is_some() => "Listing files…",
                 RowStatus::NeedsDecision if card.offer.is_none() => "Needs a decision",
-                RowStatus::Done if card.job.is_some() => "Verified",
+                RowStatus::Done if card.job.is_some() && !card.is_check() => "Verified",
                 _ => row.state,
             };
             let color = match status {

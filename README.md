@@ -82,6 +82,11 @@ After a copy, **Save checksums…** (right-click on the finished transfer, or
 file. It is in the format of `xxh128sum`, so the files can be checked with it
 anywhere, also without gannet.
 
+**Check files…** (or `gannet check LIST`) reads files again, now or in ten years,
+and compares them with such a list: one that gannet saved, or one made by `xxhsum`,
+`md5sum`, `sha1sum`, `sha256sum` and the like. It names every file that changed, is
+missing or can't be read, and changes none.
+
 Run the same copy again and gannet skips what is already there. The
 [guide](docs/guide.md) covers filters, conflicts, moving, sharing folders,
 settings and running the agent as a service.

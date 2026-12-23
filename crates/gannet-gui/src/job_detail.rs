@@ -306,6 +306,10 @@ impl JobDetail {
         .detach();
     }
 
+    fn is_check(&self) -> bool {
+        self.job.as_ref().is_some_and(crate::model::is_check)
+    }
+
     /// The job shown.
     pub fn id(&self) -> Option<u64> {
         self.id
@@ -348,8 +352,16 @@ impl JobDetail {
     }
 
     /// Show the tab last chosen, or Details for a job that left something to
-    /// decide or to look at.
+    /// decide or to look at. The files of a check say it all, those with
+    /// problems first.
     fn choose_tab(&mut self) {
+        if self.is_check() {
+            self.tab = match self.chosen_tab {
+                PanelTab::Setup | PanelTab::Options => PanelTab::Files,
+                tab => tab,
+            };
+            return;
+        }
         let look = self.job.as_ref().is_some_and(|j| {
             !is_running(j)
                 && !(j.conflicts.is_empty() && j.failed.is_empty() && j.flagged.is_empty())
@@ -738,6 +750,10 @@ impl JobDetail {
     fn render_file_list(&self, cx: &Context<'_, Self>) -> AnyElement {
         let theme = cx.theme();
         let list = &self.files;
+        // The kind of checksum the list shows.
+        let hash = (self.job.as_ref().and_then(|j| j.check.as_ref()))
+            .map_or("XXH3-128", |c| c.checksum.as_str())
+            .to_owned();
         let first_load = list.loading && !list.fetched;
         let empty = (!first_load && list.files.is_empty() && list.error.is_none()).then(|| {
             div()
@@ -745,6 +761,8 @@ impl JobDetail {
                 .text_color(theme.muted_foreground)
                 .child(if list.problems_only {
                     "Nothing needs a look."
+                } else if self.is_check() {
+                    "No files to show."
                 } else {
                     "No files yet. They are listed once the copy has scanned its source."
                 })
@@ -770,7 +788,7 @@ impl JobDetail {
                         list.files
                             .iter()
                             .enumerate()
-                            .map(|(ix, f)| file_row(ix, f, cx)),
+                            .map(|(ix, f)| file_row(ix, f, &hash, cx)),
                     )
                     .when(more > 0, |this| {
                         this.child(
@@ -832,13 +850,14 @@ const CONFLICT_TAG: gpui_kit::Pixels = px(130.);
 fn file_row(
     ix: usize,
     f: &gannet_api::v1::JobFile,
+    hash_kind: &str,
     cx: &Context<'_, JobDetail>,
 ) -> impl IntoElement {
     let theme = cx.theme();
     let sem = crate::palette::semantic(cx);
     // In place under its final name, and it matched the sender's hash.
-    let copied = f.state == "done";
-    let copying = f.state == "copying";
+    let copied = matches!(f.state.as_str(), "done" | "ok");
+    let copying = matches!(f.state.as_str(), "copying" | "checking");
     let dim = theme.muted_foreground;
     let (label, color) = match f.state.as_str() {
         "done" => ("Copied", sem.done),
@@ -849,8 +868,20 @@ fn file_row(
         "changed" => ("Changed", sem.attention),
         "conflict" => ("Differs", sem.attention),
         "kept" => ("Kept", dim),
+        // Of a check.
+        "ok" => ("OK", sem.done),
+        "checking" => ("Reading", theme.link),
+        "different" => ("Changed", sem.failed),
+        "missing" => ("Missing", sem.failed),
+        "unreadable" => ("Unreadable", sem.failed),
+        "unchecked" => ("Not checked", sem.attention),
+        "unlisted" => ("Not in the list", dim),
         _ => ("", dim),
     };
+    let bad = matches!(
+        f.state.as_str(),
+        "different" | "missing" | "unreadable" | "unchecked"
+    );
     // How far it is, from an agent that says so.
     let share = crate::model::file_share(f);
     let reading_back = share.is_some_and(|(_, back)| back);
@@ -860,7 +891,7 @@ fn file_row(
             .test_support()
             .child(Icon::new(icon).with_size(px(12.)).text_color(color))
     };
-    let full = SharedString::from(format!("XXH3-128 {}", f.hash));
+    let full = SharedString::from(format!("{hash_kind} {}", f.hash));
     v_flex()
         .flex_none()
         .pr_3()
@@ -883,6 +914,9 @@ fn file_row(
                                 theme.primary
                             };
                             this.child(mark("file-copying", IconName::Play, color))
+                        })
+                        .when(bad, |this| {
+                            this.child(mark("file-bad", IconName::CircleAlert, color))
                         }),
                 )
                 .child(
@@ -890,7 +924,7 @@ fn file_row(
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .when(!copied && !copying, |this| this.text_color(dim))
+                        .when(!copied && !copying && !bad, |this| this.text_color(dim))
                         .child(f.path.clone()),
                 )
                 .child(
@@ -1080,9 +1114,12 @@ impl Render for JobDetail {
                 .into_any_element();
         };
         let facts = detail_facts(&job);
+        let check = crate::model::is_check(&job);
+        // The Files tab lists what is wrong with the files of a check.
         let failed: Vec<_> = job
             .failed
             .iter()
+            .filter(|_| !check)
             .map(|f| (f.path.clone(), f.reason.clone()))
             .collect();
         let flagged: Vec<_> = job
@@ -1154,10 +1191,17 @@ impl Render for JobDetail {
                     .gap_1()
                     .border_b_1()
                     .border_color(cx.theme().border)
-                    .children(PanelTab::ALL.map(|t| {
-                        crate::ui::choice(t.id(), t.label(), t == self.tab)
-                            .on_click(cx.listener(move |this, _, _, cx| this.set_tab(t, cx)))
-                    }))
+                    .children(
+                        (PanelTab::ALL.into_iter())
+                            .filter(|t| {
+                                !(check && matches!(t, PanelTab::Setup | PanelTab::Options))
+                            })
+                            .map(|t| {
+                                crate::ui::choice(t.id(), t.label(), t == self.tab).on_click(
+                                    cx.listener(move |this, _, _, cx| this.set_tab(t, cx)),
+                                )
+                            }),
+                    )
                     .child(div().flex_1())
                     .when(self.tab == PanelTab::Files, |this| {
                         this.child(self.render_files_filter(cx))

@@ -23,7 +23,8 @@ use gannet_api::v1::{
     PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, SubmitJobRequest, Visibility,
 };
 use gannet_api::v1::{
-    ChecksumsPlan, PlanChecksumsRequest, SaveChecksumsRequest, SaveChecksumsUpdate,
+    CheckFilesRequest, CheckPlan, ChecksumsPlan, PlanCheckRequest, PlanChecksumsRequest,
+    SaveChecksumsRequest, SaveChecksumsUpdate,
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::StreamExt;
@@ -92,6 +93,10 @@ pub enum Command {
     /// Fetch a page of a job's files.
     Files(JobFilesRequest, oneshot::Sender<Result<JobFiles, String>>),
     /// Where a job's checksum list would go.
+    /// Read a checksum list for a check.
+    PlanCheck(PlanCheckRequest, oneshot::Sender<Result<CheckPlan, String>>),
+    /// Start a check.
+    CheckFiles(CheckFilesRequest, oneshot::Sender<SubmitResult>),
     PlanChecksums(
         PlanChecksumsRequest,
         oneshot::Sender<Result<ChecksumsPlan, String>>,
@@ -416,6 +421,31 @@ impl AgentLink {
         let _ = self.commands.send(Command::CancelPreview(cancel));
     }
 
+    /// Read the checksum list `manifest`: what is in it, and where its files
+    /// are looked for.
+    pub fn plan_check(&self, manifest: String) -> oneshot::Receiver<Result<CheckPlan, String>> {
+        let (tx, rx) = oneshot::channel();
+        let request = PlanCheckRequest { manifest };
+        if let Err(mpsc::error::SendError(Command::PlanCheck(_, tx))) =
+            self.commands.send(Command::PlanCheck(request, tx))
+        {
+            let _ = tx.send(Err(LINK_ENDED.into()));
+        }
+        rx
+    }
+
+    /// Start checking the files in a folder. The channel gets the new job's
+    /// ID or an error.
+    pub fn check_files(&self, request: CheckFilesRequest) -> oneshot::Receiver<SubmitResult> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::CheckFiles(_, tx))) =
+            self.commands.send(Command::CheckFiles(request, tx))
+        {
+            let _ = tx.send(Err(LINK_ENDED.into()));
+        }
+        rx
+    }
+
     /// Ask where a job's checksum list would go.
     pub fn plan_checksums(
         &self,
@@ -451,6 +481,23 @@ impl AgentLink {
             let _ = tx.send(Err(LINK_ENDED.into()));
         }
         rx
+    }
+}
+
+/// What the agent answered about a check, or why there is no answer.
+fn check_answer<T>(
+    answer: Result<
+        Result<gannet_api::tonic::Response<T>, gannet_api::tonic::Status>,
+        tokio::time::error::Elapsed,
+    >,
+) -> Result<T, String> {
+    match answer {
+        Ok(Ok(r)) => Ok(r.into_inner()),
+        Ok(Err(status)) if status.code() == gannet_api::tonic::Code::Unimplemented => {
+            Err("this agent is too old to check files; update it".into())
+        }
+        Ok(Err(status)) => Err(gannet_api::status_text(&status)),
+        Err(_) => Err("the agent did not answer in time".into()),
     }
 }
 
@@ -876,6 +923,22 @@ async fn serve(
                 }
                 // Reading a large journal takes a moment, writing the list
                 // can take long: each in a task of its own.
+                Command::PlanCheck(request, reply) => {
+                    let mut c = client.clone();
+                    tokio::spawn(async move {
+                        let answer =
+                            tokio::time::timeout(SUBMIT_TIMEOUT, c.plan_check(request)).await;
+                        let _ = reply.send(check_answer(answer));
+                    });
+                }
+                Command::CheckFiles(request, reply) => {
+                    let mut c = client.clone();
+                    tokio::spawn(async move {
+                        let answer =
+                            tokio::time::timeout(SUBMIT_TIMEOUT, c.check_files(request)).await;
+                        let _ = reply.send(check_answer(answer).map(|job| job.id));
+                    });
+                }
                 Command::PlanChecksums(request, reply) => {
                     let mut c = client.clone();
                     tokio::spawn(async move {
@@ -978,7 +1041,13 @@ fn drain(
                 s.error = Some(format!("Couldn't stop it: {why}"));
                 s.revision += 1;
             }
-            Command::Submit(_, reply) | Command::Resolve(_, reply) | Command::Resume(_, reply) => {
+            Command::PlanCheck(_, reply) => {
+                let _ = reply.send(Err(why.to_owned()));
+            }
+            Command::CheckFiles(_, reply)
+            | Command::Submit(_, reply)
+            | Command::Resolve(_, reply)
+            | Command::Resume(_, reply) => {
                 let _ = reply.send(Err(why.to_owned()));
             }
             Command::Pause(id) => {
