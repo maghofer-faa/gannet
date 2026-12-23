@@ -59,7 +59,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 <dict>
     <key>CFBundleName</key><string>gannet</string>
     <key>CFBundleDisplayName</key><string>gannet</string>
-    <key>CFBundleIdentifier</key><string>io.github.maghofer-faa.gannet</string>
+    <key>CFBundleIdentifier</key><string>io.github.maghofer.gannet</string>
     <key>CFBundleExecutable</key><string>gannet-gui</string>
     <key>CFBundleIconFile</key><string>gannet</string>
     <key>CFBundlePackageType</key><string>APPL</string>

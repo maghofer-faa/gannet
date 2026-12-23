@@ -12,7 +12,7 @@ use crate::{Version, web};
 /// building.
 const PUBLISHED: &str = match option_env!("GANNET_RELEASES_URL") {
     Some(url) => url,
-    None => "https://api.github.com/repos/maghofer-faa/gannet/releases/latest",
+    None => "https://api.github.com/repos/maghofer/gannet/releases/latest",
 };
 
 /// Far more than a release's description needs.
