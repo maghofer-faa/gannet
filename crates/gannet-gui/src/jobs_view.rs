@@ -850,6 +850,28 @@ impl JobsView {
         self.new_draft(values, window, cx);
     }
 
+    /// A new transfer for each selection that arrives (**Copy with gannet…**
+    /// in Explorer's menu), and the window comes to the front with it.
+    pub fn copy_what_comes(
+        &mut self,
+        mut selections: tokio::sync::mpsc::UnboundedReceiver<Vec<std::path::PathBuf>>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(paths) = selections.recv().await {
+                let shown = this.update_in(cx, |this, window, cx| {
+                    this.copy_here(paths, window, cx);
+                    window.activate_window();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// The draft shown, if nothing was set in it, gives way to a new one.
     fn drop_empty_draft(&mut self, cx: &mut Context<'_, Self>) {
         let Some(id) = self.panel_draft else { return };

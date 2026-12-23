@@ -13,6 +13,8 @@ pub mod agent_update;
 pub mod autostart;
 pub mod copy_form;
 pub mod drafts;
+#[cfg(windows)]
+pub mod explorer_menu;
 pub mod favorites;
 pub mod files_dialog;
 pub mod files_tree;

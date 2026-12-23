@@ -1204,6 +1204,50 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn a_click_in_explorers_menu_makes_a_new_transfer(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "menu", RecentPeers::load(None)).await;
+    let (send, clicks) = tokio::sync::mpsc::unbounded_channel::<Vec<std::path::PathBuf>>();
+    // The first one came while the window was still opening.
+    send.send(vec!["/scans/reel1".into(), "/scans/take2.mov".into()])
+        .unwrap();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            // Nothing is set in this draft: it gives way.
+            v.new_draft(Default::default(), window, cx);
+            v.copy_what_comes(clicks, window, cx);
+        });
+    })
+    .unwrap();
+    let sources = |cx: &mut TestAppContext| -> Vec<Vec<String>> {
+        settle(cx);
+        cx.read(|cx| {
+            let drafts = view.read(cx).drafts();
+            drafts
+                .iter()
+                .map(|d| d.values.local_sources.clone())
+                .collect()
+        })
+    };
+    assert_eq!(sources(cx), [["/scans/reel1", "/scans/take2.mov"]]);
+
+    // Another one: the first draft stays, and the new one is shown.
+    send.send(vec!["/scans/reel3".into()]).unwrap();
+    assert_eq!(
+        sources(cx),
+        [
+            vec!["/scans/reel3"],
+            vec!["/scans/reel1", "/scans/take2.mov"]
+        ]
+    );
+    cx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.shown_draft(), Some(v.drafts()[0].id));
+    });
+    assert!(shown(cx, handle, "draft-missing"));
+    assert!(agent.submitted.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
 async fn files_dropped_on_the_window_become_one_local_job(cx: &mut TestAppContext) {
     let (handle, view, agent) = open(cx, "local", RecentPeers::load(None)).await;
     let (a, b, dest) = if cfg!(windows) {

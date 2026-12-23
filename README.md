@@ -59,6 +59,10 @@ it. Each can be a folder on this PC or on another PC that runs gannet. To send
 something to another PC, switch on **Visible on the network** on both, then
 drop the files onto that PC.
 
+On Windows, a right-click on files or folders also has **Copy with gannet…**, which
+starts a new transfer with them. In Explorer on Windows 11 it is under **Show more
+options**.
+
 **On the command line:**
 
 ```sh

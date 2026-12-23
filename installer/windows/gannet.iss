@@ -30,6 +30,13 @@
   #define OutDir "..\..\dist"
 #endif
 
+; "Copy with gannet..." in Explorer's context menu, for files and folders
+; alike. A click hands everything selected to the object MenuClass in one
+; call, and Windows starts gannet's window for it unless one is open
+; (crates/gannet-gui/src/explorer_menu.rs).
+#define MenuClass "{{C1385FDB-20E1-4067-9828-22633533C4EA}"
+#define MenuKey "Software\Classes\AllFilesystemObjects\shell\gannet"
+
 ; What `gannet agent-busy` ends with when the agent should not be stopped.
 #define BusyCode 3
 
@@ -54,6 +61,7 @@ SetupIconFile=..\..\crates\gannet-gui\assets\icon\gannet.ico
 UninstallDisplayIcon={app}\gannet-gui.exe
 UninstallDisplayName=gannet
 ChangesEnvironment=yes
+ChangesAssociations=yes
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
@@ -61,6 +69,7 @@ WizardStyle=modern
 [Tasks]
 Name: "agentlogon"; Description: "Start the gannet agent when I log in (copies continue after a restart)"
 Name: "addpath"; Description: "Add the gannet command to PATH"
+Name: "contextmenu"; Description: "Add ""Copy with gannet"" to the context menu of files and folders"
 Name: "desktopicon"; Description: "Create a desktop icon"; Flags: unchecked
 
 [Files]
@@ -80,6 +89,16 @@ Name: "{autodesktop}\gannet"; Filename: "{app}\gannet-gui.exe"; Tasks: desktopic
 ; The agent at logon, for the user who installs: the window starts it
 ; hidden and exits.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "gannet agent"; ValueData: """{app}\gannet-gui.exe"" --start-agent"; Flags: uninsdeletevalue; Tasks: agentlogon
+; The context menu, for this user or for everyone. Unticked in a later Setup,
+; it goes away.
+Root: HKA; Subkey: "{#MenuKey}"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Copy with gannet…"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "{#MenuKey}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
+Root: HKA; Subkey: "{#MenuKey}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
+Root: HKA; Subkey: "{#MenuKey}\command"; ValueType: string; ValueName: "DelegateExecute"; ValueData: "{#MenuClass}"; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}"; ValueType: string; ValueData: "Copy with gannet"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}\LocalServer32"; ValueType: string; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
+Root: HKA; Subkey: "{#MenuKey}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
+Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
 
 [Run]
 Filename: "{app}\gannet-gui.exe"; Parameters: "--start-agent"; Flags: runhidden nowait; Tasks: agentlogon

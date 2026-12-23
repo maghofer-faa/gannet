@@ -70,8 +70,9 @@ key made for the test: set `GANNET_SIGN_KEY` to a new file, run
 writes `crates/gannet-update/release.pub`; don't commit that one. The window then has to run from an
 installation or an AppImage. To keep a test away from an installed gannet, change
 the `AppId` in both `installer/windows/gannet.iss` and
-`crates/gannet-update/src/setup.rs`, and the agent's default pipe in
-`crates/gannet-api/src/transport.rs`.
+`crates/gannet-update/src/setup.rs`, the agent's default pipe in
+`crates/gannet-api/src/transport.rs`, and the context menu's `MenuClass` (also in
+`crates/gannet-gui/src/explorer_menu.rs`) and `MenuKey`.
 
 The file names and the `AppId` are what installed versions look for. If they
 change, those versions can no longer update themselves.
