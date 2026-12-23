@@ -1759,39 +1759,62 @@ async fn the_source_is_picked_by_browsing_the_sender(cx: &mut TestAppContext) {
     wait_until(cx, "the device list", |cx| {
         shown(cx, handle, &format!("source-pick-{draft}-0"))
     });
-    // Its one export opens at once; then into r1.
+    // The picker opens in its one export.
     click(cx, handle, &format!("source-pick-{draft}-0"));
-    wait_until(cx, "the export's folders", |cx| {
-        shown(cx, handle, &format!("folder-{draft}-0"))
-    });
+    let at = |cx: &mut TestAppContext, path: &str, row: &str| {
+        wait_until(cx, &format!("the picker in {path}"), |cx| {
+            shown(cx, handle, "picker-path")
+                && label_of(cx, handle, "picker-path") == path
+                && shown(cx, handle, "picker-row-0")
+                && label_of(cx, handle, "picker-row-0") == row
+        });
+    };
+    at(cx, "Scanner room/scans", "r1");
+    assert!(shown(cx, handle, "picker-device-0"));
+    // A device's folder is no favorite of this PC.
+    assert!(!shown(cx, handle, "picker-star"));
+    press(cx, handle, "down");
+    press(cx, handle, "enter");
+    at(cx, "Scanner room/scans/r1", "f_0001.dpx");
+    // Nothing selected takes the folder.
+    assert_eq!(label_of(cx, handle, "picker-summary"), "All of r1");
+    click(cx, handle, "picker-accept");
+    settle(cx);
     let v = values(cx);
     assert_eq!(
         (v.local, v.get(Field::Peer), v.get(Field::Export)),
         (false, "10.0.0.5:7700", "scans")
     );
-    click(cx, handle, &format!("folder-{draft}-0"));
-    wait_until(cx, "inside r1", |cx| {
-        cx.read(|cx| {
-            view.read(cx)
-                .new_copy_form()
-                .read(cx)
-                .values()
-                .get(Field::SubPath)
-                == "r1"
-        })
-    });
-    // Up goes back to the export.
-    click(cx, handle, &format!("browse-up-{draft}"));
-    wait_until(cx, "back up", |cx| {
-        cx.read(|cx| {
-            view.read(cx)
-                .new_copy_form()
-                .read(cx)
-                .values()
-                .get(Field::SubPath)
-                .is_empty()
-        })
-    });
+    assert_eq!((v.get(Field::SubPath), v.remote_items()), ("r1", None));
+    assert_eq!(label_of(cx, handle, &format!("from-{draft}-0")), "r1");
+
+    // Browse starts there; up and all of it: two items, a row each.
+    click(cx, handle, &format!("source-browse-{draft}"));
+    at(cx, "Scanner room/scans/r1", "f_0001.dpx");
+    press(cx, handle, "backspace");
+    at(cx, "Scanner room/scans", "r1");
+    press(cx, handle, "ctrl-a");
+    press(cx, handle, "enter");
+    settle(cx);
+    let v = values(cx);
+    assert_eq!(v.get(Field::SubPath), "");
+    assert_eq!(v.remote_items().unwrap(), ["notes.txt", "r1"]);
+    // Taken out one by one, until none is left.
+    click(cx, handle, &format!("draft-{draft}-source-0"));
+    assert_eq!(values(cx).remote_items().unwrap(), ["r1"]);
+    click(cx, handle, &format!("draft-{draft}-source-0"));
+    let v = values(cx);
+    assert_eq!(
+        (v.get(Field::Peer), v.get(Field::Export)),
+        ("10.0.0.5:7700", "")
+    );
+
+    // Above its exports there is nothing; the exports are a list.
+    click(cx, handle, &format!("source-browse-{draft}"));
+    at(cx, "Scanner room/scans", "r1");
+    press(cx, handle, "backspace");
+    at(cx, "Scanner room", "scans");
+    assert_eq!(label_of(cx, handle, "picker-summary"), "");
 }
 
 #[gpui_kit::test]
@@ -3519,6 +3542,14 @@ async fn a_device_row_sends_and_copies_from(cx: &mut TestAppContext) {
         assert!(!from.values.local);
         assert_eq!(from.values.get(Field::Peer), row.send_to.clone().unwrap());
     });
+    // What to copy is picked at once; Escape leaves that for later.
+    assert_eq!(
+        label_of(cx, handle, "picker-path"),
+        format!("{}/scans", row.name)
+    );
+    press(cx, handle, "escape");
+    settle(cx);
+    assert!(!shown(cx, handle, "picker-path"));
 
     to_devices(cx);
     assert!(!shown(cx, handle, "add-address"));

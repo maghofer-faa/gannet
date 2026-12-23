@@ -232,9 +232,14 @@ pub fn landing(v: &FormValues) -> Option<String> {
         return None;
     }
     if !v.local {
-        // A shared folder's contents go into the target itself.
-        return (!v.get(Field::Export).trim().is_empty())
-            .then(|| format!("Its contents arrive directly in {}", short_path(dest)));
+        if v.get(Field::Export).trim().is_empty() {
+            return None;
+        }
+        return Some(match v.remote_items() {
+            Some(items) => items_arrive(items.len(), dest),
+            // A file, or the contents of a folder: into the target itself.
+            None => format!("Arrives directly in {}", short_path(dest)),
+        });
     }
     match v.local_sources.as_slice() {
         [] => None,
@@ -245,11 +250,25 @@ pub fn landing(v: &FormValues) -> Option<String> {
                 short_path(&path.to_string_lossy())
             ))
         }
-        many => Some(format!(
-            "{} items arrive in {}",
-            many.len(),
-            short_path(dest)
-        )),
+        many => Some(items_arrive(many.len(), dest)),
+    }
+}
+
+fn items_arrive(count: usize, dest: &str) -> String {
+    let count = crate::model::thousands(count as u64);
+    let s = if count == "1" { " arrives" } else { "s arrive" };
+    format!("{count} item{s} in {}", short_path(dest))
+}
+
+/// "reel1", or "reel1 +2 more".
+fn names(all: &[String]) -> String {
+    match all {
+        [] => "New transfer".to_owned(),
+        [one] => file_name(one),
+        [first, rest @ ..] => {
+            let more = crate::model::thousands(rest.len() as u64);
+            format!("{} +{more} more", file_name(first))
+        }
     }
 }
 
@@ -257,14 +276,9 @@ pub fn landing(v: &FormValues) -> Option<String> {
 pub fn row(d: &Draft) -> JobRow {
     let v = &d.values;
     let source = if v.local {
-        match v.local_sources.as_slice() {
-            [] => "New transfer".to_owned(),
-            [one] => file_name(one),
-            [first, rest @ ..] => {
-                let more = crate::model::thousands(rest.len() as u64);
-                format!("{} +{more} more", file_name(first))
-            }
-        }
+        names(&v.local_sources)
+    } else if let Some(items) = v.remote_items() {
+        names(&items)
     } else {
         let export = v.get(Field::Export).trim();
         let sub = v.get(Field::SubPath).trim();

@@ -1,9 +1,11 @@
 //! What the New copy form holds, checked with the same parsers as
 //! `gannet copy`. Pure data, no GPUI, so it is unit-tested directly.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use gannet_api::copy::{self, ConflictPolicy, CopySpec, FilterSpec, Picks};
+
+use crate::picker::There;
 
 /// The form's text fields, in the order they appear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -341,7 +343,71 @@ impl FormValues {
             .iter()
             .filter(|f| !self.get(**f).trim().is_empty())
             .count()
-            + usize::from(self.source_picks().iter().any(|p| !p.is_empty()))
+            + usize::from((self.source_picks().iter()).any(|p| !p.is_empty() && !self.is_choice(p)))
+    }
+
+    /// Whether `picks` only name what was picked in a device's folder,
+    /// which From shows: no filter.
+    fn is_choice(&self, picks: &Picks) -> bool {
+        !self.local && !picks.ticked("") && picks.iter().all(|(p, _)| !p.contains('/'))
+    }
+
+    /// The files and folders picked in another PC's folder, by their path
+    /// in it. `None`: all of it, or files of this PC.
+    pub fn remote_items(&self) -> Option<Vec<String>> {
+        let picks = self.remote_picks();
+        (!picks.ticked("")).then(|| {
+            (picks.iter())
+                .filter(|(_, ticked)| *ticked)
+                .map(|(p, _)| p.to_owned())
+                .collect()
+        })
+    }
+
+    /// Copy `items` of the folder `there`, or all of it if there are none.
+    pub fn take_from(&mut self, there: &There, items: Vec<String>) {
+        self.local = false;
+        self.send_to = None;
+        self.move_sources = false;
+        self.set(Field::Peer, there.address.clone());
+        self.set(Field::Export, there.root.clone());
+        self.set(Field::SubPath, there.path.clone());
+        self.choose(items);
+    }
+
+    /// Leave `gone` out of what was picked in another PC's folder; with
+    /// nothing left, no folder is chosen.
+    pub fn drop_items(&mut self, gone: &HashSet<String>) {
+        let mut left = self.remote_items().unwrap_or_default();
+        left.retain(|item| !gone.contains(item));
+        if left.is_empty() {
+            self.choose(left);
+            self.set(Field::Export, "");
+            self.set(Field::SubPath, "");
+        } else {
+            let mut picks = self.remote_picks();
+            for item in gone {
+                picks.set(item, false);
+            }
+            self.set_remote_picks(picks);
+        }
+    }
+
+    fn choose(&mut self, items: Vec<String>) {
+        self.set_remote_picks(if items.is_empty() {
+            Picks::default()
+        } else {
+            let all = (String::new(), false);
+            Picks::new(std::iter::once(all).chain(items.into_iter().map(|i| (i, true))))
+        });
+    }
+
+    fn set_remote_picks(&mut self, picks: Picks) {
+        let key = export_key(
+            self.get(Field::Export).trim(),
+            self.get(Field::SubPath).trim(),
+        );
+        self.set_picks(key, picks);
     }
 
     /// What names each source in `picks`: its path on this PC, or the
@@ -483,13 +549,18 @@ impl FormValues {
         self.set(Field::Exclude, parts.join("; "));
     }
 
-    /// Clear every filter.
+    /// Clear every filter. What was picked in another PC's folder stays.
     pub fn clear_filters(&mut self) {
+        let mut chosen = self.remote_items().unwrap_or_default();
+        chosen.retain(|item| !item.contains('/'));
         for f in Field::FILTERS {
             self.set(f, "");
         }
         self.frames_only = false;
         self.picks.clear();
+        if !chosen.is_empty() {
+            self.choose(chosen);
+        }
     }
 
     /// The copy the form describes, or what is wrong with each field.
@@ -889,5 +960,41 @@ mod tests {
             assert_eq!(POLICIES.iter().filter(|(q, _)| *q == p).count(), 1);
             assert!(policy_help(p).ends_with('.'));
         }
+    }
+
+    #[test]
+    fn what_is_picked_on_a_device_is_copied_and_no_filter() {
+        let there = There {
+            address: "10.0.0.5:7700".into(),
+            device: "Scanner room".into(),
+            root: "scans".into(),
+            path: "2026".into(),
+        };
+        let mut v = FormValues::default();
+        v.set(Field::Dest, if cfg!(windows) { r"D:\in" } else { "/in" });
+        v.take_from(&there, Vec::new());
+        assert_eq!((v.remote_items(), v.filters_set()), (None, 0));
+        assert_eq!(v.spec().unwrap().request().sub_path, "2026");
+
+        let items = ["r1", "r2", "notes.txt"].map(str::to_owned);
+        v.take_from(&there, items.to_vec());
+        assert_eq!(v.remote_items().unwrap(), ["notes.txt", "r1", "r2"]);
+        assert_eq!(v.filters_set(), 0);
+        let picks = v.spec().unwrap().filter.picks;
+        assert!(picks.ticked("r1/a.dpx") && !picks.ticked("r3") && !picks.ticked("mix.wav"));
+
+        // Unticking something in one of them is a filter; clearing it keeps
+        // the choice.
+        v.drop_items(&HashSet::from(["r2".to_owned()]));
+        let mut picks = v.remote_picks();
+        picks.set("r1/a.dpx", false);
+        v.set_remote_picks(picks);
+        assert_eq!(v.filters_set(), 1);
+        v.clear_filters();
+        assert_eq!(v.remote_items().unwrap(), ["notes.txt", "r1"]);
+
+        v.drop_items(&HashSet::from(["r1".to_owned(), "notes.txt".to_owned()]));
+        assert_eq!((v.get(Field::Export), v.remote_items()), ("", None));
+        assert!(v.picks.is_empty());
     }
 }

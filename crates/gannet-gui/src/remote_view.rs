@@ -1064,6 +1064,20 @@ impl RemoteView {
         self.info.as_ref().is_some_and(|i| !i.listen.is_empty())
     }
 
+    /// The devices that export something to this PC.
+    pub fn sources(&self) -> Vec<crate::picker::Device> {
+        (self.rows().into_iter())
+            .filter(|r| r.exports_state == 1 && !r.exports.is_empty())
+            .filter_map(|r| {
+                Some(crate::picker::Device {
+                    address: r.send_to?,
+                    name: r.name,
+                    exports: r.exports,
+                })
+            })
+            .collect()
+    }
+
     /// The device rows shown.
     pub fn rows(&self) -> Vec<DeviceRow> {
         let mut rows = self.devices.as_ref().map(device_rows).unwrap_or_default();

@@ -124,6 +124,13 @@ impl Contents {
         (self.rows.iter()).any(|r| matches!(r, Row::Frames(_)) && self.is_selected(r))
     }
 
+    /// Whether what is selected is meant to be whole, a sequence or all that
+    /// is shown, and so lacks files that were not listed.
+    pub fn maybe_partial(&self) -> bool {
+        let shown: usize = self.rows.iter().map(|r| r.members().len()).sum();
+        self.frames_selected() || self.selected.len() > 1 && self.selected.len() == shown
+    }
+
     /// Whether row `ix` is the first of a sequence shown file by file.
     pub fn is_opener(&self, ix: usize) -> bool {
         matches!(self.rows.get(ix), Some(Row::One(entry)) if self.openers.contains(entry))
@@ -662,7 +669,11 @@ mod tests {
         assert_eq!(picked(&c), ["notes.txt"]);
         c.select_all();
         assert_eq!(c.selection().len(), 44);
-        assert!(c.one_folder().is_none());
+        assert!(c.one_folder().is_none() && c.maybe_partial());
+        c.select(4, How::Alone);
+        assert!(!c.maybe_partial());
+        c.select(2, How::Toggle);
+        assert!(c.maybe_partial(), "a sequence");
     }
 
     #[test]

@@ -1,15 +1,17 @@
-//! Picking files and folders on this PC, in a dialog of the window's own
-//! instead of the system's.
+//! Picking files and folders in a dialog of the window's own instead of the
+//! system's: on this PC, or in what another PC exports.
 //!
 //! Primary task: get to a folder and take it, or what is in it. The keys go
 //! to the list and the letters to the filter, so typing the start of a name
 //! and Enter walks down a tree without the mouse; a path can be typed or
 //! pasted as well. Image sequences are one row each. Folders are read in the
 //! background ([`folder`]): a share that does not answer holds up nothing.
+//! A [`Place`] is a folder here or there; the rest is the same for both.
 
 pub mod contents;
 pub mod folder;
 pub mod frames;
+pub mod place;
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -34,9 +36,14 @@ use gpui_kit::{
     div, prelude::FluentBuilder as _, px, uniform_list,
 };
 
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
 use self::contents::{Contents, How, Row, SortBy};
 use self::folder::News;
+pub use self::place::{Device, Place, There};
+use crate::agent_link::AgentLink;
 use crate::model::{files_text, human_bytes, local_time, thousands};
+use crate::remote_view::RemoteView;
 
 actions!(
     file_picker,
@@ -153,7 +160,7 @@ pub struct Ask {
     /// "Copy to". `None` picks files and folders, as many as wanted.
     pub folder: Option<SharedString>,
     /// Where to start; else where it was the last time.
-    pub start: Option<PathBuf>,
+    pub start: Option<Place>,
     pub remember: Option<Remember>,
 }
 
@@ -166,6 +173,16 @@ impl Ask {
             folder: None,
             start: None,
             remember: Some(Remember::From),
+        }
+    }
+
+    /// What to copy from another PC, starting in `there`.
+    pub fn from_device(there: There) -> Self {
+        Self {
+            title: "Choose what to copy".into(),
+            button: "Choose".into(),
+            start: Some(Place::There(there)),
+            ..Self::sources()
         }
     }
 
@@ -187,7 +204,7 @@ impl Ask {
     /// Start in `folder`, if it says one.
     pub fn starting(mut self, folder: &str) -> Self {
         let folder = Path::new(folder.trim());
-        self.start = folder.is_absolute().then(|| folder.to_owned());
+        self.start = (folder.is_absolute()).then(|| Place::Here(folder.to_owned()));
         self
     }
 
@@ -196,27 +213,46 @@ impl Ask {
         self
     }
 
-    fn first(&self, cx: &App) -> PathBuf {
+    fn first(&self, cx: &App) -> Place {
+        if let Some(start) = &self.start {
+            return start.clone();
+        }
         let prefs = crate::prefs::current(cx);
-        self.start
-            .clone()
-            .or_else(|| {
-                match self.remember? {
-                    Remember::From => prefs.browse_from,
-                    Remember::To => prefs.browse_to,
-                }
-                .map(PathBuf::from)
-            })
-            .or_else(|| {
-                let folders = places::user_folders();
-                (folders.into_iter()).find_map(|(f, p)| (f == UserFolder::Home).then_some(p))
-            })
-            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" }))
+        let last = self.remember.and_then(|what| match what {
+            Remember::From => prefs.browse_from,
+            Remember::To => prefs.browse_to,
+        });
+        Place::Here(
+            last.map(PathBuf::from)
+                .or_else(|| {
+                    let folders = places::user_folders();
+                    (folders.into_iter()).find_map(|(f, p)| (f == UserFolder::Home).then_some(p))
+                })
+                .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { r"C:\" } else { "/" })),
+        )
     }
 }
 
+/// What was picked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Picked {
+    /// Files and folders of this PC.
+    Here(Vec<PathBuf>),
+    /// A folder or file of another PC; or, with names, those in it.
+    There(There, Vec<String>),
+}
+
 /// Called with what was picked.
-pub type OnPick = Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>;
+type OnPick = Rc<dyn Fn(Picked, &mut Window, &mut App)>;
+
+/// The other PCs, for picking from those too.
+#[derive(Debug, Clone)]
+pub struct Others {
+    /// What asks them for a folder.
+    pub link: AgentLink,
+    /// Which there are.
+    pub remote: Entity<RemoteView>,
+}
 
 /// How far reading the folder is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,11 +302,14 @@ impl DriveRow {
 /// The dialog's state.
 pub struct FilePicker {
     ask: Ask,
-    here: PathBuf,
-    back: Vec<PathBuf>,
-    forward: Vec<PathBuf>,
+    others: Option<Others>,
+    here: Place,
+    back: Vec<Place>,
+    forward: Vec<Place>,
     contents: Contents,
     reading: Reading,
+    /// The device has more in the folder than it told.
+    cut: bool,
     /// Free and total bytes where `here` is.
     space: Option<(u64, u64)>,
     find: Option<Find>,
@@ -292,6 +331,7 @@ pub struct FilePicker {
     _side: Vec<Task<()>>,
     _input: Option<Subscription>,
     _filter: Subscription,
+    _others: Option<Subscription>,
 }
 
 impl std::fmt::Debug for FilePicker {
@@ -305,7 +345,13 @@ impl std::fmt::Debug for FilePicker {
 }
 
 impl FilePicker {
-    fn new(ask: Ask, on_pick: OnPick, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    fn new(
+        ask: Ask,
+        others: Option<Others>,
+        on_pick: OnPick,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Type to filter"));
         let typed = cx.subscribe_in(
             &filter,
@@ -320,13 +366,17 @@ impl FilePicker {
             },
         );
         let here = ask.first(cx);
+        // Devices come and go while it is open.
+        let came = (others.as_ref()).map(|o| cx.observe(&o.remote, |_, _, cx| cx.notify()));
         let mut this = Self {
             contents: Contents::new(ask.folder.is_some()),
             ask,
+            others,
             here,
             back: Vec::new(),
             forward: Vec::new(),
             reading: Reading::Done,
+            cut: false,
             space: None,
             find: None,
             settling: true,
@@ -345,6 +395,7 @@ impl FilePicker {
             _side: Vec::new(),
             _input: None,
             _filter: typed,
+            _others: came,
         };
         this.read(window, cx);
         this.find_drives(cx);
@@ -352,7 +403,7 @@ impl FilePicker {
     }
 
     /// The folder shown.
-    pub fn here(&self) -> &Path {
+    pub fn here(&self) -> &Place {
         &self.here
     }
 
@@ -409,7 +460,7 @@ impl FilePicker {
     }
 
     /// Show `to`; the folder left can be gone back to.
-    pub fn go(&mut self, to: PathBuf, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub fn go(&mut self, to: Place, window: &mut Window, cx: &mut Context<'_, Self>) {
         if to != self.here {
             self.back.push(std::mem::replace(&mut self.here, to));
             self.forward.clear();
@@ -440,11 +491,15 @@ impl FilePicker {
         self.contents.clear();
         self.note = None;
         self.space = None;
+        self.cut = false;
         self.filter
             .update(cx, |input, cx| input.set_value("", window, cx));
         let begun = Instant::now();
         self.reading = Reading::Begun(begun, Wait::Short);
-        let mut news = folder::read(self.here.clone());
+        let mut news = match &self.here {
+            Place::Here(path) => folder::read(path.clone()),
+            Place::There(there) => self.ask_there(there, cx),
+        };
         // Replacing the tasks ends those for the folder left.
         self._reading = vec![
             cx.spawn_in(window, async move |this, cx| {
@@ -474,6 +529,40 @@ impl FilePicker {
         cx.notify();
     }
 
+    /// The devices to pick from.
+    fn devices(&self, cx: &App) -> Vec<Device> {
+        (self.others.as_ref()).map_or_else(Vec::new, |o| o.remote.read(cx).sources())
+    }
+
+    /// Ask a device what is in `there`.
+    fn ask_there(&self, there: &There, cx: &Context<'_, Self>) -> UnboundedReceiver<News> {
+        let (tell, news) = unbounded_channel();
+        if there.root.is_empty() {
+            // Known already.
+            let exports = (self.devices(cx).into_iter())
+                .find(|d| d.address == there.address)
+                .map(|d| d.exports);
+            for n in folder::exports_news(exports) {
+                let _ = tell.send(n);
+            }
+        } else if let Some(others) = &self.others {
+            let answer = others.link.peer_dir(
+                there.address.clone(),
+                there.root.clone(),
+                there.path.clone(),
+            );
+            cx.background_spawn(async move {
+                let answer =
+                    (answer.await).unwrap_or_else(|_| Err("gannet's agent is gone".into()));
+                for n in folder::peer_news(answer) {
+                    let _ = tell.send(n);
+                }
+            })
+            .detach();
+        }
+        news
+    }
+
     /// Something about the folder was read.
     fn told(&mut self, news: News, window: &mut Window, cx: &mut Context<'_, Self>) {
         match news {
@@ -486,10 +575,11 @@ impl FilePicker {
                 self.find = None;
                 self.settling = false;
             }
+            News::Cut => self.cut = true,
             News::Space(free, total) => self.space = Some((free, total)),
             News::IsFile => {
-                let name = folder::name_of(&self.here);
-                if let Some(up) = folder::above(&self.here) {
+                let name = self.here.name();
+                if let Some(up) = self.here.above() {
                     self.here = up;
                     self.show_folder(Some(Find::Select(name)), window, cx);
                 }
@@ -499,7 +589,7 @@ impl FilePicker {
                     Reading::Begun(at, _) => at.elapsed(),
                     _ => Duration::ZERO,
                 };
-                match folder::above(&self.here) {
+                match self.here.above() {
                     Some(up) if self.settling && took < GIVE_UP_AFTER => {
                         self.here = up;
                         self.read(window, cx);
@@ -531,8 +621,8 @@ impl FilePicker {
 
     /// The folder above.
     fn up(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if let Some(up) = folder::above(&self.here) {
-            let from = folder::name_of(&self.here);
+        if let Some(up) = self.here.above() {
+            let from = self.here.name();
             self.back.push(std::mem::replace(&mut self.here, up));
             self.forward.clear();
             self.show_folder(Some(Find::Mark(from)), window, cx);
@@ -548,9 +638,7 @@ impl FilePicker {
         };
         let Some(place) = from.pop() else { return };
         // Coming back to a folder above, one sees where one was.
-        let below = (self.here.strip_prefix(&place).ok())
-            .and_then(|rest| rest.components().next())
-            .map(|c| Find::Mark(c.as_os_str().to_string_lossy().into_owned()));
+        let below = self.here.below(&place).map(Find::Mark);
         to.push(std::mem::replace(&mut self.here, place));
         self.show_folder(below, window, cx);
     }
@@ -565,7 +653,7 @@ impl FilePicker {
 
     /// The path as text, to type or change.
     fn type_path(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let text = self.here.to_string_lossy().into_owned();
+        let text = self.here.text();
         let input = cx.new(|cx| InputState::new(window, cx).default_value(text));
         self._input = Some(cx.subscribe_in(
             &input,
@@ -573,7 +661,7 @@ impl FilePicker {
             |this: &mut Self, input, event: &InputEvent, window, cx| {
                 if let InputEvent::PressEnter { .. } = event {
                     let text = input.read(cx).value().to_string();
-                    match folder::typed(&text, &this.here) {
+                    match this.here.typed(&text) {
                         Some(to) => this.go(to, window, cx),
                         None => this.focus_filter(window, cx),
                     }
@@ -619,8 +707,11 @@ impl FilePicker {
             cx.notify();
             return;
         }
+        let Place::Here(folder) = &self.here else {
+            return;
+        };
         let here = self.here.clone();
-        let made = folder::make(here.clone(), name.clone());
+        let made = folder::make(folder.clone(), name.clone());
         self._side.push(cx.spawn_in(window, async move |this, cx| {
             let made = (made.await).unwrap_or_else(|_| Err("It couldn't be made.".into()));
             let _ = this.update_in(cx, |this, window, cx| {
@@ -643,7 +734,7 @@ impl FilePicker {
         let text = cx.read_from_clipboard().and_then(|c| c.text());
         match text.filter(|t| folder::is_path(t)) {
             Some(text) => {
-                if let Some(to) = folder::typed(&text, &self.here) {
+                if let Some(to) = self.here.typed(&text) {
                     self.go(to, window, cx);
                 }
             }
@@ -663,21 +754,27 @@ impl FilePicker {
             None => None,
         };
         match folder {
-            Some(name) => self.go(self.here.join(name), window, cx),
+            Some(name) => self.go(self.here.join(&name), window, cx),
             None => self.accept(window, cx),
         }
     }
 
     /// What the button takes now: what is selected, else the folder shown.
     /// `None` while there is nothing to take.
-    pub fn picked(&self) -> Option<Vec<PathBuf>> {
+    pub fn picked(&self) -> Option<Picked> {
         let selected = self.contents.selection();
-        self.can_pick(selected.is_empty()).then(|| {
-            if selected.is_empty() {
-                vec![self.here.clone()]
-            } else {
-                selected.iter().map(|e| self.here.join(&e.name)).collect()
-            }
+        if !self.can_pick(selected.is_empty()) {
+            return None;
+        }
+        let names = || selected.iter().map(|e| e.name.clone());
+        Some(match &self.here {
+            Place::Here(path) if selected.is_empty() => Picked::Here(vec![path.clone()]),
+            Place::Here(path) => Picked::Here(names().map(|n| path.join(n)).collect()),
+            Place::There(there) => match &selected[..] {
+                // One is asked for by its own path.
+                [one] => Picked::There(there.join(&one.name), Vec::new()),
+                _ => Picked::There(there.clone(), names().collect()),
+            },
         })
     }
 
@@ -686,25 +783,42 @@ impl FilePicker {
     fn can_pick(&self, nothing: bool) -> bool {
         if nothing {
             let failed = matches!(self.reading, Reading::Failed(_));
-            // Not a whole drive by mistake, nor a server, which is no folder.
-            let whole = self.here.parent().is_none() && self.ask.folder.is_none();
+            // Not a whole drive by mistake.
+            let whole = (self.here.here()).is_some_and(|p| p.parent().is_none())
+                && self.ask.folder.is_none();
             // What was typed fits nothing: the folder isn't meant either.
             let none_fit = self.contents.rows().is_empty() && !self.contents.filter().is_empty();
-            !failed && !whole && !none_fit && folder::server_of(&self.here).is_none()
+            !failed && !whole && !none_fit && !self.here.is_list()
         } else {
             // More of its frames may still turn up.
-            self.is_read() || !self.contents.frames_selected()
+            (self.is_read() || !self.contents.frames_selected()) && self.why_not().is_none()
+        }
+    }
+
+    /// Why what is selected in a device's folder can't be taken.
+    fn why_not(&self) -> Option<&'static str> {
+        let Place::There(there) = &self.here else {
+            return None;
+        };
+        let selected = self.contents.selection().len();
+        if there.root.is_empty() && selected > 1 {
+            Some("A transfer takes from one of these at a time.")
+        } else if self.cut && selected > 0 && self.contents.maybe_partial() {
+            Some("Not all files here are listed. Go up and take the whole folder.")
+        } else {
+            None
         }
     }
 
     /// Take it and close.
     pub fn accept(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let Some(picked) = self.picked() else { return };
-        let here = self.here.to_string_lossy().into_owned();
-        match self.ask.remember {
-            Some(Remember::From) => crate::prefs::update(cx, |p| p.browse_from = Some(here)),
-            Some(Remember::To) => crate::prefs::update(cx, |p| p.browse_to = Some(here)),
-            None => {}
+        if let (Some(what), Place::Here(here)) = (self.ask.remember, &self.here) {
+            let here = Some(here.to_string_lossy().into_owned());
+            crate::prefs::update(cx, |p| match what {
+                Remember::From => p.browse_from = here,
+                Remember::To => p.browse_to = here,
+            });
         }
         let on_pick = self.on_pick.clone();
         window.close_dialog(cx);
@@ -813,18 +927,21 @@ impl FilePicker {
             };
             let free = self.space.map(|(free, _)| free);
             return (
-                format!("{words} {}", to.display()),
+                format!("{words} {}", to.text()),
                 free.map_or(String::new(), |f| format!("{} free", human_bytes(f))),
             );
         }
         if selected.is_empty() {
             return match self.can_pick(true) {
                 true => (
-                    format!("All of {}", folder::name_of(&self.here)),
+                    format!("All of {}", self.here.name()),
                     "or select what to add".into(),
                 ),
                 false => (String::new(), "Select what to add".into()),
             };
+        }
+        if let Some(why) = self.why_not() {
+            return (String::new(), why.into());
         }
         let dirs = selected.iter().filter(|e| e.dir).count();
         let files = selected.len() - dirs;
@@ -849,15 +966,20 @@ impl FilePicker {
     }
 
     /// The place in the side list that `here` is in: the deepest one.
-    fn side_place(&self, cx: &App) -> Option<PathBuf> {
+    fn side_place(&self, cx: &App) -> Option<Place> {
+        let here = match &self.here {
+            Place::Here(path) => path,
+            Place::There(there) => return Some(Place::There(there.top())),
+        };
         let depth = |p: &Path| p.components().count();
         (crate::favorites::current(cx).places().iter())
             .map(PathBuf::from)
             .chain(self.folders.iter().map(|(_, p)| p.clone()))
             .chain(self.drives.iter().map(|d| d.drive.path.clone()))
-            .filter(|p| self.here.starts_with(p))
+            .filter(|p| here.starts_with(p))
             // The first of equals: a favorite before the drive it is.
             .reduce(|best, p| if depth(&p) > depth(&best) { p } else { best })
+            .map(Place::Here)
     }
 }
 
@@ -868,8 +990,8 @@ fn folder_color(cx: &App) -> gpui_kit::Hsla {
 
 /// How `crumbs` fit in `room` characters: the first, then as many of the
 /// last as there is room for. Says how many after the first are left out.
-fn crumbs_left_out(crumbs: &[(String, PathBuf)], room: usize) -> usize {
-    let long = |c: &(String, PathBuf)| c.0.chars().count() + 3;
+fn crumbs_left_out(crumbs: &[(String, Place)], room: usize) -> usize {
+    let long = |c: &(String, Place)| c.0.chars().count() + 3;
     let mut left = room.saturating_sub(crumbs.first().map_or(0, long) + 3);
     let fit = (crumbs.iter().skip(1).rev())
         .take_while(|c| {
@@ -920,7 +1042,7 @@ impl FilePicker {
                             .ghost()
                             .icon(IconName::ArrowUp)
                             .tooltip("The folder above (Backspace)")
-                            .disabled(folder::above(&self.here).is_none())
+                            .disabled(self.here.above().is_none())
                             .on_click(cx.listener(|this, _, window, cx| this.up(window, cx))),
                     ),
             )
@@ -937,7 +1059,7 @@ impl FilePicker {
                     Button::new("picker-new-folder")
                         .small()
                         .label("New folder")
-                        .disabled(!self.is_read() || folder::server_of(&self.here).is_some())
+                        .disabled(!self.is_read() || self.here.is_list())
                         .on_click(cx.listener(|this, _, window, cx| this.name_folder(window, cx))),
                 )
             })
@@ -953,10 +1075,12 @@ impl FilePicker {
     /// The path, each folder in it a button.
     fn render_crumbs(&self, room: usize, cx: &Context<'_, Self>) -> AnyElement {
         let theme = cx.theme();
-        let crumbs = folder::crumbs(&self.here);
+        let crumbs = self.here.crumbs();
         let last = crumbs.len() - 1;
         let left_out = crumbs_left_out(&crumbs, room);
-        let here = self.here.to_string_lossy().into_owned();
+        let here = self.here.text();
+        // Favorites are folders of this PC.
+        let can_star = self.here.here().is_some();
         let starred = crate::favorites::current(cx).contains(&here);
         let mut parts: Vec<AnyElement> = Vec::new();
         for (ix, (name, to)) in crumbs.into_iter().enumerate() {
@@ -1025,7 +1149,7 @@ impl FilePicker {
                     .on_click(cx.listener(|this, _, window, cx| this.type_path(window, cx)))
                     .children(parts),
             )
-            .child(
+            .children(can_star.then(|| {
                 Button::new("picker-star")
                     .xsmall()
                     .ghost()
@@ -1045,8 +1169,8 @@ impl FilePicker {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.note = crate::favorites::toggle(cx, &here).err();
                         this.focus_filter(window, cx);
-                    })),
-            )
+                    }))
+            }))
             .child(
                 Button::new("picker-type-path")
                     .xsmall()
@@ -1064,8 +1188,8 @@ impl FilePicker {
         let at = self.side_place(cx);
         let mut shown = false;
         // The first that is it: a folder may be both a favorite and a drive.
-        let mut is_at = |place: &Path| {
-            let is = !shown && at.as_deref() == Some(place);
+        let mut is_at = |place: &Place| {
+            let is = !shown && at.as_ref() == Some(place);
             shown |= is;
             is
         };
@@ -1085,8 +1209,8 @@ impl FilePicker {
             rows.push(heading("Favorites").into_any_element());
         }
         for (ix, place) in favorites.iter().enumerate() {
-            let path = PathBuf::from(place);
-            let name = folder::name_of(&path);
+            let path = Place::Here(place.into());
+            let name = path.name();
             rows.push(
                 self.side_row(format!("picker-favorite-{ix}"), &path, is_at(&path), cx)
                     .child(
@@ -1106,17 +1230,18 @@ impl FilePicker {
                 UserFolder::Documents => ("Documents", IconName::FileText),
                 UserFolder::Downloads => ("Downloads", IconName::Download),
             };
+            let path = Place::Here(path.clone());
             rows.push(
-                self.side_row(format!("picker-place-{name}"), path, is_at(path), cx)
+                self.side_row(format!("picker-place-{name}"), &path, is_at(&path), cx)
                     .child(Icon::new(icon).xsmall())
                     .child(name)
                     .into_any_element(),
             );
         }
         for (ix, row) in self.drives.iter().enumerate() {
-            let path = &row.drive.path;
+            let path = Place::Here(row.drive.path.clone());
             rows.push(
-                self.side_row(format!("picker-drive-{ix}"), path, is_at(path), cx)
+                self.side_row(format!("picker-drive-{ix}"), &path, is_at(&path), cx)
                     .child(Icon::new(drive_icon(row.drive.kind)).xsmall())
                     .child(div().flex_1().min_w_0().truncate().child(row.name()))
                     .children(row.space.map(|(free, _)| {
@@ -1127,6 +1252,40 @@ impl FilePicker {
                             .child(format!("{} free", human_bytes(free)))
                     }))
                     .children(row.space.map(|(free, total)| used_bar(free, total, cx)))
+                    .into_any_element(),
+            );
+        }
+        if self.others.is_some() {
+            rows.push(heading("Devices").into_any_element());
+        }
+        let devices = self.devices(cx);
+        if self.others.is_some() && devices.is_empty() {
+            rows.push(
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("None shares a folder with this PC now")
+                    .into_any_element(),
+            );
+        }
+        for (ix, device) in devices.iter().enumerate() {
+            let top = Place::There(There::exports_of(device));
+            // One export: straight into it.
+            let to = match &device.exports[..] {
+                [one] => top.join(one),
+                _ => top.clone(),
+            };
+            rows.push(
+                self.side_row(format!("picker-device-{ix}"), &to, is_at(&top), cx)
+                    .child(Icon::new(IconName::MonitorDown).xsmall())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(device.name.clone()),
+                    )
                     .into_any_element(),
             );
         }
@@ -1147,13 +1306,13 @@ impl FilePicker {
     fn side_row(
         &self,
         id: String,
-        to: &Path,
+        to: &Place,
         at: bool,
         cx: &Context<'_, Self>,
     ) -> impl IntoElement + gpui_kit::ParentElement + use<> {
         let theme = cx.theme();
-        let whole = SharedString::from(to.to_string_lossy().into_owned());
-        let to = to.to_owned();
+        let whole = SharedString::from(to.text());
+        let to = to.clone();
         h_flex()
             .id(SharedString::from(id))
             .test_support()
@@ -1223,8 +1382,15 @@ impl FilePicker {
                     thousands(self.contents.len() as u64)
                 ))
             })
+            .when(self.cut, |this| {
+                this.child(format!(
+                    "Only {} of its files are listed",
+                    thousands(self.contents.len() as u64)
+                ))
+            })
             .child(div().flex_1())
-            .child(
+            // A device doesn't say which are hidden.
+            .children(self.here.here().is_some().then(|| {
                 Button::new("picker-hidden")
                     .xsmall()
                     .ghost()
@@ -1241,8 +1407,8 @@ impl FilePicker {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_hidden(cx);
                         this.focus_filter(window, cx);
-                    })),
-            )
+                    }))
+            }))
             .child(
                 column("picker-sort-size", "Size", SortBy::Size)
                     .w(px(80.))
@@ -1394,7 +1560,7 @@ impl FilePicker {
             Reading::Begun(_, Wait::Short) => None,
             Reading::Begun(_, Wait::Noticeable) => Some("Reading\u{2026}".into()),
             Reading::Begun(_, Wait::Long) => {
-                let whom = folder::crumbs(&self.here).swap_remove(0).0;
+                let whom = self.here.crumbs().swap_remove(0).0;
                 Some(format!(
                     "Still waiting for {whom} to answer. You can go somewhere else meanwhile."
                 ))
@@ -1658,15 +1824,31 @@ impl Render for FilePicker {
 /// The dialog's width, where the window has it.
 const WIDTH: f32 = 1000.;
 
-/// Open the picker for `ask`; `on_pick` gets what was picked.
+/// Open the picker for `ask` on this PC; `on_pick` gets what was picked.
 pub fn open(
     ask: Ask,
     window: &mut Window,
     cx: &mut App,
     on_pick: impl Fn(Vec<PathBuf>, &mut Window, &mut App) + 'static,
 ) -> Entity<FilePicker> {
+    show(ask, None, window, cx, move |picked, window, cx| {
+        // Without `Others` nothing else can be.
+        if let Picked::Here(paths) = picked {
+            on_pick(paths, window, cx);
+        }
+    })
+}
+
+/// Open the picker for `ask`, with the devices of `others` in its side list.
+pub fn show(
+    ask: Ask,
+    others: Option<Others>,
+    window: &mut Window,
+    cx: &mut App,
+    on_pick: impl Fn(Picked, &mut Window, &mut App) + 'static,
+) -> Entity<FilePicker> {
     let title = ask.title.clone();
-    let view = cx.new(|cx| FilePicker::new(ask, Rc::new(on_pick), window, cx));
+    let view = cx.new(|cx| FilePicker::new(ask, others, Rc::new(on_pick), window, cx));
     let content = view.clone();
     window.open_dialog(cx, move |dialog, _, _| {
         dialog

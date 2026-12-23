@@ -6,6 +6,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use gannet_api::v1::PeerDir;
 use tokio::sync::{mpsc, oneshot};
 
 use super::contents::Entry;
@@ -15,6 +16,8 @@ use super::contents::Entry;
 pub enum News {
     /// Some of what is in it.
     Entries(Vec<Entry>),
+    /// There is more, which is not told.
+    Cut,
     /// All of it was told.
     Done,
     /// Free and total bytes where it is.
@@ -91,6 +94,43 @@ fn read_here(path: &Path, tell: &mpsc::UnboundedSender<News>) -> io::Result<News
     Ok(News::Done)
 }
 
+/// The news of a device's exports; `None`: it is gone.
+pub fn exports_news(exports: Option<Vec<String>>) -> Vec<News> {
+    let Some(exports) = exports else {
+        return vec![News::Failed(
+            "It can't be reached now, or shares nothing with this PC.".into(),
+        )];
+    };
+    let folder = |name| Entry {
+        name,
+        dir: true,
+        ..Entry::default()
+    };
+    vec![
+        News::Entries(exports.into_iter().map(folder).collect()),
+        News::Done,
+    ]
+}
+
+/// The news of a device's folder, from its `answer`.
+pub fn peer_news(answer: Result<PeerDir, String>) -> Vec<News> {
+    let dir = match answer {
+        Ok(dir) => dir,
+        Err(why) => return vec![News::Failed(format!("Couldn't look inside: {why}"))],
+    };
+    let entries = dir.entries.into_iter().map(|e| Entry {
+        name: e.name,
+        dir: e.dir,
+        size: e.size,
+        changed: (e.mtime != 0).then_some(e.mtime),
+        hidden: false,
+    });
+    let mut news = vec![News::Entries(entries.collect())];
+    news.extend(dir.truncated.then_some(News::Cut));
+    news.push(News::Done);
+    news
+}
+
 fn entry(found: &std::fs::DirEntry) -> Option<Entry> {
     let name = found.file_name().to_string_lossy().into_owned();
     let mut meta = found.metadata().ok()?;
@@ -163,18 +203,6 @@ pub fn above(path: &Path) -> Option<PathBuf> {
     let server = share.split('\\').next()?;
     let up = PathBuf::from(format!(r"\\{server}"));
     server_of(&up).is_some().then_some(up)
-}
-
-/// `path` part by part, each with the folder it stands for.
-pub fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
-    let mut parts = Vec::new();
-    let mut at = Some(path.to_owned());
-    while let Some(p) = at {
-        at = above(&p);
-        parts.push((name_of(&p), p));
-    }
-    parts.reverse();
-    parts
 }
 
 /// The last part of `path`: `D:`, `\\nas`, a share's or folder's name.
@@ -294,7 +322,13 @@ pub fn bad_name(name: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::place::Place;
     use super::*;
+
+    fn labels(p: &str) -> Vec<String> {
+        let crumbs = Place::Here(p.into()).crumbs();
+        crumbs.into_iter().map(|(l, _)| l).collect()
+    }
 
     fn all(path: PathBuf) -> (Vec<Entry>, Option<News>, bool) {
         let mut news = read(path);
@@ -352,8 +386,6 @@ mod tests {
         assert_eq!(server_of(Path::new(r"\\?\C:\x")), None);
         assert_eq!(server_of(Path::new(r"\\.\pipe")), None);
 
-        let labels =
-            |p: &str| -> Vec<String> { crumbs(Path::new(p)).into_iter().map(|(l, _)| l).collect() };
         assert_eq!(labels(r"D:\scans\reel"), ["D:", "scans", "reel"]);
         assert_eq!(labels(r"\\nas\film\in"), [r"\\nas", "film", "in"]);
         assert_eq!(labels(r"\\nas"), [r"\\nas"]);
@@ -380,11 +412,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn up_ends_at_the_root() {
-        let labels: Vec<_> = crumbs(Path::new("/mnt/a"))
-            .into_iter()
-            .map(|(l, _)| l)
-            .collect();
-        assert_eq!(labels, ["/", "mnt", "a"]);
+        assert_eq!(labels("/mnt/a"), ["/", "mnt", "a"]);
         assert_eq!(above(Path::new("/")), None);
         assert_eq!(typed("b/c", Path::new("/a")), Some("/a/b/c".into()));
         assert!(is_path("/mnt/a") && !is_path("reel"));
