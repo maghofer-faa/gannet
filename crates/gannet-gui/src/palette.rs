@@ -20,11 +20,19 @@ const BLUES: [&str; 8] = [
     "#1d3658", "#26466e", "#2b5080", "#2b5f9e", "#346fb6", "#3b7cc8", "#4a90e2", "#6ba6ea",
 ];
 
+/// Ice's shades, in the order of [`BLUES`]. Its bright ones are paler than a
+/// change of hue would make them.
+const ICE: [&str; 8] = [
+    "#193947", "#214b5c", "#265669", "#28667c", "#2f7890", "#5fb0ca", "#7cc6dd", "#a9dceb",
+];
+
 /// The accents offered: none is green, amber or red, which mean something.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Accent {
-    /// As the theme has it.
+    /// The pale blue of the eye in gannet's icon.
     #[default]
+    Ice,
+    /// As the theme has it.
     Blue,
     /// Between blue and green.
     Teal,
@@ -38,7 +46,8 @@ pub enum Accent {
 
 impl Accent {
     /// All, as Settings lists them.
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
+        Self::Ice,
         Self::Blue,
         Self::Teal,
         Self::Violet,
@@ -49,6 +58,7 @@ impl Accent {
     /// Its name in the preferences file.
     pub fn name(self) -> &'static str {
         match self {
+            Self::Ice => "ice",
             Self::Blue => "blue",
             Self::Teal => "teal",
             Self::Violet => "violet",
@@ -60,6 +70,7 @@ impl Accent {
     /// Its name in the window.
     pub fn label(self) -> &'static str {
         match self {
+            Self::Ice => "Ice",
             Self::Blue => "Blue",
             Self::Teal => "Teal",
             Self::Violet => "Violet",
@@ -74,10 +85,11 @@ impl Accent {
     }
 
     /// Hue in degrees, and how much of the blue's saturation and lightness
-    /// it has, so that white reads on each as well as on the blue.
+    /// it has, so that white reads on each as well as on the blue. Ice has its
+    /// own list, [`ICE`].
     fn tint(self) -> Option<(f32, f32, f32)> {
         match self {
-            Self::Blue => None,
+            Self::Ice | Self::Blue => None,
             Self::Teal => Some((186., 0.85, 0.85)),
             Self::Violet => Some((262., 0.85, 1.05)),
             Self::Magenta => Some((308., 0.7, 0.95)),
@@ -87,6 +99,11 @@ impl Accent {
 
     /// `blue` (a color of the theme, `#rrggbb`) in this accent.
     fn shade(self, blue: &str) -> String {
+        if self == Self::Ice
+            && let Some(at) = BLUES.iter().position(|b| *b == blue)
+        {
+            return ICE[at].to_owned();
+        }
         let (Some((hue, saturation, lightness)), Ok(value)) =
             (self.tint(), u32::from_str_radix(&blue[1..], 16))
         else {
@@ -103,7 +120,11 @@ impl Accent {
 
     /// The color to show it by in Settings.
     pub fn swatch(self) -> Hsla {
-        let hex = self.shade("#346fb6");
+        // Ice by a brighter shade: easy to tell from Teal.
+        let hex = self.shade(match self {
+            Self::Ice => "#4a90e2",
+            _ => "#346fb6",
+        });
         u32::from_str_radix(&hex[1..], 16).map_or_else(|_| Hsla::default(), |v| rgb(v).into())
     }
 
