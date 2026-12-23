@@ -882,6 +882,9 @@ fn file_row(
         f.state.as_str(),
         "different" | "missing" | "unreadable" | "unchecked"
     );
+    let missing = f.state == "missing";
+    // Of these the status says it all.
+    let note = Some(&f.note).filter(|n| !(n.is_empty() || missing || f.state == "unlisted"));
     // How far it is, from an agent that says so.
     let share = crate::model::file_share(f);
     let reading_back = share.is_some_and(|(_, back)| back);
@@ -932,7 +935,9 @@ fn file_row(
                         .flex_none()
                         .w(FILE_SIZE)
                         .text_right()
-                        .child(crate::model::human_bytes(f.size)),
+                        .when(!missing, |this| {
+                            this.child(crate::model::human_bytes(f.size))
+                        }),
                 )
                 .child(
                     div()
@@ -981,14 +986,14 @@ fn file_row(
                         }),
                 ),
         )
-        .when(!f.note.is_empty(), |this| {
+        .when_some(note, |this, note| {
             this.child(
                 div()
                     .pl(FILE_MARK)
                     .pb_1()
                     .text_xs()
                     .text_color(dim)
-                    .child(f.note.clone()),
+                    .child(note.clone()),
             )
         })
 }

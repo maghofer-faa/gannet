@@ -294,7 +294,7 @@ fn all_good(c: &CheckResult) -> bool {
 fn problem_line(f: &JobFile) -> String {
     let what = match f.state.as_str() {
         "different" => "CHANGED",
-        "missing" => "MISSING",
+        "missing" => return format!("MISSING {}", f.path),
         "unreadable" => "UNREADABLE",
         _ => "NOT CHECKED",
     };
@@ -369,7 +369,11 @@ async fn check(
         manifest: full(manifest)?,
         folder: dir.map(full).transpose()?.unwrap_or_default(),
     };
-    let id = client.check_files(request).await?.into_inner().id;
+    let started = client.check_files(request).await;
+    let id = started
+        .map_err(|e| anyhow::anyhow!(gannet_api::status_text(&e)))?
+        .into_inner()
+        .id;
     if detach {
         println!("{id}");
         return Ok(ExitCode::SUCCESS);
