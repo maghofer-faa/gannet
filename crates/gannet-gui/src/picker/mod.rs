@@ -238,8 +238,19 @@ impl Ask {
 pub enum Picked {
     /// Files and folders of this PC.
     Here(Vec<PathBuf>),
-    /// A folder or file of another PC; or, with names, those in it.
-    There(There, Vec<String>),
+    /// Something of another PC.
+    There(There, Taken),
+}
+
+/// What is taken of a place on another PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Taken {
+    /// It is a folder, and all of it is.
+    Folder,
+    /// It is a file.
+    File,
+    /// These files and folders in it.
+    These(Vec<String>),
 }
 
 /// Called with what was picked.
@@ -772,8 +783,10 @@ impl FilePicker {
             Place::Here(path) => Picked::Here(names().map(|n| path.join(n)).collect()),
             Place::There(there) => match &selected[..] {
                 // One is asked for by its own path.
-                [one] => Picked::There(there.join(&one.name), Vec::new()),
-                _ => Picked::There(there.clone(), names().collect()),
+                [one] if one.dir => Picked::There(there.join(&one.name), Taken::Folder),
+                [one] => Picked::There(there.join(&one.name), Taken::File),
+                [] => Picked::There(there.clone(), Taken::Folder),
+                _ => Picked::There(there.clone(), Taken::These(names().collect())),
             },
         })
     }

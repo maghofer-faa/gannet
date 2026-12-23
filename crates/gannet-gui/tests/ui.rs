@@ -1786,6 +1786,7 @@ async fn the_source_is_picked_by_browsing_the_sender(cx: &mut TestAppContext) {
         (false, "10.0.0.5:7700", "scans")
     );
     assert_eq!((v.get(Field::SubPath), v.remote_items()), ("r1", None));
+    assert_eq!(v.kept_name().as_deref(), Some("r1"));
     assert_eq!(label_of(cx, handle, &format!("from-{draft}-0")), "r1");
 
     // Browse starts there; up and all of it: two items, a row each.

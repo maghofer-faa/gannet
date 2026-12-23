@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use gannet_api::copy::{self, ConflictPolicy, CopySpec, FilterSpec, Picks};
 
-use crate::picker::There;
+use crate::picker::{Taken, There};
 
 /// The form's text fields, in the order they appear.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -190,6 +190,9 @@ pub struct FormValues {
     pub local: bool,
     /// A copy on this PC: delete the originals once copied and verified.
     pub move_sources: bool,
+    /// The other PC's folder arrives under its own name, as one of this PC
+    /// does, not just what is in it.
+    pub keep_name: bool,
     /// Files and folders on this PC to copy, in the order added.
     pub local_sources: Vec<String>,
     /// Sent to another device instead of copied to a folder here.
@@ -364,15 +367,51 @@ impl FormValues {
         })
     }
 
-    /// Copy `items` of the folder `there`, or all of it if there are none.
-    pub fn take_from(&mut self, there: &There, items: Vec<String>) {
+    /// The name the other PC's folder gets in the target; `None`: what is
+    /// copied goes into the target itself.
+    pub fn kept_name(&self) -> Option<String> {
+        if self.local || !self.keep_name {
+            return None;
+        }
+        let sub = (self.get(Field::SubPath).trim()).trim_matches(['/', '\\']);
+        let name = match sub.rsplit(['/', '\\']).next() {
+            Some(name) if !name.is_empty() => name,
+            _ => self.get(Field::Export).trim(),
+        };
+        // An export may be called what no folder can be.
+        crate::picker::folder::bad_name(name)
+            .is_none()
+            .then(|| name.to_owned())
+    }
+
+    /// Set the target of an earlier copy from the other PC, which has the
+    /// folder's name in it if that was kept.
+    pub fn set_landed(&mut self, dest: &str) {
+        self.keep_name = true;
+        let path = std::path::Path::new(dest);
+        let folder = match (self.kept_name(), path.file_name(), path.parent()) {
+            (Some(name), Some(last), Some(up)) if *last == *name => up.to_string_lossy(),
+            _ => {
+                self.keep_name = false;
+                dest.into()
+            }
+        };
+        self.set(Field::Dest, folder);
+    }
+
+    /// Copy what was `taken` of the place `there`.
+    pub fn take_from(&mut self, there: &There, taken: Taken) {
+        self.keep_name = taken == Taken::Folder;
         self.local = false;
         self.send_to = None;
         self.move_sources = false;
         self.set(Field::Peer, there.address.clone());
         self.set(Field::Export, there.root.clone());
         self.set(Field::SubPath, there.path.clone());
-        self.choose(items);
+        self.choose(match taken {
+            Taken::These(items) => items,
+            Taken::Folder | Taken::File => Vec::new(),
+        });
     }
 
     /// Leave `gone` out of what was picked in another PC's folder; with
@@ -575,6 +614,7 @@ impl FormValues {
             // Sender and export do not apply; the rest is checked as usual.
             let remote = FormValues {
                 local: false,
+                keep_name: false,
                 text: {
                     let mut t = self.text.clone();
                     t[Field::Peer.index()] = "local:1".into();
@@ -634,7 +674,11 @@ impl FormValues {
             &mut errors,
             Field::Dest,
             copy::parse_dest(self.get(Field::Dest)),
-        );
+        )
+        .map(|dest| match self.kept_name() {
+            Some(name) => dest.join(name),
+            None => dest,
+        });
         let streams = check(
             &mut errors,
             Field::Streams,
@@ -972,12 +1016,32 @@ mod tests {
         };
         let mut v = FormValues::default();
         v.set(Field::Dest, if cfg!(windows) { r"D:\in" } else { "/in" });
-        v.take_from(&there, Vec::new());
+        // A folder keeps its name, an export too; a file needs none.
+        let dest = |v: &FormValues| {
+            let dest = v.spec().unwrap().dest;
+            dest.file_name().unwrap().to_string_lossy().into_owned()
+        };
+        v.take_from(&there, Taken::Folder);
         assert_eq!((v.remote_items(), v.filters_set()), (None, 0));
         assert_eq!(v.spec().unwrap().request().sub_path, "2026");
+        assert_eq!(dest(&v), "2026");
+        // Copied again, the name isn't added once more.
+        let to = v.spec().unwrap().dest;
+        v.keep_name = false;
+        v.set_landed(&to.to_string_lossy());
+        assert!(v.keep_name && v.spec().unwrap().dest == to);
+        let other = to.with_file_name("other");
+        v.set_landed(&other.to_string_lossy());
+        assert!(!v.keep_name && v.spec().unwrap().dest == other);
+        v.set(Field::Dest, to.parent().unwrap().to_string_lossy());
+        v.take_from(&there.above().unwrap(), Taken::Folder);
+        assert_eq!(dest(&v), "scans");
+        v.take_from(&there.join("a.dpx"), Taken::File);
+        assert_eq!(dest(&v), "in");
 
         let items = ["r1", "r2", "notes.txt"].map(str::to_owned);
-        v.take_from(&there, items.to_vec());
+        v.take_from(&there, Taken::These(items.to_vec()));
+        assert_eq!(dest(&v), "in");
         assert_eq!(v.remote_items().unwrap(), ["notes.txt", "r1", "r2"]);
         assert_eq!(v.filters_set(), 0);
         let picks = v.spec().unwrap().filter.picks;

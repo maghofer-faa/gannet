@@ -2120,8 +2120,8 @@ impl JobsView {
                     this.tile_modes.entry(id).or_default().0 = false;
                     this.add_sources(id, &paths, window, cx);
                 }
-                Picked::There(there, items) => {
-                    this.edit_draft(id, window, cx, |v| v.take_from(&there, items));
+                Picked::There(there, taken) => {
+                    this.edit_draft(id, window, cx, |v| v.take_from(&there, taken));
                 }
             });
         });

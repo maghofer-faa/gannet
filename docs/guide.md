@@ -85,8 +85,9 @@ files. A share that does not answer holds nothing up: another folder can be open
 meanwhile.
 
 With a device in From, **Browse…** opens the same picker in what that PC exports.
-Several files and folders of one folder can be picked there; a single folder's
-contents go into the target itself, several arrive under their own names. **Add…**
+Several files and folders of one folder can be picked there. They arrive under their
+own names, as from this PC (`gannet copy --from` puts what is in the folder into the
+target itself). **Add…**
 lists the devices as well while nothing of this PC is in From, as a transfer copies
 from one PC. A device lists up to 5000 files of a folder; one with more is
 copied whole.
