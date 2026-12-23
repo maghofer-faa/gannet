@@ -27,7 +27,7 @@ GANNET_SIGN_KEY says, protected by a password. Keep a copy of it, and the
 password: without them, installed versions take no more updates.
 ";
 
-const REPO: &str = "maghofer-faa/gannet";
+const REPO: &str = "maghofer/gannet";
 const SUMS: &str = "SHA256SUMS.txt";
 const SIGNATURE: &str = "SHA256SUMS.txt.minisig";
 /// The public half, compiled into gannet.

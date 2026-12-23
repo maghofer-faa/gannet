@@ -32,7 +32,7 @@ footage, long image sequences, very large single files.
 
 ## Install
 
-Get it from the [releases page](https://github.com/maghofer-faa/gannet/releases):
+Get it from the [releases page](https://github.com/maghofer/gannet/releases):
 
 | System | Download |
 | --- | --- |
