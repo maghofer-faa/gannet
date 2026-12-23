@@ -89,8 +89,8 @@ Several files and folders of one folder can be picked there. They arrive under t
 own names, as from this PC (`gannet copy --from` puts what is in the folder into the
 target itself). **Add…**
 lists the devices as well while nothing of this PC is in From, as a transfer copies
-from one PC. A device lists up to 5000 files of a folder; one with more is
-copied whole.
+from one PC. A device lists about 50,000 files of a folder (5000 with gannet 0.5 and
+older); one with more is copied whole.
 
 On Windows, the installer adds **Copy with gannet…** to the context menu of files
 and folders (a box in Setup, ticked at first). It opens gannet with a new transfer that

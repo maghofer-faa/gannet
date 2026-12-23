@@ -282,6 +282,10 @@ pub struct OutboundJob {
 
 /// Why a read of a stopped job is refused.
 const STOPPED: &str = "stopped by the sending PC";
+/// A folder is listed for this long at most, but at least so many entries of
+/// it; the one who asked waits 20 seconds.
+const LISTING_TIME: Duration = Duration::from_secs(10);
+const LISTED_ANYWAY: usize = 5000;
 
 impl Job {
     /// Reply to `OpenJob`/`AttachJob`. Counts are what is known so far; the
@@ -764,6 +768,8 @@ impl Sender {
             .map_err(|e| (ErrorCode::NoSuchRoot, format!("cannot list {shown:?}: {e}")))?;
         let mut entries = Vec::new();
         let mut truncated = false;
+        let mut bytes = 0;
+        let begun = Instant::now();
         for item in read.flatten() {
             let Some(name) = item.file_name().to_str().map(str::to_owned) else {
                 continue;
@@ -771,7 +777,9 @@ impl Sender {
             if crate::scan::validate_rel_path(&name).is_err() {
                 continue;
             }
-            let Ok(meta) = fs::symlink_metadata(item.path()) else {
+            // What the folder itself says: asking each file takes minutes in
+            // a large folder on a network share.
+            let Ok(meta) = item.metadata() else {
                 continue;
             };
             if meta.file_type().is_symlink() || !(meta.is_dir() || meta.is_file()) {
@@ -785,22 +793,21 @@ impl Sender {
             {
                 continue;
             }
-            if entries.len() == proto::MAX_LISTING {
-                truncated = true;
-                break;
-            }
-            entries.push(proto::WireDirEntry {
+            let entry = proto::WireDirEntry {
                 name,
                 dir: meta.is_dir(),
                 size: if meta.is_file() { meta.len() } else { 0 },
                 mtime,
-            });
+            };
+            bytes += entry.wire_len();
+            let late = entries.len() >= LISTED_ANYWAY && begun.elapsed() > LISTING_TIME;
+            if bytes > proto::MAX_LISTING || late {
+                truncated = true;
+                break;
+            }
+            entries.push(entry);
         }
-        entries.sort_by(|a, b| {
-            b.dir
-                .cmp(&a.dir)
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+        entries.sort_by_cached_key(|e| (!e.dir, e.name.to_lowercase()));
         Ok(Msg::DirListing { entries, truncated })
     }
 

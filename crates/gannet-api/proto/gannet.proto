@@ -535,7 +535,8 @@ message PeerDir {
   // Folders first, then files, by name. Links and names a copy would leave
   // out are not listed.
   repeated PeerDirEntry entries = 1;
-  // The folder has more entries than were sent (5000).
+  // The folder has more entries than were sent (about 50,000; 5000 by
+  // agents up to 0.5).
   bool truncated = 2;
 }
 

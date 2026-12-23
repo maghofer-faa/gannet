@@ -1752,6 +1752,18 @@ fn a_sender_can_be_browsed_before_a_copy() {
     assert_eq!(sizes, [10, 20]);
     assert!(reel.entries[0].mtime > 0);
 
+    // A long reel is listed whole.
+    fs::create_dir_all(e.src.join("long")).unwrap();
+    for n in 0..5100 {
+        fs::write(e.src.join(format!("long/f_{n:05}.dpx")), b"").unwrap();
+    }
+    fs::create_dir_all(e.src.join("long/sound")).unwrap();
+    let long = browse::list_dir(e.addr, &cfg, "src", Some("long")).unwrap();
+    assert_eq!((long.entries.len(), long.truncated), (5101, false));
+    assert_eq!(long.entries[0].name, "sound");
+    assert_eq!(long.entries[5100].name, "f_05099.dpx");
+    fs::remove_dir_all(e.src.join("long")).unwrap();
+
     // Unknown roots and folders are errors; paths outside the root never
     // reach the sender.
     let err = browse::list_dir(e.addr, &cfg, "nope", None).unwrap_err();
