@@ -94,7 +94,10 @@ pub fn has_no_detail(id: u64) -> bool {
 /// A card for another PC copying from this one; `ended` once it is no
 /// longer listed.
 pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
-    let done = o.bytes_total > 0 && o.bytes_sent >= o.bytes_total && o.files_sent >= o.files_total;
+    // Without `wanted_known`, no bytes may mean that nothing is counted yet.
+    let done = (o.wanted_known || o.bytes_total > 0)
+        && o.bytes_sent >= o.bytes_total
+        && o.files_sent >= o.files_total;
     let (status, word) = match (ended, o.stopped, done) {
         (false, true, _) => (RowStatus::Cancelling, "Stopping"),
         (false, false, _) => (RowStatus::Running, "Sending"),
@@ -103,7 +106,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
         (true, false, false) => (RowStatus::Interrupted, "Ended"),
     };
     let percent = if o.bytes_total == 0 {
-        0.0
+        if done { 100.0 } else { 0.0 }
     } else {
         (o.bytes_sent as f64 * 100.0 / o.bytes_total as f64).min(100.0) as f32
     };
@@ -2338,4 +2341,33 @@ fn tile_hint(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
         .py_1()
         .text_color(cx.theme().muted_foreground)
         .child(text.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the other PC fetched decides whether its copy was sent, not all
+    /// that is in the folder.
+    #[test]
+    fn a_copy_of_a_part_of_a_folder_counts_as_sent() {
+        let card = |known, (files_total, bytes_total), (files_sent, bytes_sent)| {
+            let o = Outbound {
+                files_total,
+                bytes_total,
+                files_sent,
+                bytes_sent,
+                wanted_known: known,
+                ..Default::default()
+            };
+            let row = outbound_card(&o, true).row;
+            (row.state, row.percent)
+        };
+        assert_eq!(card(true, (3, 300), (3, 300)), ("Sent", 100.0));
+        // The other PC had it all already.
+        assert_eq!(card(true, (0, 0), (0, 0)), ("Sent", 100.0));
+        assert_eq!(card(true, (4, 400), (1, 100)), ("Ended", 25.0));
+        // Gone before anything was counted.
+        assert_eq!(card(false, (0, 0), (0, 0)), ("Ended", 0.0));
+    }
 }

@@ -249,6 +249,8 @@ struct JobStats {
     /// What the scan found.
     files_total: AtomicU64,
     bytes_total: AtomicU64,
+    /// Files and bytes of it the receiver fetches, once it said so.
+    wanted: std::sync::OnceLock<(u64, u64)>,
     /// Stopped on this PC: every read is refused from now on.
     stopped: AtomicBool,
 }
@@ -269,9 +271,12 @@ pub struct OutboundJob {
     pub peer: Option<Fingerprint>,
     /// Where it connected from.
     pub from: Option<SocketAddr>,
-    /// What the scan found so far.
+    /// What the receiver fetches, or what the scan found so far until it
+    /// says so (see `wanted_known`).
     pub files_total: u64,
     pub bytes_total: u64,
+    /// The totals are what the receiver fetches (protocol 10).
+    pub wanted_known: bool,
     pub files_sent: u64,
     pub bytes_sent: u64,
     pub started_unix: u64,
@@ -954,6 +959,7 @@ impl Sender {
                     from,
                     files_total: 0,
                     bytes_total: 0,
+                    wanted_known: false,
                     files_sent: 0,
                     bytes_sent: 0,
                     started_unix: job.started_unix,
@@ -1000,9 +1006,17 @@ impl Sender {
                         .bytes_total
                         .store(entries.iter().map(|x| x.size).sum(), Ordering::Relaxed);
                 }
+                let wanted = e.stats.wanted.get().copied();
+                let (files_total, bytes_total) = wanted.unwrap_or_else(|| {
+                    (
+                        e.stats.files_total.load(Ordering::Relaxed),
+                        e.stats.bytes_total.load(Ordering::Relaxed),
+                    )
+                });
                 OutboundJob {
-                    files_total: e.stats.files_total.load(Ordering::Relaxed),
-                    bytes_total: e.stats.bytes_total.load(Ordering::Relaxed),
+                    files_total,
+                    bytes_total,
+                    wanted_known: wanted.is_some(),
                     files_sent: e.stats.files_sent.load(Ordering::Relaxed),
                     bytes_sent: e.stats.bytes_sent.load(Ordering::Relaxed),
                     stopped: e.stats.stopped.load(Ordering::Relaxed),
@@ -1212,7 +1226,7 @@ impl<S: Read + Write> Stream<S> {
                 continue;
             }
             let Some(r) = self.queue.pop_front() else {
-                match self.handle_next()? {
+                match self.handle_next(job)? {
                     Next::Stop => return Ok(()),
                     Next::Continue | Next::Cancel(_) => continue,
                 }
@@ -1241,7 +1255,7 @@ impl<S: Read + Write> Stream<S> {
     }
 
     /// Read and handle one control message.
-    fn handle_next(&mut self) -> Result<Next, ProtoError> {
+    fn handle_next(&mut self, job: &Job) -> Result<Next, ProtoError> {
         let msg = match self.fr.read(&mut self.conn) {
             Ok(Frame::Control(m)) => m,
             Ok(Frame::Data(..)) => {
@@ -1293,6 +1307,11 @@ impl<S: Read + Write> Stream<S> {
             Msg::Cancel { req } => {
                 self.queue.retain(|r| r.req != req);
                 Ok(Next::Cancel(req))
+            }
+            Msg::Wanted { files, bytes } => {
+                // Said once per job.
+                let _ = job.stats.wanted.set((files, bytes));
+                Ok(Next::Continue)
             }
             Msg::Bye => Ok(Next::Stop),
             other => {
@@ -1422,7 +1441,7 @@ impl<S: Read + Write> Stream<S> {
             let mut off = start;
             while off < end {
                 while self.credit == 0 {
-                    match self.handle_next().map_err(StopOr::Proto)? {
+                    match self.handle_next(job).map_err(StopOr::Proto)? {
                         Next::Stop => return Err(StopOr::Stop),
                         Next::Cancel(req) if req == r.req => return Ok(Err(Refusal::Cancelled)),
                         Next::Continue | Next::Cancel(_) => {}

@@ -1940,3 +1940,75 @@ fn the_sender_lists_its_outbound_job_and_stopping_it_fails_the_rest() {
     assert_eq!(ended.files_total, 20);
     assert!(ended.bytes_sent >= stopped.bytes_sent);
 }
+
+/// The sender counts what the receiver fetches, not all that is in the
+/// folder: a copy of a part of it, or one with files already there, ends as
+/// sent in full.
+#[test]
+fn the_sender_counts_what_the_receiver_fetches() {
+    use crate::filter::{Filter, Glob};
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let src = tmp.path().join("src");
+    let dst = tmp.path().join("dst");
+    fs::create_dir_all(&dst).unwrap();
+    for i in 0..20 {
+        write_src(&src, &format!("f{i:02}.bin"), 1000);
+    }
+    let mut cfg = SenderConfig {
+        manifest_batch: 7,
+        ..Default::default()
+    };
+    cfg.exports.insert("src".into(), src.clone());
+    let sender = Sender::new(cfg);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let serving = Arc::clone(&sender);
+    std::thread::spawn(move || serving.listen(listener));
+
+    // The last job once its receiver is gone.
+    let ended = |jobs: usize| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let list = sender.outbound();
+            if list.len() == jobs && list.iter().all(|j| j.ended) {
+                return list.last().cloned().unwrap();
+            }
+            assert!(std::time::Instant::now() < deadline, "{list:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    };
+    let run = |include: &[&str]| {
+        receive(
+            &Remote {
+                addr,
+                root: "src".into(),
+                sub_path: None,
+            },
+            &mut MemJournal::default(),
+            &mut StdFs::new(&dst),
+            &DirectSink::new(&dst, 8192),
+            &ReceiveConfig {
+                streams: 2,
+                filter: Filter {
+                    include: include.iter().map(|g| Glob::new(g).unwrap()).collect(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let counts = |j: &crate::sender::OutboundJob| {
+        assert!(j.wanted_known, "{j:?}");
+        (j.files_total, j.bytes_total, j.files_sent, j.bytes_sent)
+    };
+    // Three of the twenty.
+    assert_eq!(run(&["f0[0-2].bin"]).verified, 3);
+    assert_eq!(counts(&ended(1)), (3, 3000, 3, 3000));
+    // The rest: the three are there already.
+    assert_eq!(run(&[]).verified, 17);
+    assert_eq!(counts(&ended(2)), (17, 17_000, 17, 17_000));
+    // Nothing left to fetch.
+    assert_eq!(run(&[]).verified, 0);
+    assert_eq!(counts(&ended(3)), (0, 0, 0, 0));
+}

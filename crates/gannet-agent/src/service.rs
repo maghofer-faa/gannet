@@ -1284,6 +1284,7 @@ impl AgentService {
                     started_unix: j.started_unix,
                     stopped: j.stopped,
                     ended: j.ended,
+                    wanted_known: j.wanted_known,
                 }
             })
             .collect();
