@@ -2438,6 +2438,182 @@ async fn favorites_are_starred_picked_and_removed(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A folder of its own with two folders, a sequence of 12 frames and a file.
+fn scans(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("gannet-gui-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("reel_1").join("sound")).unwrap();
+    std::fs::create_dir_all(dir.join("reel_2")).unwrap();
+    for n in 1..=12 {
+        std::fs::write(dir.join(format!("scan.{n:04}.dpx")), b"frame").unwrap();
+    }
+    std::fs::write(dir.join("notes.txt"), b"notes").unwrap();
+    dir
+}
+
+/// Wait until the picker shows `folder` with `row` as its first row.
+fn picker_at(
+    cx: &mut TestAppContext,
+    handle: AnyWindowHandle,
+    folder: &std::path::Path,
+    row: Option<&str>,
+) {
+    let path = folder.to_string_lossy().into_owned();
+    wait_until(cx, &format!("the picker in {path}"), |cx| {
+        shown(cx, handle, "picker-path")
+            && label_of(cx, handle, "picker-path") == path
+            && match row {
+                Some(row) => {
+                    shown(cx, handle, "picker-row-0") && label_of(cx, handle, "picker-row-0") == row
+                }
+                None => shown(cx, handle, "picker-empty"),
+            }
+    });
+}
+
+/// Add… picks folders and files together, a sequence as one row, with the
+/// keyboard alone or the mouse; From shows the sequence as one row too, and
+/// takes it out as one.
+#[gpui_kit::test]
+async fn sources_are_picked_in_the_windows_own_picker(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "pick-from", RecentPeers::default()).await;
+    let dir = scans("pick-from");
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.copy_here(vec![dir.join("reel_1")], window, cx);
+        });
+    })
+    .unwrap();
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    let sources = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let form = view.read(cx).new_copy_form().read(cx);
+            form.values().local_sources.clone()
+        })
+    };
+    // It opens beside what is there already.
+    click(cx, handle, &format!("draft-add-{draft}"));
+    picker_at(cx, handle, &dir, Some("reel_1"));
+    assert_eq!(label_of(cx, handle, "picker-row-3"), "scan.[0001-0012].dpx");
+    assert!(!shown(cx, handle, "picker-row-4"));
+
+    // Enter goes into a folder, Backspace back up, to where one was.
+    press(cx, handle, "down");
+    press(cx, handle, "down");
+    press(cx, handle, "enter");
+    picker_at(cx, handle, &dir.join("reel_2"), None);
+    press(cx, handle, "backspace");
+    picker_at(cx, handle, &dir, Some("reel_1"));
+    assert_eq!(
+        label_of(cx, handle, "picker-summary"),
+        format!("All of {}", dir.file_name().unwrap().to_string_lossy()),
+        "nothing is selected by coming back up"
+    );
+
+    // Letters filter, and what fits first is selected.
+    for key in ["s", "c", "a"] {
+        press(cx, handle, key);
+    }
+    assert_eq!(label_of(cx, handle, "picker-row-0"), "scan.[0001-0012].dpx");
+    assert_eq!(label_of(cx, handle, "picker-summary"), "12 files selected");
+    press(cx, handle, "enter");
+    settle(cx);
+    assert!(!shown(cx, handle, "picker-path"), "the picker closes");
+    assert_eq!(sources(cx).len(), 13);
+
+    // The same again adds nothing twice; one row takes them all out.
+    click(cx, handle, &format!("draft-add-{draft}"));
+    picker_at(cx, handle, &dir, Some("reel_1"));
+    press(cx, handle, "end");
+    press(cx, handle, "shift-up");
+    assert_eq!(label_of(cx, handle, "picker-summary"), "13 files selected");
+    press(cx, handle, "ctrl-enter");
+    settle(cx);
+    assert_eq!(sources(cx).len(), 14);
+    assert!(!shown(cx, handle, &format!("draft-{draft}-source-3")));
+    click(cx, handle, &format!("draft-{draft}-source-1"));
+    assert_eq!(sources(cx).len(), 2);
+
+    // Escape clears the filter first, then closes and adds nothing.
+    click(cx, handle, &format!("draft-add-{draft}"));
+    picker_at(cx, handle, &dir, Some("reel_1"));
+    press(cx, handle, "q");
+    assert!(shown(cx, handle, "picker-empty"));
+    press(cx, handle, "escape");
+    assert!(shown(cx, handle, "picker-row-3"));
+    press(cx, handle, "escape");
+    settle(cx);
+    assert!(!shown(cx, handle, "picker-path"));
+    assert_eq!(sources(cx).len(), 2);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Browse… picks one folder: files can't be selected, a new folder can be
+/// made on the spot, a path typed or pasted, and a star keeps the folder.
+#[gpui_kit::test]
+async fn a_target_is_picked_or_made_in_the_same_picker(cx: &mut TestAppContext) {
+    let (handle, view, _agent) = open(cx, "pick-to", RecentPeers::default()).await;
+    let dir = scans("pick-to");
+    click(cx, handle, "new-copy");
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    // A folder that isn't there (yet) gives way to the one above it.
+    let missing = dir
+        .join("reel_1")
+        .join("gone")
+        .to_string_lossy()
+        .into_owned();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.set_target_folder(draft, missing, window, cx));
+    })
+    .unwrap();
+    click(cx, handle, &format!("dest-browse-{draft}"));
+    picker_at(cx, handle, &dir.join("reel_1"), Some("sound"));
+
+    // A path from the clipboard is gone to, and one that is typed.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(format!(
+        "\"{}\"",
+        dir.display()
+    )));
+    press(cx, handle, "ctrl-v");
+    picker_at(cx, handle, &dir, Some("reel_1"));
+    let to = |folder: &str| format!("Copy to {}", dir.join(folder).display());
+    click(cx, handle, "picker-row-2");
+    assert_eq!(
+        label_of(cx, handle, "picker-summary"),
+        format!("Copy to {}", dir.display()),
+        "a file is no target"
+    );
+    click(cx, handle, "picker-row-1");
+    assert_eq!(label_of(cx, handle, "picker-summary"), to("reel_2"));
+
+    click(cx, handle, "picker-new-folder");
+    press(cx, handle, "enter");
+    assert!(shown(cx, handle, "picker-name-error"), "it needs a name");
+    for key in ["n", "e", "w"] {
+        press(cx, handle, key);
+    }
+    press(cx, handle, "enter");
+    wait_until(cx, "the new folder", |cx| {
+        label_of(cx, handle, "picker-summary") == to("new")
+    });
+    assert!(dir.join("new").is_dir());
+
+    click(cx, handle, "picker-star");
+    assert!(shown(cx, handle, "picker-favorite-0"));
+    click(cx, handle, "picker-star");
+    assert!(!shown(cx, handle, "picker-favorite-0"));
+
+    assert_eq!(label_of(cx, handle, "picker-summary"), to("new"));
+    click(cx, handle, "picker-accept");
+    settle(cx);
+    let target = cx.read(|cx| {
+        let form = view.read(cx).new_copy_form().read(cx);
+        form.values().get(Field::Dest).to_owned()
+    });
+    assert_eq!(target, dir.join("new").to_string_lossy());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Files dropped onto a favorite are copied there at once, with the form's
 /// options; a first run offers New copy… in the empty list.
 #[gpui_kit::test]

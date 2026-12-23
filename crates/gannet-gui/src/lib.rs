@@ -1,8 +1,9 @@
 //! gannet desktop GUI: a thin client of the local gannet agent.
 //!
 //! Like the `gannet` CLI it only talks to the agent's local API
-//! (`gannet-api`); it never reads files or talks to peers itself. The one
-//! thing it asks the internet is whether there is a newer gannet
+//! (`gannet-api`); it never opens files or talks to peers itself. It lists
+//! folders of this PC only where the user picks some ([`picker`]), and the
+//! one thing it asks the internet is whether there is a newer gannet
 //! ([`updates`]).
 // Denied, not forbidden: the pin (always on top) calls Windows directly,
 // in `pin.rs` alone.
@@ -23,12 +24,14 @@ pub mod jobs_view;
 pub mod model;
 pub mod new_copy;
 pub mod palette;
+pub mod picker;
 pub mod pin;
 pub mod prefs;
 pub mod recent;
 pub mod remote_view;
 pub mod settings_model;
 pub mod settings_view;
+pub mod source_rows;
 pub mod ui;
 pub mod updates;
 

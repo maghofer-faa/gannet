@@ -279,7 +279,6 @@ pub struct JobsView {
     /// The draft whose target path is being typed.
     editing_dest: Option<u64>,
     /// Target folders with a star, and the draft whose To shows them.
-    favorites: Favorites,
     favorites_open: Option<u64>,
     /// What each local draft copies, counted by the agent.
     counts: std::collections::HashMap<u64, cards::DraftCount>,
@@ -308,6 +307,9 @@ pub struct JobsView {
     _form_events: Vec<gpui_kit::Subscription>,
     _window: Vec<gpui_kit::Subscription>,
     _table: gpui_kit::Subscription,
+    _favorites: gpui_kit::Subscription,
+    /// The rows of the draft shown, and the sources they were made of.
+    source_rows: std::cell::RefCell<cards::SourceRows>,
     focus: FocusHandle,
 }
 
@@ -337,13 +339,16 @@ impl JobsView {
         // kept on disk (tests keep neither, or keep both in a folder of
         // their own).
         let drafts_path = recent.path().map(|p| p.with_file_name("drafts.json"));
-        let favorites = Favorites::load(recent.path().map(|p| p.with_file_name("favorites.txt")));
+        cx.set_global(Favorites::load(
+            recent.path().map(|p| p.with_file_name("favorites.txt")),
+        ));
         let new_copy = cx.new(|cx| NewCopyForm::new(link.clone(), recent, window, cx));
         let detail = cx.new(|_| JobDetail::new(link.clone()));
         let updates = cx.new(|_| Updates::new());
         let settings = cx.new(|cx| SettingsPanel::new(link.clone(), updates.clone(), window, cx));
         let remote = cx.new(|cx| RemoteView::new(link.clone(), window, cx));
         bind_keys(cx);
+        crate::picker::bind_keys(cx);
         let refresh = cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(REFRESH_EVERY).await;
@@ -486,6 +491,7 @@ impl JobsView {
                 // Those clicks select several rows, which the window does.
                 .select_on_modifier_click(false)
         });
+        let favorites = cx.observe_global::<Favorites>(|_, cx| cx.notify());
         let table_events = cx.subscribe_in(&table, window, Self::table_event);
         // Shortcuts work from the start, before anything was clicked.
         let focus = cx.focus_handle();
@@ -534,7 +540,6 @@ impl JobsView {
             outbound_seen: Default::default(),
             tile_modes: Default::default(),
             editing_dest: None,
-            favorites,
             favorites_open: None,
             tile_browse: Default::default(),
             counts: Default::default(),
@@ -555,6 +560,8 @@ impl JobsView {
             opened: None,
             added_title_bar: gpui_kit::px(0.),
             _table: table_events,
+            _favorites: favorites,
+            source_rows: Default::default(),
             focus,
         };
         view.refresh(cx);
@@ -989,7 +996,7 @@ impl JobsView {
     fn render_drop_overlay(&self, beside_draft: bool, cx: &Context<'_, Self>) -> impl IntoElement {
         let theme = cx.theme();
         // As many as fit, three in a row.
-        let all = self.favorites.places();
+        let all = crate::favorites::current(cx).places();
         let dests = &all[..all.len().min(if beside_draft { 6 } else { 9 })];
         let more = all.len() - dests.len();
         let columns = dests.len().clamp(1, 3) as u16;
@@ -1458,7 +1465,7 @@ impl JobsView {
             )
             // The favorites, while they are shown.
             .chain(
-                self.favorites
+                crate::favorites::current(cx)
                     .places()
                     .iter()
                     .filter(|_| self.detail_open && self.favorites_shown())

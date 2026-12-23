@@ -16,6 +16,7 @@ pub mod inherited;
 #[cfg(windows)]
 mod lsa;
 pub mod meta;
+pub mod places;
 #[cfg(unix)]
 pub mod process;
 #[cfg(windows)]

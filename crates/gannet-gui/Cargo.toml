@@ -25,9 +25,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # The pin (always on top) reaches the window through its handle.
 raw-window-handle = "0.6"
-
-[target.'cfg(target_os = "linux")'.dependencies]
-# Finding and stopping an older agent (the AppImage's updates).
+# The file picker's drives and shares; on Linux, also finding and stopping an
+# older agent (the AppImage's updates).
 gannet-sys.workspace = true
 
 [target.'cfg(windows)'.dependencies]
