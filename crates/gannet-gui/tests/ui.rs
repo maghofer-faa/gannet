@@ -2552,6 +2552,13 @@ fn scans(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// The keys that paste.
+const PASTE: &str = if cfg!(target_os = "macos") {
+    "cmd-v"
+} else {
+    "ctrl-v"
+};
+
 /// Save checksums… in a finished row's menu and in the pane: where the
 /// list goes, a refusal, and what is not in it.
 #[gpui_kit::test]
@@ -2590,7 +2597,7 @@ async fn a_finished_transfers_checksums_are_saved(cx: &mut TestAppContext) {
     ));
     click(cx, handle, "checksums-folder");
     wait_until(cx, "the picker", |cx| shown(cx, handle, "picker-path"));
-    press(cx, handle, "ctrl-v");
+    press(cx, handle, PASTE);
     picker_at(cx, handle, &dir, Some("reel_1"));
     click(cx, handle, "picker-accept");
     wait_until(cx, "the new place", |cx| {
