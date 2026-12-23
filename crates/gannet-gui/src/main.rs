@@ -26,8 +26,16 @@ fn main() {
     // `--api PATH`: talk to the agent on another pipe or socket (as the
     // CLI's --api does). `--start-agent`: only start the agent installed
     // beside the window, if none runs (what the installer runs at logon).
+    // `-Embedding`: a click in Explorer's menu starts the window with this.
     let mut args = std::env::args().skip(1);
-    let endpoint = match (args.next().as_deref(), args.next()) {
+    let first = args.next();
+    #[cfg(windows)]
+    let first = first.filter(|a| a != gannet_gui::explorer_menu::STARTED_BY_CLICK);
+    #[cfg(windows)]
+    let clicks = first.is_none().then(explorer_clicks).flatten();
+    #[cfg(not(windows))]
+    let clicks = None;
+    let endpoint = match (first.as_deref(), args.next()) {
         (None, _) => {
             let endpoint = Endpoint::default_for_user();
             gannet_gui::autostart::ensure_agent(&endpoint);
@@ -104,11 +112,24 @@ fn main() {
                         view.set_agent_updater(updater);
                     }
                     view.look_for_updates(updates::published(), installer, cx);
+                    if let Some(clicks) = clicks {
+                        view.copy_what_comes(clicks, window, cx);
+                    }
                     view
                 })
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// What is selected when the entry in Explorer's menu is clicked. Asked for
+/// before anything else: Explorer waits while a click starts this window. Only
+/// for the user's own agent, as that is where the entry copies.
+#[cfg(windows)]
+fn explorer_clicks() -> Option<tokio::sync::mpsc::UnboundedReceiver<Vec<std::path::PathBuf>>> {
+    gannet_gui::explorer_menu::clicks()
+        .inspect_err(|e| eprintln!("gannet-gui: Explorer's menu won't reach this window: {e}"))
+        .ok()
 }
 
 /// Updates this gannet. As with the agent, only from the user's own window.

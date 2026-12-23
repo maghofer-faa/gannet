@@ -69,7 +69,16 @@ date (days on this PC's clock; `gannet copy` takes UTC), also when the target is
 a device: the other PC is then offered only the rest. Files dragged onto From or
 To go there, and onto the table above, into a new transfer; dropped onto a
 favorite shown while dragging, they are copied there at once.
-`gannet-gui --api PATH` talks to an agent on another pipe or socket. Recent senders are offered as shortcuts
+
+On Windows, the installer adds **Copy with gannet…** to the context menu of files
+and folders (a box in Setup, ticked at first). It opens gannet with a new transfer that
+holds everything selected, or adds one to the window that is already open; only the
+target is left to choose. In Explorer on Windows 11 it is under **Show more
+options** (Shift+right-click goes there directly). File managers that show the
+entries of other programs have it too. Drives don't have it.
+
+`gannet-gui --api PATH` talks to an agent on another pipe or socket; the context
+menu does not reach such a window. Recent senders are offered as shortcuts
 (kept in `%LOCALAPPDATA%\gannet\gui\recent-peers.txt`, or
 `~/.local/state/gannet/gui/` elsewhere). In the same folder, `favorites.txt`
 keeps the favorite targets, one path per line, and `prefs.txt` the window's
