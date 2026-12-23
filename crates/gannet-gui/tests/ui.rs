@@ -2019,6 +2019,14 @@ async fn the_window_is_dark_in_the_accent_chosen(cx: &mut TestAppContext) {
     assert_ne!(button(cx), ice);
     click(cx, handle, "settings-accent-ice");
     assert_eq!(button(cx), ice);
+    // The graph glides unless that is turned off.
+    let glides =
+        |cx: &mut TestAppContext| cx.read(|cx| !gannet_gui::prefs::current(cx).no_smooth_graph);
+    assert!(glides(cx));
+    click(cx, handle, "settings-smooth-graph");
+    assert!(!glides(cx));
+    click(cx, handle, "settings-smooth-graph");
+    assert!(glides(cx));
 }
 
 #[gpui_kit::test]

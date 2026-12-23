@@ -8,6 +8,8 @@ use gannet_api::v1::{
     AgentInfo, DeviceList, DropList, JobState, JobStatus, PairingList, TrustedList,
 };
 
+use crate::speed_graph::SpeedGraph;
+
 /// How the GUI is connected to the local agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Connection {
@@ -900,97 +902,6 @@ impl Pace {
     }
 }
 
-/// A copy's speed against how much of it is done, for the graph in its
-/// details: the whole copy, as far as the window saw it run.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct SpeedGraph {
-    /// (share done, 0 to 1; bytes per second).
-    points: Vec<(f32, u64)>,
-    /// The status the last point was taken from: (elapsed ms, bytes copied,
-    /// share done).
-    from: Option<(u64, u64, f32)>,
-}
-
-/// Time between two points of the graph.
-const GRAPH_STEP_MS: u64 = 500;
-/// More points than this are thinned out.
-const GRAPH_POINTS: usize = 600;
-
-impl SpeedGraph {
-    /// Take a status of the running job.
-    fn sample(&mut self, job: &JobStatus) {
-        let copied = job.bytes_done.saturating_sub(job.bytes_skipped);
-        let now = (job.elapsed_ms, copied, share_done(job));
-        let Some((at, before, share)) = self.from else {
-            self.from = Some(now);
-            return;
-        };
-        if job.bytes_total == 0 || job.elapsed_ms < at + GRAPH_STEP_MS {
-            return;
-        }
-        self.from = Some(now);
-        let speed = copied.saturating_sub(before) * 1000 / (job.elapsed_ms - at);
-        if self.points.is_empty() {
-            self.push(share, speed);
-        }
-        self.push(share_done(job), speed);
-    }
-
-    /// The job has ended: the graph reaches as far as it got.
-    fn finish(&mut self, job: &JobStatus) {
-        self.from = None;
-        if let Some(&(share, speed)) = self.points.last()
-            && share_done(job) > share
-        {
-            self.push(share_done(job), speed);
-        }
-    }
-
-    fn push(&mut self, share: f32, speed: u64) {
-        // Standing still is one drop, however long it takes.
-        if let [.., (a, _), (b, last)] = self.points.as_mut_slice()
-            && *a == share
-            && *b == share
-        {
-            *last = speed;
-            return;
-        }
-        self.points.push((share, speed));
-        if self.points.len() > GRAPH_POINTS {
-            self.points = self
-                .points
-                .chunks(2)
-                .map(|p| {
-                    let speed = p.iter().map(|&(_, s)| s).sum::<u64>() / p.len() as u64;
-                    (p[p.len() - 1].0, speed)
-                })
-                .collect();
-        }
-    }
-
-    /// The points, from the start of the copy on.
-    pub fn points(&self) -> &[(f32, u64)] {
-        &self.points
-    }
-
-    /// The top of the graph: a round number above the highest speed.
-    pub fn top(&self) -> u64 {
-        let peak = self.points.iter().map(|&(_, s)| s).max().unwrap_or(0);
-        let mut unit = 1_000_000_u64;
-        loop {
-            for n in [1, 2, 5] {
-                if peak <= n * unit {
-                    return n * unit;
-                }
-            }
-            let Some(next) = unit.checked_mul(10) else {
-                return peak;
-            };
-            unit = next;
-        }
-    }
-}
-
 /// How much was read back, 0 to 1, of a copy whose files all arrived and
 /// that still reads them back; `None` for every other job, and from an agent
 /// that does not count this.
@@ -1020,14 +931,6 @@ pub fn file_share(f: &gannet_api::v1::JobFile) -> Option<(f32, bool)> {
         (bytes as f64 / f.size as f64).min(1.0) as f32
     };
     Some((share, f.reading_back))
-}
-
-/// How much of `job`'s data is at the target, 0 to 1.
-fn share_done(job: &JobStatus) -> f32 {
-    if job.bytes_total == 0 {
-        return 0.0;
-    }
-    (job.bytes_done as f64 / job.bytes_total as f64).min(1.0) as f32
 }
 
 /// Seconds until a running job ends at `speed` (its recent speed), or at
@@ -2011,38 +1914,6 @@ mod tests {
         assert!(options[0].1.contains("read back"));
         assert_eq!(options[4], ("Streams", "4".to_owned()));
         assert_eq!(options[5].1, "No");
-    }
-
-    /// The graph runs over the share done, keeps its shape when it is thinned
-    /// out, and stays once the copy has ended.
-    #[test]
-    fn the_speed_graph_covers_the_whole_copy() {
-        let mut s = Snapshot::default();
-        for i in 0..=1000_u64 {
-            // 5 MB in every half second: 10 MB/s.
-            let mut j = job(1, JobState::Running, i * 5_000_000, i * 500);
-            j.bytes_total = 5_000_000_000;
-            s.merge(j);
-        }
-        let graph = &s.graphs[&1];
-        assert!(graph.points().len() <= GRAPH_POINTS);
-        assert!(graph.points().iter().all(|&(_, b)| b == 10_000_000));
-        assert!(graph.points().is_sorted_by(|a, b| a.0 < b.0));
-        assert_eq!(graph.points().last().unwrap().0, 1.0);
-        assert_eq!(graph.top(), 10_000_000);
-        let mut j = job(1, JobState::Done, 5_000_000_000, 500_500);
-        j.bytes_total = 5_000_000_000;
-        s.merge(j);
-        assert!(s.pace.is_empty() && s.graphs.contains_key(&1));
-
-        // Standing still adds one drop, not a point each time.
-        for i in 0..100 {
-            let mut j = job(2, JobState::Running, 1_000_000_000, i * 500);
-            j.bytes_skipped = 1_000_000_000;
-            s.merge(j);
-        }
-        assert_eq!(s.graphs[&2].points(), [(0.1, 0), (0.1, 0)]);
-        assert_eq!(s.graphs[&2].top(), 1_000_000);
     }
 
     #[test]

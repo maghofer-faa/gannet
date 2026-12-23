@@ -57,6 +57,8 @@ its log. The log says when each file was in place and how long it took. The
 frames of an image sequence share a line per thousand, and so do other files
 after the first 30, except those that took 5 seconds or more. A finished
 transfer shows how long it took in all in the table's **Time** column.
+The speed graph fits the speeds of most of the copy: a short burst that was much
+faster runs out of its top, and **peak** beside the scale says how fast it was.
 While a copy runs, each file on its way has a bar of its own; with
 **Read back** on, the bar turns green while the file is read again from the
 target, and so does the row's own once everything has arrived. The buttons above the table (**Pause**, **Resume**, **Cancel**, **Open
@@ -148,7 +150,7 @@ client says that this account is not allowed to use the agent and to ask an
 administrator to add it to `allowed_users`.
 
 In the window, **Settings** also holds what new transfers start with, the window's accent
-color and whether it looks for new versions; these apply at once and stay on this PC. The rest of it edits the same
+color, whether the speed graph moves smoothly (turn it off on a slow PC) and whether it looks for new versions; these apply at once and stay on this PC. The rest of it edits the same
 file through the agent: the listen
 address (empty: receive only) and `allowed_users`. It also shows how the agent runs (service or console,
 account, state folder, settings file, log). Save asks the agent to check and
