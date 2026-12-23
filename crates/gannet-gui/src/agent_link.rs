@@ -22,6 +22,9 @@ use gannet_api::v1::{
     GetSettingsRequest, JobFiles, JobFilesRequest, JobRef, ListDevicesRequest, ListJobsRequest,
     PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, SubmitJobRequest, Visibility,
 };
+use gannet_api::v1::{
+    ChecksumsPlan, PlanChecksumsRequest, SaveChecksumsRequest, SaveChecksumsUpdate,
+};
 use tokio::sync::{mpsc, oneshot};
 use tokio_stream::StreamExt;
 
@@ -38,6 +41,9 @@ const INFO_EVERY: Duration = Duration::from_secs(2);
 const CALL_TIMEOUT: Duration = Duration::from_secs(2);
 /// Longest wait for SubmitJob (the agent first reaches the sender).
 const SUBMIT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How far saving checksums is, until what was saved or why it was not.
+pub type SavingNews = mpsc::UnboundedReceiver<Result<SaveChecksumsUpdate, String>>;
 
 /// What a submit came to: the new job's ID, or why there is none.
 pub type SubmitResult = Result<u64, String>;
@@ -85,6 +91,16 @@ pub enum Command {
     CancelPreview(gannet_api::v1::PreviewCancel),
     /// Fetch a page of a job's files.
     Files(JobFilesRequest, oneshot::Sender<Result<JobFiles, String>>),
+    /// Where a job's checksum list would go.
+    PlanChecksums(
+        PlanChecksumsRequest,
+        oneshot::Sender<Result<ChecksumsPlan, String>>,
+    ),
+    /// Write a job's checksum list; stops when nobody listens any more.
+    SaveChecksums(
+        SaveChecksumsRequest,
+        mpsc::UnboundedSender<Result<SaveChecksumsUpdate, String>>,
+    ),
     /// Ask a sender for its exports.
     PeerExports(String, oneshot::Sender<Result<Vec<String>, String>>),
     /// Ask a sender for one folder of an export.
@@ -400,6 +416,32 @@ impl AgentLink {
         let _ = self.commands.send(Command::CancelPreview(cancel));
     }
 
+    /// Ask where a job's checksum list would go.
+    pub fn plan_checksums(
+        &self,
+        request: PlanChecksumsRequest,
+    ) -> oneshot::Receiver<Result<ChecksumsPlan, String>> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::PlanChecksums(_, tx))) =
+            self.commands.send(Command::PlanChecksums(request, tx))
+        {
+            let _ = tx.send(Err(LINK_ENDED.into()));
+        }
+        rx
+    }
+
+    /// Have a job's checksum list written. Dropping what is returned stops
+    /// it.
+    pub fn save_checksums(&self, request: SaveChecksumsRequest) -> SavingNews {
+        let (tx, rx) = mpsc::unbounded_channel();
+        if let Err(mpsc::error::SendError(Command::SaveChecksums(_, tx))) =
+            self.commands.send(Command::SaveChecksums(request, tx))
+        {
+            let _ = tx.send(Err(LINK_ENDED.into()));
+        }
+        rx
+    }
+
     /// Fetch a page of a job's files and their state.
     pub fn files(&self, request: JobFilesRequest) -> oneshot::Receiver<Result<JobFiles, String>> {
         let (tx, rx) = oneshot::channel();
@@ -409,6 +451,30 @@ impl AgentLink {
             let _ = tx.send(Err(LINK_ENDED.into()));
         }
         rx
+    }
+}
+
+/// Have a checksum list written and pass on what the agent says, until it
+/// is through or nobody listens any more: then the agent stops too.
+async fn save_checksums(
+    mut client: AgentClient<Channel>,
+    request: SaveChecksumsRequest,
+    tell: mpsc::UnboundedSender<Result<SaveChecksumsUpdate, String>>,
+) {
+    let mut stream = match client.save_checksums(request).await {
+        Ok(answer) => answer.into_inner(),
+        Err(status) => {
+            let _ = tell.send(Err(gannet_api::status_text(&status)));
+            return;
+        }
+    };
+    loop {
+        let update = tokio::select! {
+            update = stream.next() => update,
+            () = tell.closed() => return,
+        };
+        let Some(update) = update else { return };
+        let _ = tell.send(update.map_err(|status| gannet_api::status_text(&status)));
     }
 }
 
@@ -808,6 +874,23 @@ async fn serve(
                         Err(_) => Err("the agent did not answer in time".into()),
                     });
                 }
+                // Reading a large journal takes a moment, writing the list
+                // can take long: each in a task of its own.
+                Command::PlanChecksums(request, reply) => {
+                    let mut c = client.clone();
+                    tokio::spawn(async move {
+                        let answer =
+                            tokio::time::timeout(SUBMIT_TIMEOUT, c.plan_checksums(request)).await;
+                        let _ = reply.send(match answer {
+                            Ok(Ok(r)) => Ok(r.into_inner()),
+                            Ok(Err(status)) => Err(gannet_api::status_text(&status)),
+                            Err(_) => Err("the agent did not answer in time".into()),
+                        });
+                    });
+                }
+                Command::SaveChecksums(request, tell) => {
+                    tokio::spawn(save_checksums(client.clone(), request, tell));
+                }
                 Command::Files(request, reply) => {
                     let mut c = client.clone();
                     let answer =
@@ -905,6 +988,12 @@ fn drain(
             }
             Command::Files(_, reply) => {
                 let _ = reply.send(Err(why.to_owned()));
+            }
+            Command::PlanChecksums(_, reply) => {
+                let _ = reply.send(Err(why.to_owned()));
+            }
+            Command::SaveChecksums(_, tell) => {
+                let _ = tell.send(Err(why.to_owned()));
             }
             Command::DiskSpace(_, reply) => {
                 let _ = reply.send(Err(why.to_owned()));

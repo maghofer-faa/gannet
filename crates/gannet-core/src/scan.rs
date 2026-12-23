@@ -225,7 +225,8 @@ fn unix_mode(_meta: &fs::Metadata) -> Option<u32> {
     None
 }
 
-pub(crate) fn to_unix_nanos(t: SystemTime) -> UnixNanos {
+/// A file time as gannet keeps it: nanoseconds since the Unix epoch.
+pub fn to_unix_nanos(t: SystemTime) -> UnixNanos {
     match t.duration_since(UNIX_EPOCH) {
         Ok(d) => i64::try_from(d.as_nanos()).unwrap_or(i64::MAX),
         Err(e) => i64::try_from(e.duration().as_nanos()).map_or(i64::MIN, |n| -n),

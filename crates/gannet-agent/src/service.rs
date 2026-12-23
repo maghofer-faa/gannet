@@ -25,6 +25,10 @@ use gannet_api::v1::{
     PairingState, PauseJobResponse, RenamedFile, ResolveConflictsRequest, SubmitJobRequest,
     TrustedDevice as ApiTrusted, TrustedList, UpdateSettingsResponse, Visibility,
 };
+use gannet_api::v1::{
+    ChecksumFormat, ChecksumsPlan, PlanChecksumsRequest, SaveChecksumsRequest, SaveChecksumsUpdate,
+    SavedChecksums,
+};
 use gannet_core::auth::LocalKey;
 use gannet_core::conflict::{Compare, ConflictPolicy};
 use gannet_core::destfs::StdFs;
@@ -37,6 +41,7 @@ use gannet_core::sender::{Sender, StopListening};
 use gannet_core::sources::{Several, Source};
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::checksums::{self, Copied, SaveError};
 use crate::discovery::{self, Announcement, Discovery};
 use crate::drops::{Drops, OfferState, SentState};
 use crate::file_log::{FileLog, rate};
@@ -55,6 +60,8 @@ const ALLOWED_USERS_NOTE: &str = "Exports and the listen address apply at once; 
      allowed_users changes take effect when the agent restarts.";
 /// Where a PC listens when it is made visible without a listen address.
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:7700";
+/// Files left out of a checksum list that are named to the client.
+const LEFT_OUT_TOLD: usize = 1000;
 /// Jobs kept in the list (this run's and earlier runs').
 pub const KEEP_JOBS: usize = 200;
 
@@ -1953,6 +1960,91 @@ impl AgentService {
     }
 }
 
+impl AgentService {
+    /// Finished job `id` as a copy whose checksums can be saved.
+    fn copied(&self, id: u64) -> Result<Copied, Status> {
+        let refuse = |why: String| Err(Status::failed_precondition(why));
+        let past = |id: u64| {
+            let history = lock(&self.inner.history);
+            history
+                .get(&id)
+                .map(|p| (p.key.clone(), p.status.clone(), p.request()))
+        };
+        let (key, status, request) = match self.job(id) {
+            Ok(job) => (job.key.clone(), job.status(), Some(job.request.clone())),
+            Err(e) => past(id).ok_or(e)?,
+        };
+        if status.state != JobState::Done as i32 {
+            return refuse(format!(
+                "job {id} has not finished, so there is nothing complete to list"
+            ));
+        }
+        // The journal is what the latest run of the copy left.
+        let later = lock(&self.inner.jobs)
+            .values()
+            .filter(|j| j.key == key)
+            .map(|j| j.id)
+            .max()
+            .filter(|later| *later > id);
+        if let Some(later) = later {
+            return refuse(format!(
+                "job {later} is a later run of the same copy; save the checksums of that one"
+            ));
+        }
+        let request = request.unwrap_or_default();
+        let not_copied = status
+            .failed
+            .into_iter()
+            .map(|f| (f.path, format!("failed: {}", f.reason)))
+            .chain(
+                status
+                    .flagged
+                    .into_iter()
+                    .map(|f| (f.path, format!("changed during the copy: {}", f.reason))),
+            )
+            .chain(status.conflicts.into_iter().map(|path| {
+                let why = "differs from the source and waits for a decision";
+                (path, why.to_owned())
+            }))
+            .chain(status.kept.into_iter().map(|path| {
+                let why = "was there before, differs from the source and was kept";
+                (path, why.to_owned())
+            }))
+            .collect();
+        Ok(Copied {
+            dest: status.dest.into(),
+            journal: self.inner.state_dir.join("jobs").join(format!("{key}.db")),
+            not_copied,
+            filter: Filter {
+                several: !request.local_sources.is_empty(),
+                ..to_filter(request.filter.unwrap_or_default()).map_err(Status::internal)?
+            },
+            by_hash: request.compare_hash,
+            started: i64::try_from(status.started_unix)
+                .unwrap_or(i64::MAX)
+                .saturating_mul(1_000_000_000),
+        })
+    }
+}
+
+/// Only what this agent can write.
+fn known_format(format: i32) -> Result<(), Status> {
+    match ChecksumFormat::try_from(format) {
+        Ok(ChecksumFormat::Unspecified | ChecksumFormat::Xxh128) => Ok(()),
+        Err(_) => Err(Status::invalid_argument("unknown checksum format")),
+    }
+}
+
+fn save_status(e: &SaveError) -> Status {
+    let text = e.to_string();
+    match e {
+        SaveError::Stopped => Status::cancelled(text),
+        SaveError::Exists(_) => Status::already_exists(text),
+        SaveError::Nothing(_) | SaveError::Write { .. } => Status::failed_precondition(text),
+        SaveError::Journal(_) => Status::internal(text),
+    }
+}
+
 /// Files that arrived are listed above the ones just done only while fewer
 /// than this many are being copied.
 const TOP_ROWS: usize = 4;
@@ -2398,6 +2490,89 @@ impl Agent for AgentService {
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
         Ok(Response::new(files))
+    }
+
+    async fn plan_checksums(
+        &self,
+        req: Request<PlanChecksumsRequest>,
+    ) -> Result<Response<ChecksumsPlan>, Status> {
+        let r = req.into_inner();
+        known_format(r.format)?;
+        let copied = self.copied(r.job)?;
+        let folder = Some(PathBuf::from(r.folder)).filter(|f| !f.as_os_str().is_empty());
+        if folder.as_ref().is_some_and(|f| !f.is_absolute()) {
+            return Err(Status::invalid_argument("give a full path"));
+        }
+        let plan = tokio::task::spawn_blocking(move || copied.plan(folder.as_deref()))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| save_status(&e))?;
+        Ok(Response::new(ChecksumsPlan {
+            path: display_path(&plan.path),
+            base: display_path(&plan.base),
+        }))
+    }
+
+    type SaveChecksumsStream = ReceiverStream<Result<SaveChecksumsUpdate, Status>>;
+
+    async fn save_checksums(
+        &self,
+        req: Request<SaveChecksumsRequest>,
+    ) -> Result<Response<Self::SaveChecksumsStream>, Status> {
+        let r = req.into_inner();
+        known_format(r.format)?;
+        let copied = self.copied(r.job)?;
+        let path = Some(PathBuf::from(r.path)).filter(|p| !p.as_os_str().is_empty());
+        if path.as_ref().is_some_and(|p| !p.is_absolute()) {
+            return Err(Status::invalid_argument("give a full path"));
+        }
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let inner = Arc::clone(&self.inner);
+        tokio::task::spawn_blocking(move || {
+            let update = |p: checksums::Progress| SaveChecksumsUpdate {
+                files_done: p.files_done,
+                files_total: p.files_total,
+                bytes_read: p.bytes_read,
+                bytes_to_read: p.bytes_to_read,
+                saved: None,
+            };
+            let mut last = checksums::Progress::default();
+            let mut told: Option<Instant> = None;
+            let mut tell = |p: checksums::Progress| {
+                last = p;
+                if told.is_none_or(|t| t.elapsed() >= WATCH_INTERVAL) {
+                    told = Some(Instant::now());
+                    // One who has not read the last ones misses this one.
+                    let _ = tx.try_send(Ok(update(p)));
+                }
+                !tx.is_closed() && !inner.stopping.load(Ordering::Relaxed)
+            };
+            let saved = match path {
+                Some(path) => Ok(path),
+                None => copied.plan(None).map(|plan| plan.path),
+            }
+            .and_then(|path| copied.save(&path, &mut tell));
+            let _ = tx.blocking_send(match saved {
+                Ok(s) => Ok(SaveChecksumsUpdate {
+                    saved: Some(SavedChecksums {
+                        path: display_path(&s.plan.path),
+                        base: display_path(&s.plan.base),
+                        files: s.files,
+                        files_read: s.files_read,
+                        left_out: s.left_out.len() as u64,
+                        left_out_files: s
+                            .left_out
+                            .into_iter()
+                            .take(LEFT_OUT_TOLD)
+                            .map(|(path, reason)| FailedFile { path, reason })
+                            .collect(),
+                    }),
+                    ..update(last)
+                }),
+                Err(e) => Err(save_status(&e)),
+            });
+        });
+        Ok(Response::new(ReceiverStream::new(rx)))
     }
 
     async fn pause_job(&self, req: Request<JobRef>) -> Result<Response<PauseJobResponse>, Status> {

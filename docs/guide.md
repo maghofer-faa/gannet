@@ -51,6 +51,20 @@ but none that the filters keep is not created. Between two PCs, both need protoc
 receiver counts them as left out by the sender, and a newer one says in its log
 that the sender could not tell about them.
 
+`gannet checksums <id>` saves a list of what a finished job copied, with the
+XXH3-128 hash of each file: a text file in the format of `xxh128sum`, named after
+what was copied (`reel1.xxh128`), in the target folder. `xxh128sum -c
+reel1.xxh128`, run in the folder the list is in, checks the files with it. `--out
+FILE` writes it somewhere else; if that is not above the files, the paths in it
+start at the job's target folder. A list that is already there is never replaced.
+The hashes are the ones the copy was verified with, so the files are not read
+again, except those that were already there and that the job skipped: they are
+read now. Each file is looked up first. One that is gone, or whose size or
+modification time is no longer that of the copy, is left out, and so is
+everything the job did not copy (failed files, conflicts, files kept as they
+were). The command names what is left out and then ends with exit code 1. When the
+same copy has run several times, the latest run has the list.
+
 `gannet-gui` shows the same jobs in a window: a table with a row for each
 transfer, and below it the selected one with its speed so far, its files and
 its log. The log says when each file was in place and how long it took. The
@@ -64,6 +78,11 @@ While a copy runs, each file on its way has a bar of its own; with
 target, and so does the row's own once everything has arrived. The buttons above the table (**Pause**, **Resume**, **Cancel**, **Open
 folder**) are about the selected row. Escape closes the lower part; Enter, a
 double click or Ctrl+\ opens it again.
+
+**Save checksums…**, in the menu of a finished transfer and in the lower part,
+saves the same list as `gannet checksums`. It says first where the list goes
+(**Change folder…** picks another place), and afterwards how many files are in it
+and which are not.
 
 Ctrl+click selects several transfers, Shift+click all up to the one clicked,
 Ctrl+A all of them. **Delete** takes the selected ones out of the list, **Clear

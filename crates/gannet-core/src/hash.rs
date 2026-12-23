@@ -1,6 +1,33 @@
 //! Streaming content hashes. The default is XXH3-128, which ASC MHL supports,
 //! so MHL export can reuse the transfer hash.
 
+use std::io;
+use std::path::Path;
+
+use gannet_sys::aligned::AlignedBuf;
+use gannet_sys::direct::DirectFile;
+
+/// Read all of the file at `path` in blocks of `block` bytes, from the disk
+/// and not from this PC's cache where the platform allows it, and return its
+/// length. `each` gets every block and can end it with an error.
+pub fn read_from_disk(
+    path: &Path,
+    block: usize,
+    mut each: impl FnMut(&[u8]) -> io::Result<()>,
+) -> io::Result<u64> {
+    let file = DirectFile::open_read(path)?;
+    let mut buf = AlignedBuf::new(block);
+    let mut len = 0u64;
+    loop {
+        let n = file.read_at(&mut buf, len)?;
+        len += n as u64;
+        each(buf.as_slice())?;
+        if n < buf.capacity() {
+            return Ok(len);
+        }
+    }
+}
+
 /// A 128-bit content digest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Digest(pub [u8; 16]);
@@ -43,6 +70,24 @@ impl Hasher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_read_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("f");
+        for len in [0, 1, 4096, 8192, 10_000] {
+            let data: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            std::fs::write(&path, &data).unwrap();
+            let mut got = Vec::new();
+            let read = read_from_disk(&path, 8192, |b| {
+                got.extend_from_slice(b);
+                Ok(())
+            });
+            assert_eq!((read.unwrap(), got), (len as u64, data));
+        }
+        let stop = read_from_disk(&path, 4096, |_| Err(io::ErrorKind::Interrupted.into()));
+        assert_eq!(stop.unwrap_err().kind(), io::ErrorKind::Interrupted);
+    }
 
     #[test]
     fn streaming_matches_one_shot() {

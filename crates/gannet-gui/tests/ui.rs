@@ -59,6 +59,9 @@ struct FakeAgent {
     broken: Arc<std::sync::atomic::AtomicBool>,
     /// A fresh install: no job, offer or sent item yet.
     fresh: Arc<std::sync::atomic::AtomicBool>,
+    /// Checksum lists asked for: the folder, or the file.
+    planned: Arc<Mutex<Vec<String>>>,
+    listed: Arc<Mutex<Vec<String>>>,
     /// Its version, when it is one started beside a window (else a service).
     version: Arc<Mutex<Option<String>>>,
 }
@@ -236,6 +239,68 @@ impl FakeAgent {
 #[tonic::async_trait]
 impl Agent for FakeAgent {
     type WatchJobStream = tokio_stream::Once<Result<JobStatus, Status>>;
+    type SaveChecksumsStream =
+        tokio_stream::Iter<std::vec::IntoIter<Result<gannet_api::v1::SaveChecksumsUpdate, Status>>>;
+
+    async fn plan_checksums(
+        &self,
+        r: Request<gannet_api::v1::PlanChecksumsRequest>,
+    ) -> Result<Response<gannet_api::v1::ChecksumsPlan>, Status> {
+        let r = r.into_inner();
+        assert_eq!(r.job, 5);
+        let folder = if r.folder.is_empty() {
+            "/dst2".into()
+        } else {
+            r.folder.clone()
+        };
+        self.planned.lock().unwrap().push(r.folder);
+        let path = std::path::Path::new(&folder).join("reel.xxh128");
+        Ok(Response::new(gannet_api::v1::ChecksumsPlan {
+            path: path.to_string_lossy().into_owned(),
+            base: folder,
+        }))
+    }
+
+    /// The first time the name is taken; then two files are left out.
+    async fn save_checksums(
+        &self,
+        r: Request<gannet_api::v1::SaveChecksumsRequest>,
+    ) -> Result<Response<Self::SaveChecksumsStream>, Status> {
+        use gannet_api::v1::{SaveChecksumsUpdate, SavedChecksums};
+        let path = r.into_inner().path;
+        let mut listed = self.listed.lock().unwrap();
+        listed.push(path.clone());
+        if listed.len() == 1 {
+            return Err(Status::already_exists("it is there already"));
+        }
+        let file = |path: &str, reason: &str| FailedFile {
+            path: path.into(),
+            reason: reason.into(),
+        };
+        let updates = [
+            SaveChecksumsUpdate {
+                files_done: 1,
+                files_total: 4,
+                ..Default::default()
+            },
+            SaveChecksumsUpdate {
+                saved: Some(SavedChecksums {
+                    path,
+                    base: "/dst2".into(),
+                    files: 2,
+                    files_read: 1,
+                    left_out: 2,
+                    left_out_files: vec![
+                        file("a.dpx", "has changed since the transfer"),
+                        file("b.dpx", "is not in the target folder"),
+                    ],
+                }),
+                ..Default::default()
+            },
+        ];
+        let updates: Vec<_> = updates.into_iter().map(Ok).collect();
+        Ok(Response::new(tokio_stream::iter(updates)))
+    }
 
     async fn submit_job(&self, r: Request<SubmitJobRequest>) -> Result<Response<JobRef>, Status> {
         self.submitted.lock().unwrap().push(r.into_inner());
@@ -2485,6 +2550,75 @@ fn scans(tag: &str) -> std::path::PathBuf {
     }
     std::fs::write(dir.join("notes.txt"), b"notes").unwrap();
     dir
+}
+
+/// The keys that paste.
+const PASTE: &str = if cfg!(target_os = "macos") {
+    "cmd-v"
+} else {
+    "ctrl-v"
+};
+
+/// Save checksums… in a finished row's menu and in the pane: where the
+/// list goes, a refusal, and what is not in it.
+#[gpui_kit::test]
+async fn a_finished_transfers_checksums_are_saved(cx: &mut TestAppContext) {
+    let (handle, view, agent) = open(cx, "checksums", RecentPeers::load(None)).await;
+    pump(cx, &view, |v| v.has_jobs());
+    // Not for one that runs.
+    show_running_job(cx, handle);
+    assert!(!shown(cx, handle, "save-checksums-1"));
+    click(cx, handle, "job-row-5");
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let at = row_at(window, 5);
+        window.pointer_down(at, MouseButton::Right, cx);
+        window.pointer_up(at, MouseButton::Right, cx);
+    })
+    .unwrap();
+    settle(cx);
+    // The pane has it too; the menu's is the one on top.
+    press(cx, handle, "escape");
+    click(cx, handle, "save-checksums-5");
+    let path = |folder: &std::path::Path| folder.join("reel.xxh128").display().to_string();
+    let first = path(std::path::Path::new("/dst2"));
+    wait_until(cx, "where the list goes", |cx| {
+        shown(cx, handle, "checksums-path") && label_of(cx, handle, "checksums-path") == first
+    });
+    click(cx, handle, "checksums-save");
+    wait_until(cx, "why it was not saved", |cx| {
+        shown(cx, handle, "checksums-error")
+    });
+
+    // Into another folder, picked in the window's own picker.
+    let dir = scans("checksums");
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+        dir.display().to_string(),
+    ));
+    click(cx, handle, "checksums-folder");
+    wait_until(cx, "the picker", |cx| shown(cx, handle, "picker-path"));
+    press(cx, handle, PASTE);
+    picker_at(cx, handle, &dir, Some("reel_1"));
+    click(cx, handle, "picker-accept");
+    wait_until(cx, "the new place", |cx| {
+        shown(cx, handle, "checksums-path") && label_of(cx, handle, "checksums-path") == path(&dir)
+    });
+    assert!(!shown(cx, handle, "checksums-error"));
+    click(cx, handle, "checksums-save");
+    wait_until(cx, "the result", |cx| shown(cx, handle, "checksums-result"));
+    assert_eq!(
+        label_of(cx, handle, "checksums-result"),
+        "The list has 2 files. 1 of them was there before the transfer and was read now."
+    );
+    assert_eq!(
+        label_of(cx, handle, "checksums-left-out"),
+        "Not in the list: 2 files"
+    );
+    assert_eq!(*agent.listed.lock().unwrap(), [first, path(&dir)]);
+    assert_eq!(agent.planned.lock().unwrap()[1], dir.to_string_lossy());
+    click(cx, handle, "checksums-close");
+    assert!(!shown(cx, handle, "checksums-result"));
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// Wait until the picker shows `folder` with `row` as its first row.

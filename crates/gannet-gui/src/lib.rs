@@ -12,6 +12,7 @@
 pub mod agent_link;
 pub mod agent_update;
 pub mod autostart;
+pub mod checksums_dialog;
 pub mod copy_form;
 pub mod drafts;
 #[cfg(windows)]

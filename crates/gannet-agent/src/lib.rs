@@ -2,6 +2,7 @@
 //! copy jobs as a receiver on behalf of local API clients.
 #![forbid(unsafe_code)]
 
+pub mod checksums;
 pub mod discovery;
 pub mod drops;
 mod file_log;
