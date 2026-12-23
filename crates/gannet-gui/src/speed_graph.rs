@@ -18,6 +18,7 @@ use gpui_kit::{
 };
 
 use crate::model::thousands;
+use crate::prefs::Prefs;
 
 /// The height of the graph.
 const HEIGHT: f32 = 56.;
@@ -263,7 +264,9 @@ impl SpeedGraph {
         let top_with = |times: f64| {
             let limit = (most as f64 * times) as u64;
             let highest = self.line().map(|p| p.speed).filter(|s| *s <= limit).max();
-            round_up(highest.unwrap_or(most))
+            let highest = highest.unwrap_or(most);
+            // Room for the line itself.
+            round_up(highest.saturating_add(highest / 30))
         };
         let (wanted, kept) = (top_with(CUT), top_with(KEEP));
         if wanted > self.top || kept < self.top {
@@ -504,7 +507,9 @@ impl GraphView {
         let scale = f64::from(window.scale_factor());
         let width = self.width.get().map_or(1_000., |w| f64::from(f32::from(w)));
         let size = (width * scale, f64::from(HEIGHT) * scale);
-        let passed = if cx.reduce_motion() {
+        // Turned off in Settings: at once where the last status is.
+        let steps = cx.try_global::<Prefs>().is_some_and(|p| p.no_smooth_graph);
+        let passed = if steps || cx.reduce_motion() {
             Duration::MAX
         } else {
             passed
@@ -674,7 +679,7 @@ mod tests {
             assert!(graph.points.len() <= STEPS as usize + 1);
             assert!(graph.line().all(|p| p.speed == 100 * MB));
             assert!(graph.points.is_sorted_by(|a, b| a.done < b.done));
-            assert_eq!(graph.top(), 100 * MB);
+            assert_eq!(graph.top(), 150 * MB);
             graph.finish(&job);
             assert_eq!(graph.last().unwrap().done, job.bytes_total);
         }
@@ -714,7 +719,7 @@ mod tests {
         assert_eq!(graph.top(), 150 * MB);
         // A copy that turns slow near its end keeps its scale.
         let (graph, _) = copy(50_000 * MB, |ms| if ms <= 80_000 { 500 } else { 20 } * MB);
-        assert_eq!(graph.top(), 500 * MB);
+        assert_eq!(graph.top(), 600 * MB);
     }
 
     #[test]
@@ -779,6 +784,15 @@ mod tests {
         assert_eq!(shown.ms, graph.last().unwrap().ms as f64);
         let line = outline(&graph, shown, 0.002);
         assert_eq!(line.last().unwrap().0, 1.);
+    }
+
+    #[test]
+    fn without_gliding_it_is_at_the_last_point_at_once() {
+        let (graph, _) = copy(3_000 * MB, |ms| (100 + ms / 1_000 % 5) * MB);
+        let mut shown = Shown { ms: 0., top: 1e9 };
+        assert_eq!(shown.step(&graph, Duration::MAX, (1_300., 56.)), None);
+        assert_eq!(shown.ms, graph.last().unwrap().ms as f64);
+        assert_eq!(shown.top, graph.top() as f64);
     }
 
     #[test]

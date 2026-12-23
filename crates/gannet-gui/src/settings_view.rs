@@ -1,9 +1,10 @@
-//! The Settings sheet: what new transfers start with, the accent color,
-//! updates, where this PC listens (advanced), who may use the agent, and how the
+//! The Settings sheet: what new transfers start with, the accent color, the
+//! speed graph, updates, where this PC listens (advanced), who may use the agent, and how the
 //! agent runs. This PC's name, exports and received files live in Devices &
 //! Exports.
 //!
-//! Transfer defaults, the accent and updates apply at once and are kept on this PC.
+//! Transfer defaults, the accent, the graph and updates apply at once and are
+//! kept on this PC.
 //! The rest is the agent's settings file: the sheet reads it each time it
 //! opens and sends all of it with Save (what it does not show, as read).
 //! The agent checks it; a refused value shows its message under its own
@@ -508,6 +509,7 @@ impl Render for SettingsPanel {
             // Applies at once, and is what people come here for most.
             .child(render_defaults(cx))
             .child(render_accent(cx))
+            .child(render_graph(cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -678,6 +680,25 @@ fn render_accent(cx: &Context<'_, SettingsPanel>) -> AnyElement {
                         )
                         .child(div().size_3().flex_none().bg(accent.swatch()))
                 })),
+        )
+        .into_any_element()
+}
+
+/// Whether the speed graph glides. Applies at once and is kept on this PC.
+fn render_graph(cx: &Context<'_, SettingsPanel>) -> AnyElement {
+    v_flex()
+        .gap_2()
+        .child(section_title(
+            "Speed graph",
+            "Turn Smooth off on a slow PC: the graph then moves in steps and takes less \
+             processing power.",
+            cx,
+        ))
+        .child(
+            gpui_kit::component::checkbox::Checkbox::new("settings-smooth-graph")
+                .label("Smooth")
+                .checked(!prefs::current(cx).no_smooth_graph)
+                .on_click(|on: &bool, _, cx| prefs::update(cx, |p| p.no_smooth_graph = !on)),
         )
         .into_any_element()
 }

@@ -150,7 +150,7 @@ client says that this account is not allowed to use the agent and to ask an
 administrator to add it to `allowed_users`.
 
 In the window, **Settings** also holds what new transfers start with, the window's accent
-color and whether it looks for new versions; these apply at once and stay on this PC. The rest of it edits the same
+color, whether the speed graph moves smoothly (turn it off on a slow PC) and whether it looks for new versions; these apply at once and stay on this PC. The rest of it edits the same
 file through the agent: the listen
 address (empty: receive only) and `allowed_users`. It also shows how the agent runs (service or console,
 account, state folder, settings file, log). Save asks the agent to check and

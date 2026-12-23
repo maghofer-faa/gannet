@@ -57,6 +57,8 @@ pub struct Prefs {
     pub removed: Vec<String>,
     /// The accent color chosen in Settings.
     pub accent: crate::palette::Accent,
+    /// The speed graph moves in steps, which takes less of a slow PC.
+    pub no_smooth_graph: bool,
     /// The options new drafts start with (Save as default).
     pub defaults: Option<crate::copy_form::Defaults>,
     /// Not to look for new versions by itself.
@@ -122,6 +124,7 @@ impl Prefs {
                 "accent" => {
                     prefs.accent = crate::palette::Accent::named(value).unwrap_or_default();
                 }
+                "smooth_graph" => prefs.no_smooth_graph = value == "false",
                 "defaults" => prefs.defaults = serde_json::from_str(value).ok(),
                 "check_updates" => prefs.no_update_check = value == "false",
                 "update_checked" => {
@@ -162,6 +165,9 @@ impl Prefs {
         }
         if self.accent != Default::default() {
             text += &format!("accent = {}\n", self.accent.name());
+        }
+        if self.no_smooth_graph {
+            text += "smooth_graph = false\n";
         }
         if let Some(d) = self
             .defaults
@@ -273,6 +279,7 @@ mod tests {
             cleared_before: Some(1_797_000_000),
             removed: vec!["j1797000000-00ff".into(), "sabc".into()],
             accent: crate::palette::Accent::Violet,
+            no_smooth_graph: true,
             defaults: Some(crate::copy_form::Defaults {
                 verify: true,
                 exclude: "*.tmp".into(),
