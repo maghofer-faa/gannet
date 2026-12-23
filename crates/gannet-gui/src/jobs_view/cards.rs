@@ -12,8 +12,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+    PathBuilder, PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _,
+    TestSupportExt as _, Window, canvas, div, linear_color_stop, linear_gradient, point,
+    prelude::FluentBuilder as _, px,
 };
 
 use super::JobsView;
@@ -432,10 +433,12 @@ impl JobsView {
     }
 
     /// A draft, set up in the pane: where from and where to side by side,
-    /// the options below them, and at the bottom what is copied and Start.
+    /// with an arrow between them, the options below, and Start at the
+    /// bottom. The boxes take the height the options leave.
     pub(super) fn draft_pane(&self, card: &Card, width: f32, cx: &Context<'_, Self>) -> AnyElement {
+        let between = (width * 0.11).clamp(76., 150.);
         // The characters that fit across one of the two boxes.
-        let room = ((width / 2. - 24.) / TILE_CHAR) as usize;
+        let room = (((width - between) / 2. - 24.) / TILE_CHAR) as usize;
         let id = card.row.id;
         // The draft the form holds: its fields are the form's.
         let bound = self.panel_draft == Some(id);
@@ -450,7 +453,7 @@ impl JobsView {
                 .flex_1()
                 .min_w_0()
                 .gap_1p5()
-                .child(head)
+                .child(div().flex_none().h(TILE_HEAD).child(head))
                 .child(body)
         };
         v_flex()
@@ -467,12 +470,14 @@ impl JobsView {
                     .gap_2()
                     .child(
                         h_flex()
-                            .gap_3()
+                            .flex_1()
+                            .min_h(TILES_MIN)
                             .items_stretch()
                             .child(side(
                                 self.source_head(id, &values, cx),
                                 self.source_tile(id, &values, room, cx),
                             ))
+                            .child(self.way_arrow(id, &values, between, cx))
                             .child(side(
                                 self.dest_head(id, &values, cx),
                                 self.dest_tile(id, &values, bound, room, cx),
@@ -489,25 +494,74 @@ impl JobsView {
             .into_any_element()
     }
 
-    /// The bottom line of a draft: what it copies and whether that fits,
-    /// Files & Filters, what is still missing, and Start.
-    fn draft_foot(
+    /// The arrow from From to To, with what happens on the way: gray until
+    /// both are chosen.
+    fn way_arrow(
         &self,
-        card: &Card,
+        id: u64,
         values: &FormValues,
-        bound: bool,
+        width: f32,
         cx: &Context<'_, Self>,
-    ) -> impl IntoElement {
-        let theme = cx.theme();
-        let id = card.row.id;
-        let missing = crate::drafts::missing(values).or_else(|| {
-            matches!(
-                self.target_problem(id, values),
-                Some(TargetProblem::Gone(_))
+    ) -> impl IntoElement + use<> {
+        let sem = crate::palette::semantic(cx);
+        let (from_device, _) = self.tile_devices(id, values);
+        let ready = crate::drafts::missing(values).is_none();
+        let color = match (ready, from_device, values.send_to.is_some()) {
+            (false, ..) => sem.idle,
+            (_, true, _) => sem.inbound,
+            (_, _, true) => sem.outbound,
+            _ => cx.theme().drag_border,
+        };
+        let what = match (
+            values.send_to.is_some(),
+            values.local && values.move_sources,
+        ) {
+            (true, _) => "Send",
+            (_, true) => "Move",
+            _ => "Copy",
+        };
+        v_flex()
+            .id(SharedString::from(format!("way-{id}")))
+            .test_support()
+            .aria_label(what)
+            .flex_none()
+            .w(px(width))
+            .px_3()
+            // Beside the boxes, not the line above them.
+            .pt(TILE_HEAD)
+            .items_center()
+            .justify_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_color(if ready {
+                        cx.theme().foreground
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(what),
             )
-            .then_some("target can't be reached")
-        });
-        let moving = values.local && values.move_sources;
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| {
+                        if let Some(path) = arrow(bounds) {
+                            let fade = linear_gradient(
+                                90.,
+                                linear_color_stop(color.opacity(0.12), 0.),
+                                linear_color_stop(color, 0.75),
+                            );
+                            window.paint_path(path, fade);
+                        }
+                    },
+                )
+                .w_full()
+                .h(px(ARROW_HEIGHT)),
+            )
+    }
+
+    /// The line at the bottom of From: what is copied, and Files & Filters.
+    fn source_foot(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
         let filters = values.filters_set();
         // One file has nothing to filter; no source, nothing to show.
         let listable = crate::files_dialog::PreviewSource::of(values).is_some();
@@ -515,20 +569,14 @@ impl JobsView {
             || values.local
                 && matches!(values.local_sources.as_slice(),
                     [one] if std::path::Path::new(one).is_file());
-        h_flex()
-            .flex_none()
-            .gap_1p5()
-            .px_2()
-            .py_1()
-            .border_t_1()
-            .border_color(theme.border)
-            .children(self.count_line(id))
-            .children(self.fits(id, values).map(|text| {
-                div()
-                    .flex_none()
-                    .text_color(theme.muted_foreground)
-                    .child(format!("· {text}"))
-            }))
+        tile_foot(cx)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .children(listable.then(|| self.count_line(id)).flatten()),
+            )
             .child(
                 Button::new(SharedString::from(format!("chip-more-{id}")))
                     .small()
@@ -547,6 +595,34 @@ impl JobsView {
                         this.open_files(id, window, cx);
                     })),
             )
+            .into_any_element()
+    }
+
+    /// The bottom line of a draft: what is still missing, and Start.
+    fn draft_foot(
+        &self,
+        card: &Card,
+        values: &FormValues,
+        bound: bool,
+        cx: &Context<'_, Self>,
+    ) -> impl IntoElement {
+        let theme = cx.theme();
+        let id = card.row.id;
+        let missing = crate::drafts::missing(values).or_else(|| {
+            matches!(
+                self.target_problem(id, values),
+                Some(TargetProblem::Gone(_))
+            )
+            .then_some("target can't be reached")
+        });
+        let moving = values.local && values.move_sources;
+        h_flex()
+            .flex_none()
+            .gap_1p5()
+            .px_2()
+            .py_1()
+            .border_t_1()
+            .border_color(theme.border)
             .child(div().flex_1())
             .when_some(missing, |this, why| {
                 this.child(
@@ -602,7 +678,7 @@ impl JobsView {
             )
     }
 
-    /// "fits, 1.5 TB left after", once both sizes are known.
+    /// "Fits, 1.5 TB left after", once both sizes are known.
     fn fits(&self, id: u64, values: &FormValues) -> Option<String> {
         if values.send_to.is_some() {
             return None;
@@ -614,7 +690,7 @@ impl JobsView {
             return None;
         };
         let left = free.checked_sub(needs)?;
-        Some(format!("fits, {} left after", human_bytes(left)))
+        Some(format!("Fits, {} left after", human_bytes(left)))
     }
 
     /// "From" or "To" with its This PC | Device switch.
@@ -932,7 +1008,8 @@ impl JobsView {
         let theme = cx.theme();
         if choices.is_empty() {
             return div()
-                .py_2()
+                .px_2()
+                .py_1()
                 .text_sm()
                 .text_color(theme.muted_foreground)
                 .child("No devices found. Devices on this network show up here while they are visible.")
@@ -1089,38 +1166,13 @@ impl JobsView {
     ) -> AnyElement {
         let theme = cx.theme();
         let (src_device, _) = self.tile_devices(id, values);
-        let tile = tile_frame(("from-tile", id), cx).when(src_device, |t| {
+        let frame = tile_frame(("from-tile", id), cx).when(src_device, |t| {
             t.border_color(crate::palette::semantic(cx).inbound.opacity(0.5))
         });
+        let foot = self.source_foot(id, values, cx);
         if !src_device {
             let sources = values.local_sources.clone();
-            return tile
-                // Files and folders dropped here are added.
-                .drag_over::<gpui_kit::ExternalPaths>(|style, _, _, cx| {
-                    style
-                        .border_color(cx.theme().primary)
-                        .bg(cx.theme().primary.opacity(0.06))
-                })
-                .on_drop(
-                    cx.listener(move |this, paths: &gpui_kit::ExternalPaths, window, cx| {
-                        cx.stop_propagation();
-                        this.files_over = false;
-                        let paths: Vec<String> = paths
-                            .paths()
-                            .iter()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .collect();
-                        this.tile_modes.entry(id).or_default().0 = false;
-                        this.edit_draft(id, window, cx, move |v| {
-                            v.local = true;
-                            for p in paths {
-                                if !v.local_sources.contains(&p) {
-                                    v.local_sources.push(p);
-                                }
-                            }
-                        });
-                    }),
-                )
+            let list = tile_list(("from-list", id))
                 .children(sources.into_iter().enumerate().map(|(ix, path)| {
                     let whole = std::path::Path::new(&path);
                     let name = whole
@@ -1162,10 +1214,48 @@ impl JobsView {
                                 })),
                         )
                 }))
-                .child(tile_hint("Drop files or folders here", cx))
+                .child(tile_hint("Drop files or folders here", cx));
+            return frame
+                // Files and folders dropped here are added.
+                .drag_over::<gpui_kit::ExternalPaths>(|style, _, _, cx| {
+                    style
+                        .border_color(cx.theme().primary)
+                        .bg(cx.theme().primary.opacity(0.06))
+                })
+                .on_drop(
+                    cx.listener(move |this, paths: &gpui_kit::ExternalPaths, window, cx| {
+                        cx.stop_propagation();
+                        this.files_over = false;
+                        let paths: Vec<String> = paths
+                            .paths()
+                            .iter()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .collect();
+                        this.tile_modes.entry(id).or_default().0 = false;
+                        this.edit_draft(id, window, cx, move |v| {
+                            v.local = true;
+                            for p in paths {
+                                if !v.local_sources.contains(&p) {
+                                    v.local_sources.push(p);
+                                }
+                            }
+                        });
+                    }),
+                )
+                .child(list)
+                .child(foot)
                 .into_any_element();
         }
-        // A device's export: picked and browsed right here.
+        frame
+            .child(self.source_device(id, values, cx))
+            .child(foot)
+            .into_any_element()
+    }
+
+    /// A device's export: picked and browsed right in From.
+    fn source_device(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
+        let theme = cx.theme();
+        let tile = tile_list(("from-list", id));
         let peer = values.get(Field::Peer).trim().to_owned();
         if peer.is_empty() {
             return tile
@@ -1178,6 +1268,7 @@ impl JobsView {
                 ))
                 .children(self.left_out_note(cx).map(|note| {
                     div()
+                        .px_2()
                         .text_xs()
                         .text_color(theme.muted_foreground)
                         .child(note)
@@ -1198,6 +1289,7 @@ impl JobsView {
             .trim_matches('/')
             .to_owned();
         let device_line = h_flex()
+            .px_2()
             .gap_1p5()
             .child(crate::ui::online_dot(true, cx))
             .child(div().flex_1().text_sm().truncate().child(name))
@@ -1375,12 +1467,13 @@ impl JobsView {
     ) -> AnyElement {
         let theme = cx.theme();
         let (_, dst_device) = self.tile_devices(id, values);
-        let tile = tile_frame(("to-tile", id), cx).when(dst_device, |t| {
+        let list = tile_list(("to-list", id));
+        let frame = tile_frame(("to-tile", id), cx).when(dst_device, |t| {
             t.border_color(crate::palette::semantic(cx).outbound.opacity(0.5))
         });
         if dst_device {
-            return match &values.send_to {
-                Some(target) => tile
+            let list = match &values.send_to {
+                Some(target) => list
                     .child(
                         h_flex()
                             .gap_1p5()
@@ -1407,9 +1500,8 @@ impl JobsView {
                                 cx.stop_propagation();
                                 this.edit_draft(id, window, cx, |v| v.send_to = None);
                             })),
-                    )
-                    .into_any_element(),
-                None => tile
+                    ),
+                None => list
                     .children(self.reachability_banner(cx))
                     .child(self.device_list(
                         "target",
@@ -1417,9 +1509,9 @@ impl JobsView {
                         self.device_choices(true, cx),
                         Self::pick_target_device,
                         cx,
-                    ))
-                    .into_any_element(),
+                    )),
             };
+            return frame.child(list).into_any_element();
         }
         let dest = values.get(Field::Dest).trim().to_owned();
         let choosing = self.favorites_open == Some(id);
@@ -1442,10 +1534,10 @@ impl JobsView {
                     .into_any_element(),
             ]
         };
-        let check = (!choosing)
-            .then(|| self.target_line(id, values, cx))
+        let foot = (!choosing)
+            .then(|| self.target_foot(id, values, cx))
             .flatten();
-        tile
+        frame
             // One folder dropped here is the target.
             .drag_over::<gpui_kit::ExternalPaths>(|style, paths, _, cx| {
                 let one_folder = matches!(paths.paths(), [p] if p.is_dir());
@@ -1474,19 +1566,21 @@ impl JobsView {
                     }
                 }),
             )
-            .when(editing, |this| {
-                this.child(
-                    div().px_1().pb_1().child(
-                        gpui_kit::component::input::Input::new(
-                            self.new_copy.read(cx).input(Field::Dest),
-                        )
-                        .id(crate::new_copy::field_id(Field::Dest))
-                        .small(),
-                    ),
-                )
-            })
-            .children(rows)
-            .children(check)
+            .child(
+                list.when(editing, |this| {
+                    this.child(
+                        div().px_1().pb_1().child(
+                            gpui_kit::component::input::Input::new(
+                                self.new_copy.read(cx).input(Field::Dest),
+                            )
+                            .id(crate::new_copy::field_id(Field::Dest))
+                            .small(),
+                        ),
+                    )
+                })
+                .children(rows),
+            )
+            .children(foot)
             .into_any_element()
     }
 
@@ -1720,9 +1814,9 @@ impl JobsView {
         }
     }
 
-    /// Below the target folder: what is wrong with it, or else where the
-    /// files will be.
-    fn target_line(
+    /// The line at the bottom of To: what is wrong with the folder, or else
+    /// where the files will be and whether they fit.
+    fn target_foot(
         &self,
         id: u64,
         values: &FormValues,
@@ -1745,15 +1839,10 @@ impl JobsView {
                 ),
             };
             return Some(
-                h_flex()
+                tile_foot(cx)
                     .id(SharedString::from(format!("target-problem-{id}")))
                     .test_support()
                     .aria_label(text.clone())
-                    .mt_auto()
-                    .px_2()
-                    .gap_1p5()
-                    .items_start()
-                    .text_xs()
                     .text_color(color)
                     .child(Icon::new(IconName::TriangleAlert).xsmall().flex_none())
                     .child(div().flex_1().min_w_0().child(text))
@@ -1769,19 +1858,26 @@ impl JobsView {
             })
         );
         Some(
-            div()
-                .id(SharedString::from(format!("target-landing-{id}")))
-                .test_support()
-                .mt_auto()
-                .px_2()
-                .truncate()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(if new {
-                    format!("{landing} · new folder")
-                } else {
-                    landing
-                })
+            tile_foot(cx)
+                .child(
+                    div()
+                        .id(SharedString::from(format!("target-landing-{id}")))
+                        .test_support()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(if new {
+                            format!("{landing} · new folder")
+                        } else {
+                            landing
+                        }),
+                )
+                .children(self.fits(id, values).map(|text| {
+                    div()
+                        .flex_none()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(text)
+                }))
                 .into_any_element(),
         )
     }
@@ -2270,7 +2366,39 @@ const TILE_ROW: gpui_kit::Pixels = px(24.);
 /// The width of a character there, on the generous side.
 const TILE_CHAR: f32 = 7.4;
 
-/// The box below From or To.
+/// The line above a From or To box.
+const TILE_HEAD: gpui_kit::Pixels = px(24.);
+
+/// The least height of From and To, their lines above included; what is
+/// left in the pane is theirs too.
+const TILES_MIN: gpui_kit::Pixels = px(152.);
+
+/// The height of the arrow between them.
+const ARROW_HEIGHT: f32 = 36.;
+
+/// An arrow across `bounds`, pointing right.
+fn arrow(bounds: gpui_kit::Bounds<gpui_kit::Pixels>) -> Option<gpui_kit::Path> {
+    let (left, right) = (bounds.left(), bounds.right());
+    let (top, bottom, middle) = (bounds.top(), bounds.bottom(), bounds.center().y);
+    let shaft = bounds.size.height * 0.19;
+    let neck = right - bounds.size.height * 0.62;
+    let mut path = PathBuilder::fill();
+    path.add_polygon(
+        &[
+            point(left, middle - shaft),
+            point(neck, middle - shaft),
+            point(neck, top),
+            point(right, middle),
+            point(neck, bottom),
+            point(neck, middle + shaft),
+            point(left, middle + shaft),
+        ],
+        true,
+    );
+    path.build().ok()
+}
+
+/// The box below From or To: a list, and maybe a line at its bottom.
 fn tile_frame(
     id: (&'static str, u64),
     cx: &App,
@@ -2284,13 +2412,34 @@ fn tile_frame(
         .test_support()
         .flex_1()
         .min_w_0()
-        .min_h(px(118.))
-        .max_h(px(220.))
-        .overflow_y_scroll()
-        .py_1()
+        .min_h_0()
         .border_1()
         .border_color(cx.theme().border)
         .bg(crate::palette::semantic(cx).track)
+}
+
+/// The list in a From or To box: it alone scrolls.
+fn tile_list(id: (&'static str, u64)) -> gpui_kit::Stateful<gpui_kit::Div> {
+    v_flex()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .overflow_y_scroll()
+        .py_1()
+}
+
+/// The line at the bottom of a From or To box.
+fn tile_foot(cx: &App) -> gpui_kit::Div {
+    h_flex()
+        .flex_none()
+        .min_h(px(32.))
+        .gap_2()
+        .pl_2()
+        .pr_1()
+        .py_0p5()
+        .border_t_1()
+        .border_color(cx.theme().border)
 }
 
 /// What can be done in a From or To box.
