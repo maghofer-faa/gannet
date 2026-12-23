@@ -8,7 +8,8 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, Entity, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, SharedString, Size, Styled as _, TestSupportExt as _, Window, div, px, size,
+    Pixels, SharedString, Size, Styled as _, TestSupportExt as _, Window, WindowButton,
+    WindowButtonLayout, WindowControls, div, px, size,
 };
 
 /// The room for what the window shows: without the shadow around it, which
@@ -20,6 +21,48 @@ pub fn content_size(window: &Window) -> Size<Pixels> {
         all.width - around.left - around.right,
         all.height - around.top - around.bottom,
     )
+}
+
+/// What the title bar keeps for its start edge and the window's own buttons:
+/// only for those that are drawn, so nothing is left free beside them.
+pub fn title_bar_kept(window: &Window, cx: &App) -> Pixels {
+    if cfg!(target_os = "macos") {
+        // The system draws them, over the start edge.
+        return px(98.);
+    }
+    // A desktop that draws the title bar itself has its buttons there.
+    let drawn_here = !cfg!(target_os = "linux")
+        || matches!(
+            window.window_decorations(),
+            gpui_kit::Decorations::Client { .. }
+        );
+    let buttons = if drawn_here {
+        window_buttons(cx.button_layout(), window.window_controls())
+    } else {
+        0
+    };
+    px(18.) + gpui_kit::component::TITLE_BAR_HEIGHT * buttons as f32
+}
+
+/// How many buttons the title bar draws: Linux desktops say which they want
+/// (`layout`) and which they can do (`supported`).
+fn window_buttons(layout: Option<WindowButtonLayout>, supported: WindowControls) -> usize {
+    let drawn = |button: &WindowButton| match button {
+        WindowButton::Minimize => supported.minimize,
+        WindowButton::Maximize => supported.maximize,
+        WindowButton::Close => true,
+    };
+    let all = [
+        WindowButton::Minimize,
+        WindowButton::Maximize,
+        WindowButton::Close,
+    ];
+    match layout {
+        Some(l) => (l.left.iter().chain(&l.right).flatten())
+            .filter(|b| drawn(b))
+            .count(),
+        None => all.iter().filter(|b| drawn(b)).count(),
+    }
 }
 
 /// A field's error under it: the danger color and an icon, as the form
@@ -106,4 +149,39 @@ pub fn bar(share: f32, text: String, color: Hsla, cx: &App) -> impl IntoElement 
                 .text_color(gpui_kit::white())
                 .child(text),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_only_for_the_buttons_drawn() {
+        let all = WindowControls::default();
+        assert_eq!(window_buttons(None, all), 3);
+        // A desktop set to show only Close.
+        let only_close = WindowButtonLayout {
+            left: [None; 3],
+            right: [Some(WindowButton::Close), None, None],
+        };
+        assert_eq!(window_buttons(Some(only_close), all), 1);
+        // One that can neither minimize nor maximize.
+        let neither = WindowControls {
+            minimize: false,
+            maximize: false,
+            ..all
+        };
+        assert_eq!(window_buttons(None, neither), 1);
+        // Buttons on both sides.
+        let both = WindowButtonLayout {
+            left: [Some(WindowButton::Close), None, None],
+            right: [
+                Some(WindowButton::Minimize),
+                Some(WindowButton::Maximize),
+                None,
+            ],
+        };
+        assert_eq!(window_buttons(Some(both), all), 3);
+        assert_eq!(window_buttons(Some(both), neither), 1);
+    }
 }

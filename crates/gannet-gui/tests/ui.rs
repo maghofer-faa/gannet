@@ -3078,6 +3078,18 @@ fn bars_fit(window: &mut Window, cx: &mut App, start: Pixels, end: Pixels) {
         assert!(b.right() <= end, "{id} is cut off: {b:?}");
         left = b.right();
     }
+    // No gap before the window's own buttons, or the end without them.
+    let edge = |id: &str| {
+        window
+            .try_find(SharedString::from(id.to_owned()))
+            .map(|e| e.bounds())
+    };
+    let last = edge("pin").or(edge("settings")).unwrap().right();
+    let next = (["minimize", "maximize", "close"]
+        .iter()
+        .find_map(|id| edge(id)))
+    .map_or(end, |b| b.left());
+    assert!(next - last <= px(24.), "a gap of {:?}", next - last);
     // So does the toolbar.
     let mut left = start;
     for id in [
