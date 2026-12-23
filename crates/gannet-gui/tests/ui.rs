@@ -3433,6 +3433,51 @@ async fn an_older_agent_started_elsewhere_is_left_alone(cx: &mut TestAppContext)
     assert!(shown(cx, handle, "old-agent"));
 }
 
+/// A window looks when it opens, however recent the last look, and then once
+/// a day; not at all when that is switched off.
+#[gpui_kit::test]
+async fn every_window_looks_for_a_newer_version(cx: &mut TestAppContext) {
+    use gannet_gui::prefs;
+    use gannet_update::{Release, Version};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let this = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let v99 = Version::parse("99.0.0").unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let (handle, view, _agent) = open(cx, "looks", RecentPeers::load(None)).await;
+    let looks = Arc::new(AtomicUsize::new(0));
+    let start = |cx: &mut TestAppContext, off: bool| {
+        looks.store(0, Ordering::Relaxed);
+        cx.update(|cx| {
+            prefs::update(cx, |p| {
+                p.no_update_check = off;
+                p.update_checked = Some((now, this));
+            });
+            view.update(cx, |v, cx| {
+                let looks = looks.clone();
+                let finder = Arc::new(move || {
+                    looks.fetch_add(1, Ordering::Relaxed);
+                    Ok(Release::bare(v99))
+                });
+                v.look_for_updates(finder, Err("Replace its files."), cx);
+            });
+        });
+    };
+    start(cx, true);
+    cx.executor().advance_clock(Duration::from_secs(31 * 60));
+    settle(cx);
+    assert_eq!(looks.load(Ordering::Relaxed), 0, "switched off");
+    assert!(!shown(cx, handle, "update-notice"));
+
+    start(cx, false);
+    wait_until(cx, "the notice", |cx| shown(cx, handle, "update-notice"));
+    cx.executor().advance_clock(Duration::from_secs(31 * 60));
+    settle(cx);
+    assert_eq!(looks.load(Ordering::Relaxed), 1, "known for today");
+}
+
 /// A newer version is announced until its notice is closed; Settings looks
 /// at once, says what came of it, and switches the daily look off.
 #[gpui_kit::test]

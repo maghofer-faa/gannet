@@ -1,10 +1,10 @@
 //! Newer versions of gannet: looking for them, the notice, updating, and the
 //! part of Settings about all that.
 //!
-//! The window looks once a day while it is open, unless that is switched
-//! off in Settings. What came of it is kept in the preferences, so opening
-//! the window again does not ask again. A look that fails stays quiet (this
-//! PC may never be online) and is repeated later; only Check now says why.
+//! The window looks when it opens and once a day while it stays open,
+//! unless that is switched off in Settings. What came of it is kept in the
+//! preferences. A look that fails stays quiet (this PC may never be online)
+//! and is repeated later; only Check now says why.
 //!
 //! Nothing is downloaded or installed before the user presses Update. The
 //! download goes on beside running copies; installing waits until it would
@@ -38,7 +38,7 @@ pub type Finder = Arc<dyn Fn() -> Result<Release, String> + Send + Sync>;
 /// What updates this gannet, or why it is up to the user (a sentence).
 pub type Updater = Result<Arc<dyn Installer>, &'static str>;
 
-/// How often to look for a new version.
+/// How often to look for a new version while the window stays open.
 const LOOK_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
 /// Not while the window is still opening.
 const FIRST_LOOK: Duration = Duration::from_secs(5);
@@ -136,14 +136,17 @@ impl Updates {
             prefs::update(cx, |p| p.update_begun = None);
         }
         self._daily = Some(cx.spawn(async move |this, cx| {
-            let mut wait = FIRST_LOOK;
+            // However recent the last window's look: a version can have come
+            // out since.
+            let mut opened = true;
             loop {
+                let wait = if opened { FIRST_LOOK } else { DUE_EVERY };
                 cx.background_executor().timer(wait).await;
-                wait = DUE_EVERY;
+                let first = std::mem::take(&mut opened);
                 let alive = this.update(cx, |this, cx| {
                     let prefs = prefs::current(cx);
                     if !prefs.no_update_check
-                        && is_due(prefs.update_checked.map(|(at, _)| at), now())
+                        && (first || is_due(prefs.update_checked.map(|(at, _)| at), now()))
                     {
                         this.look(false, cx);
                     }
@@ -381,8 +384,10 @@ impl Updates {
             .gap_2()
             .child(
                 Checkbox::new("settings-check-updates")
-                    .label("Look for a new version once a day")
-                    .tooltip("Asks github.com which release is the newest, and sends nothing else")
+                    .label("Look for new versions")
+                    .tooltip(
+                        "Asks github.com at every start and once a day, and sends nothing else",
+                    )
                     .checked(!prefs.no_update_check)
                     .on_click(cx.listener(|_, on: &bool, _, cx| {
                         prefs::update(cx, |p| p.no_update_check = !on);

@@ -45,10 +45,10 @@ you open them. `SHA256SUMS.txt` on each release lists the checksums, and
 `SHA256SUMS.txt.minisig` is its signature by gannet's own key, which **Update** checks
 ([how to check it yourself](docs/guide.md)).
 
-Once a day, the window asks GitHub which release is the newest, and says so if it
-is newer than yours. It sends nothing about you or your files, stays quiet when
-the PC is offline, and can be switched off in **Settings**. **Update** then
-installs it, if gannet came with the Windows installer (for one account) or as an
+When it opens, and once a day after that, the window asks GitHub which release is
+the newest, and says so if it is newer than yours. It sends nothing about you or
+your files, stays quiet when the PC is offline, and can be switched off in
+**Settings**. **Update** then installs it, if gannet came with the Windows installer (for one account) or as an
 AppImage. It never interrupts a copy. Any other gannet shows a link to the
 download.
 
