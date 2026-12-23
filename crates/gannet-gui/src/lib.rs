@@ -32,6 +32,7 @@ pub mod remote_view;
 pub mod settings_model;
 pub mod settings_view;
 pub mod source_rows;
+pub mod speed_graph;
 pub mod ui;
 pub mod updates;
 

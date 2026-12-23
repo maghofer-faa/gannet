@@ -215,6 +215,8 @@ pub struct JobsView {
     panes: Entity<ResizableState>,
     new_copy: Entity<NewCopyForm>,
     detail: Entity<JobDetail>,
+    /// The speed graph of the job shown.
+    graph: Entity<crate::speed_graph::GraphView>,
     settings: Entity<SettingsPanel>,
     updates: Entity<Updates>,
     remote: Entity<RemoteView>,
@@ -343,6 +345,7 @@ impl JobsView {
         ));
         let new_copy = cx.new(|cx| NewCopyForm::new(link.clone(), recent, window, cx));
         let detail = cx.new(|_| JobDetail::new(link.clone()));
+        let graph = cx.new(|_| crate::speed_graph::GraphView::default());
         let updates = cx.new(|_| Updates::new());
         let settings = cx.new(|cx| SettingsPanel::new(link.clone(), updates.clone(), window, cx));
         let remote = cx.new(|cx| RemoteView::new(link.clone(), window, cx));
@@ -509,6 +512,7 @@ impl JobsView {
             panes: cx.new(|_| ResizableState::default()),
             new_copy,
             detail,
+            graph,
             settings,
             updates,
             remote,
@@ -1401,6 +1405,12 @@ impl JobsView {
             .iter()
             .find(|c| Some(c.row.id) == self.selected_id)
             .cloned();
+        if let Some(card) = &self.shown
+            && let Some(graph) = &card.graph
+        {
+            let id = card.row.id;
+            self.graph.update(cx, |g, cx| g.show(id, graph, cx));
+        }
         self.deletable = all.iter().any(selection::can_delete);
         let filter = self.filter;
         let (listed, filtered_out): (Vec<_>, Vec<_>) =

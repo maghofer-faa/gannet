@@ -23,9 +23,10 @@ use gpui_kit::{
 use super::JobsView;
 use crate::agent_link::TargetSpace;
 use crate::copy_form::{Field, FormValues};
-use crate::model::{JobRow, Pace, RowStatus, SpeedGraph, detail_title, human_bytes};
+use crate::model::{JobRow, Pace, RowStatus, detail_title, human_bytes};
 use crate::picker::{self, Ask, Others, Picked, Remember, There};
 use crate::source_rows::{SourceRow, source_rows};
+use crate::speed_graph::SpeedGraph;
 
 /// What one row shows: its words, and what the pane needs besides (the job
 /// itself, its speed, a draft's values).

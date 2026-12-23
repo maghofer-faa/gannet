@@ -12,22 +12,18 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathBuilder, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, WeakEntity, Window, canvas, div, fill, point, prelude::FluentBuilder as _,
-    px, size,
+    AnyElement, App, ClipboardItem, Context, InteractiveElement as _, IntoElement,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, StyleRefinement,
+    Styled as _, TestSupportExt as _, WeakEntity, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use super::JobsView;
 use super::cards::{Card, ended_time};
 use crate::agent_link::{AgentLink, DropCommand, TargetSpace};
 use crate::model::{
-    Pace, RowStatus, SpeedGraph, human_bytes, is_running, source_location, thousands,
-    time_left_text, time_left_with,
+    Pace, RowStatus, human_bytes, is_running, source_location, time_left_text, time_left_with,
 };
-
-/// The height of the speed graph.
-const GRAPH_HEIGHT: f32 = 56.;
+use crate::speed_graph::SpeedGraph;
 
 impl JobsView {
     /// The pane for the selected transfer, `width` wide.
@@ -93,9 +89,19 @@ impl JobsView {
                     .child(place("From", from, cx))
                     .child(place("To", to, cx))
                     .child(self.stats_line(card, cx))
-                    .children(card.graph.as_ref().and_then(|g| speed_graph(g, cx))),
+                    .when(
+                        card.graph.as_ref().is_some_and(SpeedGraph::has_line),
+                        |this| this.child(self.graph.clone()),
+                    ),
             )
-            .child(div().flex_1().min_h_0().child(self.detail.clone()))
+            .child(
+                // Kept as it is while only the graph moves.
+                div().flex_1().min_h_0().child(
+                    self.detail
+                        .clone()
+                        .cached(StyleRefinement::default().size_full()),
+                ),
+            )
             .into_any_element()
     }
 
@@ -492,100 +498,6 @@ pub fn can_take_back(card: &Card) -> bool {
             Ok(DropState::DropPreparing | DropState::DropOffered)
         )
     })
-}
-
-/// The speed of the whole copy: how much is done to the right, the speed up.
-fn speed_graph(graph: &SpeedGraph, cx: &App) -> Option<AnyElement> {
-    let points = graph.points().to_vec();
-    if points.len() < 2 {
-        return None;
-    }
-    let theme = cx.theme();
-    let track = crate::palette::semantic(cx).track;
-    let (line, area, rule): (Hsla, Hsla, Hsla) = (
-        theme.link,
-        theme.progress_bar.opacity(0.75),
-        theme.chart_grid,
-    );
-    let top = graph.top();
-    Some(
-        div()
-            .relative()
-            .w_full()
-            .h(px(GRAPH_HEIGHT))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        let (left, bottom) = (bounds.left(), bounds.bottom());
-                        window.paint_quad(fill(bounds, track));
-                        for i in 1..4 {
-                            let y = bounds.top() + bounds.size.height * (i as f32 / 4.);
-                            window.paint_quad(fill(
-                                Bounds::new(point(left, y), size(bounds.size.width, px(1.))),
-                                rule,
-                            ));
-                        }
-                        let at = |&(share, speed): &(f32, u64)| {
-                            point(
-                                left + bounds.size.width * share,
-                                bottom - bounds.size.height * (speed as f32 / top as f32),
-                            )
-                        };
-                        let (first, last) = (at(&points[0]), at(&points[points.len() - 1]));
-                        let mut below = PathBuilder::fill();
-                        let mut edge = PathBuilder::stroke(px(1.5));
-                        below.move_to(point(first.x, bottom));
-                        edge.move_to(first);
-                        for p in &points {
-                            below.line_to(at(p));
-                            edge.line_to(at(p));
-                        }
-                        below.line_to(point(last.x, bottom));
-                        below.close();
-                        if let (Ok(below), Ok(edge)) = (below.build(), edge.build()) {
-                            window.paint_path(below, area);
-                            window.paint_path(edge, line);
-                        }
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(last.x, bounds.top()),
-                                size(px(1.), bounds.size.height),
-                            ),
-                            line,
-                        ));
-                    },
-                )
-                .size_full(),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .inset_0()
-                    .border_1()
-                    .border_color(theme.border),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .right(px(6.))
-                    .top(px(2.))
-                    .text_size(px(10.5))
-                    .text_color(theme.muted_foreground)
-                    .child(top_label(top)),
-            )
-            .into_any_element(),
-    )
-}
-
-/// "500 MB/s": the top of the graph is a round number.
-fn top_label(top: u64) -> String {
-    let (n, unit) = if top >= 1_000_000_000 {
-        (top / 1_000_000_000, "GB/s")
-    } else {
-        (top / 1_000_000, "MB/s")
-    };
-    format!("{} {unit}", thousands(n))
 }
 
 /// The commands on right-click while `n` rows are selected.
