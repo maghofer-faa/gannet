@@ -2707,7 +2707,7 @@ async fn files_are_checked_against_a_list(cx: &mut TestAppContext) {
             dir.display().to_string(),
         ));
         wait_until(cx, "the picker", |cx| shown(cx, handle, "picker-path"));
-        press(cx, handle, "ctrl-v");
+        press(cx, handle, PASTE);
         picker_at(cx, handle, &dir, Some("reel_1"));
         // A folder is no list.
         click(cx, handle, "picker-row-0");

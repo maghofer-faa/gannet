@@ -580,10 +580,9 @@ impl Check {
     }
 }
 
-/// Files and folders the system puts everywhere, and the folder ASC MHL
-/// lists are in.
+/// Files and folders the system puts everywhere.
 const SYSTEM_FILES: [&str; 3] = [".DS_Store", "Thumbs.db", "desktop.ini"];
-const SYSTEM_FOLDERS: [&str; 3] = ["System Volume Information", "$RECYCLE.BIN", "ascmhl"];
+const SYSTEM_FOLDERS: [&str; 2] = ["System Volume Information", "$RECYCLE.BIN"];
 
 /// Two paths with the same of these are the same file.
 fn same_name(path: &str) -> String {
