@@ -40,10 +40,13 @@ use crate::scan::{PathProblem, validate_rel_path};
 /// a sender's exports before a copy); version 7 adds the key handshake
 /// ([`Msg::AuthHello`], see [`crate::auth`]) and pairing ([`Msg::Pair`]);
 /// version 8 adds drops ([`Msg::Offer`], [`Msg::DropClosed`]); version 9
-/// adds [`Msg::ListFiles`] (every file of a folder, for Files & Filters).
-/// Everything else is unchanged, so protocol 2 to 8 peers still work except
-/// for those features.
-pub const PROTO_VERSION: u32 = 9;
+/// adds [`Msg::ListFiles`] (every file of a folder, for Files & Filters);
+/// version 10 adds [`Msg::Wanted`] (how much of the manifest the receiver
+/// fetches). Everything else is unchanged, so protocol 2 to 9 peers still
+/// work except for those features.
+pub const PROTO_VERSION: u32 = 10;
+/// First protocol version whose receivers say how much they will fetch.
+pub const WANTED_VERSION: u32 = 10;
 /// First protocol version that lists every file of an export folder.
 pub const LIST_FILES_VERSION: u32 = 9;
 /// Most entries a [`Msg::FileList`] batch carries.
@@ -504,6 +507,15 @@ pub enum Msg {
         /// unreadable, links).
         skipped: u64,
     },
+    /// Receiver → sender (protocol 10), once the whole manifest is in: what
+    /// it fetches of it. The rest it has already, was not picked or is left
+    /// out by its filter. Only for showing how far the copy is.
+    Wanted {
+        /// Files it asks for.
+        files: u64,
+        /// Bytes of them (without the start of a file it continues).
+        bytes: u64,
+    },
 }
 
 impl Msg {
@@ -811,6 +823,10 @@ mod tests {
                 offset: 1 << 40,
             },
             Msg::Hashing { req: 4 },
+            Msg::Wanted {
+                files: 12,
+                bytes: 1 << 40,
+            },
             Msg::HashFile { req: 3, file: 7 },
             Msg::FileHash {
                 req: 3,

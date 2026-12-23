@@ -262,7 +262,8 @@ message Outbound {
   string fingerprint = 6;
   // Where it connected from.
   string address = 7;
-  // What the scan found so far, and what was sent.
+  // What the receiving PC fetches (`wanted_known`), or what the scan found
+  // so far until it says so; and what was sent.
   uint64 files_total = 8;
   uint64 bytes_total = 9;
   uint64 files_sent = 10;
@@ -274,6 +275,10 @@ message Outbound {
   // The other PC is done with it (finished, stopped or gone); the agent
   // keeps the last ones listed for a while.
   bool ended = 14;
+  // The totals are what the receiving PC fetches: without files it has
+  // already, did not pick or filters out (both need protocol 10). Otherwise
+  // they are all that is in the folder.
+  bool wanted_known = 15;
 }
 
 message OutboundList {

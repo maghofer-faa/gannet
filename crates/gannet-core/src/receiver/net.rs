@@ -789,6 +789,8 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         let mut window_bytes = progress.bytes_done.load(Ordering::Relaxed);
         // An event read while gathering a commit group, handled next.
         let mut held: Option<Event> = None;
+        // Files and bytes of the manifest that are fetched, for the sender.
+        let mut wanted = (0u64, 0u64);
 
         while workers > 0 || listing.load(Ordering::Relaxed) {
             if auto && window_start.elapsed() >= cfg.tune_window {
@@ -984,6 +986,8 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                     }
                     let total: u64 = entries.iter().map(|e| e.size).sum();
                     let pending: u64 = work.iter().map(|w| w.entry.size - w.resume_at).sum();
+                    wanted.0 += work.len() as u64;
+                    wanted.1 += pending;
                     Progress::add(&progress.files_total, entries.len() as u64);
                     Progress::add(&progress.bytes_total, total);
                     Progress::add(&progress.files_done, skipped + kept);
@@ -1023,6 +1027,10 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                 Event::ManifestEnd { mut conn, skipped } => {
                     report.sender_skipped = skipped;
                     listing.store(false, Ordering::Relaxed);
+                    if conn.version >= proto::WANTED_VERSION {
+                        let (files, bytes) = wanted;
+                        let _ = conn.send(&Msg::Wanted { files, bytes });
+                    }
                     if workers < tuner.streams() && !progress.is_cancelled() {
                         start(*conn, &mut workers);
                         tuner.set_actual(pool.running.load(Ordering::Relaxed));
