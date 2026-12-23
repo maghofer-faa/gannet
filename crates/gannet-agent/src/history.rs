@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use gannet_api::v1::{FailedFile, JobState, JobStatus, RenamedFile};
 use serde::{Deserialize, Serialize};
 
+use crate::check::{CheckNote, CheckSpec, RESULTS_SUFFIX};
 use crate::report::{FileNote, RenamedNote};
 
 /// Suffix of the file written when a run starts.
@@ -39,6 +40,9 @@ pub struct JobStart {
     /// Start the run again when the agent next starts, if it is interrupted.
     #[serde(default = "yes")]
     pub auto_resume: bool,
+    /// The run is a check of files, not a copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckSpec>,
 }
 
 fn yes() -> bool {
@@ -97,6 +101,7 @@ struct StoredReport {
     compared_by_hash: u64,
     moved: Option<u64>,
     not_moved: Vec<FileNote>,
+    check: Option<CheckNote>,
 }
 
 /// One job from an earlier run.
@@ -119,7 +124,7 @@ impl PastJob {
     /// The request of the last run, to run the copy again (Resume,
     /// Resolve); `None` for runs of agents that did not record it.
     pub fn request(&self) -> Option<gannet_api::v1::SubmitJobRequest> {
-        let start = self.start.as_ref()?;
+        let start = self.start.as_ref().filter(|s| s.check.is_none())?;
         let bytes = (0..start.request.len())
             .step_by(2)
             .map(|i| u8::from_str_radix(start.request.get(i..i + 2)?, 16).ok())
@@ -158,7 +163,15 @@ pub fn load(jobs_dir: &Path, keep: usize) -> Vec<PastJob> {
         .collect();
     jobs.sort_by_key(|j| (j.status.started_unix, j.key.clone()));
     let skip = jobs.len().saturating_sub(keep);
-    jobs.drain(..skip);
+    for old in jobs.drain(..skip) {
+        // Each check has files of its own; a copy's are one set, however
+        // often it runs, and let it resume.
+        if old.status.check.is_some() {
+            for suffix in [RESULTS_SUFFIX, REPORT_SUFFIX, JOB_SUFFIX] {
+                let _ = std::fs::remove_file(jobs_dir.join(format!("{}{suffix}", old.key)));
+            }
+        }
+    }
     jobs
 }
 
@@ -188,7 +201,20 @@ fn past_job(jobs_dir: &Path, key: String) -> Option<PastJob> {
                 source: start.source(),
                 dest: start.dest,
                 started_unix: start.started_unix,
-                error: "the agent stopped during this copy; run it again to resume".into(),
+                error: match start.check {
+                    None => "the agent stopped during this copy; run it again to resume",
+                    Some(_) => "the agent stopped during this check; check again from the start",
+                }
+                .into(),
+                check: start.check.map(|c| {
+                    let (manifest, folder) = (c.manifest, c.folder);
+                    CheckNote {
+                        manifest,
+                        folder,
+                        ..Default::default()
+                    }
+                    .into()
+                }),
                 ..Default::default()
             },
             report: None,
@@ -259,6 +285,7 @@ fn status_from_report(r: StoredReport, path: &Path) -> JobStatus {
         moved: r.moved.unwrap_or(0),
         not_moved: notes(r.not_moved),
         started_unix: r.started_unix,
+        check: r.check.map(Into::into),
         ..Default::default()
     }
 }
@@ -276,6 +303,7 @@ mod tests {
             started_unix: at,
             request: String::new(),
             auto_resume: true,
+            check: None,
         }
     }
 

@@ -152,6 +152,9 @@ pub struct JobReport {
     /// A move: originals left in place, and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_moved: Vec<FileNote>,
+    /// A check of files: what came out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<crate::check::CheckNote>,
 }
 
 /// An existing destination file moved aside.

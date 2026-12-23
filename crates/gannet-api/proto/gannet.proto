@@ -33,6 +33,15 @@ service Agent {
   // Sends progress, then `saved` as the last message; closing the stream
   // stops it, and nothing is written.
   rpc SaveChecksums(SaveChecksumsRequest) returns (stream SaveChecksumsUpdate);
+  // Read a checksum list and say what a check with it would be. An error if
+  // it is none.
+  rpc PlanCheck(PlanCheckRequest) returns (CheckPlan);
+  // Check the files of a folder against a checksum list, as a job: each
+  // file the list names is read from the disk and hashed; nothing is ever
+  // changed. The job's `check` says what came out, ListJobFiles for each
+  // file. It can be cancelled but not paused; ResumeJob does it again from
+  // the start.
+  rpc CheckFiles(CheckFilesRequest) returns (JobRef);
   // Decide conflicts an ended job listed (policy ASK) and run the same copy
   // again with those decisions. Returns the new job.
   rpc ResolveConflicts(ResolveConflictsRequest) returns (JobRef);
@@ -870,6 +879,55 @@ message JobStatus {
   uint64 bytes_read_back = 37;
   // Empty folders of the source that are at the destination now.
   uint64 empty_folders = 38;
+  // Set for a check of files (CheckFiles) and not for copies: what came out
+  // so far, or in all once it is done. `source` is the list, `dest` the
+  // folder; `failed` names the first files with a problem.
+  CheckResult check = 39;
+}
+
+// Only if `changed`, `missing`, `unreadable` and `not_checked` are all 0
+// and the job is done, the files are what the list says.
+message CheckResult {
+  // The checksum list, and the folder its files are looked for in.
+  string manifest = 1;
+  string folder = 2;
+  // The kind of checksum: "XXH128"; "MD5 or XXH128" if the list does not
+  // tell which.
+  string checksum = 3;
+  uint64 ok = 4;
+  // With another checksum than in the list.
+  uint64 changed = 5;
+  uint64 missing = 6;
+  uint64 unreadable = 7;
+  // In the list in a way that can't be checked: an unknown kind of
+  // checksum, a path that leads out of the folder, a broken line.
+  uint64 not_checked = 8;
+  // Files in the folder that are not in the list (they say nothing against
+  // the others); with `unlisted_more`, not all of them were counted.
+  uint64 unlisted = 9;
+  bool unlisted_more = 10;
+}
+
+message PlanCheckRequest {
+  // The checksum list, a full path on the agent's machine.
+  string manifest = 1;
+}
+
+message CheckPlan {
+  // Where its files are looked for if no other folder is given.
+  string folder = 1;
+  // Files in the list, and the kind of checksum.
+  uint64 files = 2;
+  string checksum = 3;
+  // Lines that can't be used.
+  uint64 unusable = 4;
+}
+
+message CheckFilesRequest {
+  // The checksum list, a full path on the agent's machine.
+  string manifest = 1;
+  // The folder with the files; empty: the one of CheckPlan.
+  string folder = 2;
 }
 
 message LogLine {
@@ -887,7 +945,8 @@ message JobFilesRequest {
   // it is through with (the latest first), then the waiting ones, then those
   // that were there before. (Small files arrive faster than they are put in
   // place: most of those in between come after the ones it is through with.)
-  // Otherwise they are in the source's order.
+  // Otherwise they are in the source's order. In a check, those with a
+  // problem come first, then those that are not in the list.
   uint32 offset = 2;
   uint32 limit = 3;
   // Only files that failed, changed, wait for a decision or were kept.
@@ -898,14 +957,16 @@ message JobFile {
   string path = 1;
   uint64 size = 2;
   // "pending", "copying", "verified", "done", "failed", "changed",
-  // "conflict", "kept".
+  // "conflict", "kept". In a check of files: "pending", "checking", "ok",
+  // "different", "missing", "unreadable", "unchecked", "unlisted".
   string state = 3;
   // Why, for failed, changed and kept files.
   string note = 4;
   // The sender's XXH3-128 hash of the file as lowercase hex, once all of it
-  // arrived; empty before. A "done" file's copy matched it.
+  // arrived; empty before. A "done" file's copy matched it. In a check: the
+  // hash the file has now.
   string hash = 5;
-  // A "copying" file: how many bytes of it arrived, or, with `reading_back`,
+  // A "copying" (or "checking") file: how many bytes of it arrived, or, with `reading_back`,
   // were read back from the target. Missing for other files, and from an
   // agent that does not say.
   optional uint64 bytes = 6;
