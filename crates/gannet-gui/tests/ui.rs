@@ -2005,18 +2005,20 @@ async fn the_window_is_dark_in_the_accent_chosen(cx: &mut TestAppContext) {
     let button = |cx: &mut TestAppContext| {
         cx.read(|cx| gpui_kit::component::Theme::global(cx).button_primary)
     };
-    let blue = button(cx);
+    let ice = button(cx);
     click(cx, handle, "settings-accent-violet");
     cx.read(|cx| {
         use gannet_gui::{palette::Accent, prefs};
         assert_eq!(prefs::current(cx).accent, Accent::Violet);
         let theme = gpui_kit::component::Theme::global(cx);
-        assert_ne!(theme.button_primary, blue);
+        assert_ne!(theme.button_primary, ice);
         assert_eq!(theme.table_active, theme.button_primary);
         assert!(theme.is_dark());
     });
     click(cx, handle, "settings-accent-blue");
-    assert_eq!(button(cx), blue);
+    assert_ne!(button(cx), ice);
+    click(cx, handle, "settings-accent-ice");
+    assert_eq!(button(cx), ice);
 }
 
 #[gpui_kit::test]

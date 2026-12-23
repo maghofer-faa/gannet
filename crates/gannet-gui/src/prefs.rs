@@ -304,6 +304,19 @@ mod tests {
     }
 
     #[test]
+    fn the_accent_chosen_is_kept_and_ice_is_the_default() {
+        use crate::palette::Accent;
+        assert_eq!(Prefs::parse("accent = teal\n").accent, Accent::Teal);
+        assert_eq!(Prefs::parse("maximized = true\n").accent, Accent::Ice);
+        let blue = Prefs {
+            accent: Accent::Blue,
+            ..Prefs::default()
+        };
+        assert_eq!(blue.text(), "accent = blue\n");
+        assert_eq!(Prefs::parse(&blue.text()), blue);
+    }
+
+    #[test]
     fn a_window_comes_back_only_onto_a_screen() {
         let screen = Bounds::new(point(px(0.), px(0.)), size(px(1920.), px(1080.)));
         let mut prefs = Prefs {
