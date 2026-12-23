@@ -114,9 +114,9 @@ save everything; a refused value shows its reason under its field, and a
 change that needs a restart says so, with the `gannet-agent service stop` /
 `start` commands when the agent is a service.
 
-While it is open, the window looks for a new version once a day: one request to
-`api.github.com` for the newest release, with nothing in it but the name
-"gannet". GitHub sees the address it comes from, as with any request. A newer
+The window looks for a new version a few seconds after it opens, and once a day
+while it stays open: one request to `api.github.com` for the newest release, with
+nothing in it but the name "gannet". GitHub sees the address it comes from, as with any request. A newer
 version shows as a line below the title bar with a link to its page; closed, it
 stays away until there is another one. A failed look says nothing and is
 repeated half an hour later. **Settings** has the switch, and **Check now**, which also says
