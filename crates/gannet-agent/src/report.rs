@@ -232,6 +232,7 @@ mod tests {
             log: vec![],
             moved: None,
             not_moved: vec![],
+            check: None,
         };
         write(&path, &r).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

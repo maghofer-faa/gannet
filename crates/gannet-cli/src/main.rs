@@ -25,6 +25,7 @@ use gannet_api::v1::{
     ListPairingsRequest, ListTrustedRequest, PairTarget, Pairing, PairingAnswer, PairingList,
     PairingState, PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, TrustedList,
 };
+use gannet_api::v1::{CheckFilesRequest, CheckResult, JobFile, JobFilesRequest};
 use gannet_api::v1::{ChecksumFormat, SaveChecksumsRequest, SaveChecksumsUpdate, SavedChecksums};
 use gannet_cli::CopyArgs;
 use tokio_stream::StreamExt;
@@ -136,6 +137,21 @@ enum Cmd {
         #[arg(long, value_name = "FILE")]
         out: Option<PathBuf>,
     },
+    /// Check files against a checksum list: one saved by gannet, or made by
+    /// xxhsum, md5sum, sha1sum, sha256sum and the like. Each file is read
+    /// from the disk; nothing is changed. Exit code 0: every file in the list
+    /// is there and has the checksum it says. 1: not so. 2: the check did not
+    /// get to its end.
+    Check {
+        /// The checksum list.
+        manifest: PathBuf,
+        /// Where the files are (default: the folder the list is in).
+        #[arg(long, value_name = "FOLDER")]
+        dir: Option<PathBuf>,
+        /// Print the job ID and return instead of following the check.
+        #[arg(long)]
+        detach: bool,
+    },
     /// Stop a job; unfinished files are fetched by the next run.
     Cancel {
         /// Job ID.
@@ -147,7 +163,7 @@ enum Cmd {
         id: u64,
     },
     /// Run a paused, cancelled, failed or interrupted job again; only what
-    /// is not verified yet is copied.
+    /// is not verified yet is copied. A check starts over.
     Resume {
         /// Job ID.
         id: u64,
@@ -221,6 +237,13 @@ fn format_listing(dir: &PeerDir) -> String {
 }
 
 fn progress_line(s: &JobStatus) -> String {
+    if let Some(check) = s
+        .check
+        .as_ref()
+        .filter(|_| s.state == JobState::Done as i32)
+    {
+        return check_counts(check);
+    }
     let secs = (s.elapsed_ms as f64 / 1000.0).max(0.001);
     format!(
         "{}/{} files  {} / {}  {}/s  {} streams",
@@ -244,6 +267,114 @@ fn state_name(s: &JobStatus) -> &'static str {
         JobState::Paused => "paused",
         JobState::Unspecified => "unknown",
     }
+}
+
+/// "3 OK, 1 changed".
+fn check_counts(c: &CheckResult) -> String {
+    let mut text = format!("{} OK", thousands(c.ok));
+    for (n, what) in [
+        (c.changed, "changed"),
+        (c.missing, "missing"),
+        (c.unreadable, "unreadable"),
+        (c.not_checked, "not checked"),
+    ] {
+        if n > 0 {
+            text += &format!(", {} {what}", thousands(n));
+        }
+    }
+    text
+}
+
+/// Whether every file in the list is what it says.
+fn all_good(c: &CheckResult) -> bool {
+    c.changed + c.missing + c.unreadable + c.not_checked == 0 && c.ok > 0
+}
+
+/// A file a check found something wrong with.
+fn problem_line(f: &JobFile) -> String {
+    let what = match f.state.as_str() {
+        "different" => "CHANGED",
+        "missing" => "MISSING",
+        "unreadable" => "UNREADABLE",
+        _ => "NOT CHECKED",
+    };
+    format!("{what} {}: {}", f.path, f.note)
+}
+
+/// Print how check `s`, which has ended, went; returns the exit code.
+async fn report_check(
+    client: &mut AgentClient<Channel>,
+    s: &JobStatus,
+    check: &CheckResult,
+) -> anyhow::Result<ExitCode> {
+    let secs = s.elapsed_ms as f64 / 1000.0;
+    if s.state != JobState::Done as i32 {
+        let why = match state_name(s) {
+            "failed" => format!("check failed: {}", s.error),
+            state => format!("check {state} after {secs:.1} s, with no result"),
+        };
+        println!("{why}\nstart over with: gannet resume {}", s.id);
+        return Ok(ExitCode::from(2));
+    }
+    let mut offset = 0;
+    loop {
+        let request = JobFilesRequest {
+            job: s.id,
+            offset,
+            limit: 5000,
+            problems_only: true,
+        };
+        let page = client.list_job_files(request).await?.into_inner();
+        for f in &page.files {
+            println!("{}", problem_line(f));
+        }
+        offset += u32::try_from(page.files.len()).unwrap_or(u32::MAX);
+        if page.files.is_empty() || offset >= page.total {
+            break;
+        }
+    }
+    println!(
+        "checked in {secs:.1} s ({}): {}",
+        check.checksum,
+        check_counts(check)
+    );
+    if check.unlisted > 0 {
+        println!(
+            "note: files in the folder that are not in the list: {}{}",
+            if check.unlisted_more {
+                "more than "
+            } else {
+                ""
+            },
+            thousands(check.unlisted)
+        );
+    }
+    Ok(ExitCode::from(u8::from(!all_good(check))))
+}
+
+/// Start a check of the files in `dir` against `manifest`.
+async fn check(
+    client: &mut AgentClient<Channel>,
+    manifest: PathBuf,
+    dir: Option<PathBuf>,
+    detach: bool,
+) -> anyhow::Result<ExitCode> {
+    // The agent has another working directory.
+    let full = |path: PathBuf| {
+        std::path::absolute(&path)
+            .map(|p| p.display().to_string())
+            .with_context(|| format!("cannot tell where {} is", path.display()))
+    };
+    let request = CheckFilesRequest {
+        manifest: full(manifest)?,
+        folder: dir.map(full).transpose()?.unwrap_or_default(),
+    };
+    let id = client.check_files(request).await?.into_inner().id;
+    if detach {
+        println!("{id}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    watch(client, id).await
 }
 
 /// Print the final report; returns the process exit code.
@@ -434,7 +565,7 @@ async fn watch(client: &mut AgentClient<Channel>, id: u64) -> anyhow::Result<Exi
             }
         };
         if s.state == JobState::Queued as i32 && !said_queued {
-            eprintln!("queued: waits for the copy to the same disk that runs now");
+            eprintln!("queued: waits for the job on the same disk that runs now");
             said_queued = true;
         }
         let known = s.files_total > 0 || s.bytes_done > 0 || s.elapsed_ms >= 1000;
@@ -453,6 +584,9 @@ async fn watch(client: &mut AgentClient<Channel>, id: u64) -> anyhow::Result<Exi
         // The stream ended without a final state: the agent went away.
         eprintln!("gannet: {}", lost_agent(id, None));
         return Ok(ExitCode::from(2));
+    }
+    if let Some(check) = &last.check {
+        return report_check(client, &last, check).await;
     }
     Ok(report(&last))
 }
@@ -1370,6 +1504,11 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Checksums { id, format, out } => checksums(&mut client, id, format, out).await,
+        Cmd::Check {
+            manifest,
+            dir,
+            detach,
+        } => check(&mut client, manifest, dir, detach).await,
         Cmd::Cancel { id } => {
             client.cancel_job(JobRef { id }).await?;
             println!("cancel requested for job {id}");
@@ -1407,6 +1546,29 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use gannet_api::copy::ConflictPolicy;
+
+    #[test]
+    fn a_check_is_only_good_if_nothing_is_wrong() {
+        let mut c = CheckResult {
+            ok: 1200,
+            unlisted: 3,
+            ..Default::default()
+        };
+        assert!(all_good(&c));
+        assert_eq!(check_counts(&c), "1,200 OK");
+        c.not_checked = 1;
+        assert!(!all_good(&c));
+        (c.changed, c.missing) = (2, 1);
+        let text = "1,200 OK, 2 changed, 1 missing, 1 not checked";
+        assert_eq!(check_counts(&c), text);
+        let s = JobStatus {
+            state: JobState::Done as i32,
+            check: Some(c),
+            ..Default::default()
+        };
+        assert_eq!(progress_line(&s), text);
+        assert!(!all_good(&CheckResult::default()), "nothing was checked");
+    }
 
     #[test]
     fn saved_checksums_say_what_is_missing() {

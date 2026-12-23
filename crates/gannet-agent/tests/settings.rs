@@ -327,6 +327,7 @@ async fn jobs_and_reports_are_listed_after_a_restart() {
         // Like an older agent's file: nothing to resume from.
         request: String::new(),
         auto_resume: true,
+        check: None,
     };
     start
         .save(&jobs_dir.join(format!("abc{}", gannet_agent::history::JOB_SUFFIX)))
