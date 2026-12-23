@@ -9,7 +9,7 @@ use gannet_sys::aligned::{ALIGN, AlignedBuf};
 use gannet_sys::direct::{DirectFile, VolumeFlush};
 
 use super::several::{self, Ahead, Gaps, SeveralWrites};
-use crate::hash::{Digest, Hasher};
+use crate::hash::{Digest, Hasher, read_from_disk};
 use crate::scan::join_rel;
 
 /// Creates `.partial` files. Shared by all worker threads.
@@ -290,19 +290,15 @@ impl PartialSink for DirectSink {
     }
 
     fn read_back(&self, rel: &str, read: &mut dyn FnMut(u64)) -> io::Result<(u64, Digest)> {
-        let file = DirectFile::open_read(&join_rel(&self.root, rel))?;
-        let mut buf = AlignedBuf::new(self.block);
         let mut h = Hasher::default();
-        let mut len = 0u64;
-        loop {
-            let n = file.read_at(&mut buf, len)?;
-            h.update(buf.as_slice());
-            len += n as u64;
-            read(len);
-            if n < buf.capacity() {
-                return Ok((len, h.finish()));
-            }
-        }
+        let mut so_far = 0u64;
+        let len = read_from_disk(&join_rel(&self.root, rel), self.block, |block| {
+            h.update(block);
+            so_far += block.len() as u64;
+            read(so_far);
+            Ok(())
+        })?;
+        Ok((len, h.finish()))
     }
 }
 

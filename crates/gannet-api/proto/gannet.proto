@@ -26,6 +26,13 @@ service Agent {
   rpc ResumeJob(JobRef) returns (JobRef);
   // A job's files and their state, from its journal (a page at a time).
   rpc ListJobFiles(JobFilesRequest) returns (JobFiles);
+  // Where SaveChecksums would write a job's checksum list.
+  rpc PlanChecksums(PlanChecksumsRequest) returns (ChecksumsPlan);
+  // Write a checksum list of what a finished job copied, from the hashes the
+  // copy was verified with. Files it found there already are read for it.
+  // Sends progress, then `saved` as the last message; closing the stream
+  // stops it, and nothing is written.
+  rpc SaveChecksums(SaveChecksumsRequest) returns (stream SaveChecksumsUpdate);
   // Decide conflicts an ended job listed (policy ASK) and run the same copy
   // again with those decisions. Returns the new job.
   rpc ResolveConflicts(ResolveConflictsRequest) returns (JobRef);
@@ -931,3 +938,57 @@ message ListJobsResponse {
 message CancelJobResponse {}
 
 message PauseJobResponse {}
+
+enum ChecksumFormat {
+  // The agent's default: XXH128.
+  CHECKSUM_FORMAT_UNSPECIFIED = 0;
+  // A text file with a line for each file, as xxh128sum writes and checks it.
+  CHECKSUM_FORMAT_XXH128 = 1;
+}
+
+message PlanChecksumsRequest {
+  uint64 job = 1;
+  ChecksumFormat format = 2;
+  // The folder to write to; empty: the job's target folder.
+  string folder = 3;
+}
+
+message ChecksumsPlan {
+  // The file, with a name that is free now.
+  string path = 1;
+  // The folder the paths in it start from.
+  string base = 2;
+}
+
+message SaveChecksumsRequest {
+  uint64 job = 1;
+  ChecksumFormat format = 2;
+  // The file to write, a full path; empty: where PlanChecksums says. A file
+  // that exists is never replaced.
+  string path = 3;
+}
+
+message SaveChecksumsUpdate {
+  // Files looked at so far, of all the job knows.
+  uint64 files_done = 1;
+  uint64 files_total = 2;
+  // Bytes read so far of the files that have no hash yet.
+  uint64 bytes_read = 3;
+  uint64 bytes_to_read = 4;
+  // The last message: what was written.
+  SavedChecksums saved = 5;
+}
+
+message SavedChecksums {
+  string path = 1;
+  // The folder the paths in it start from.
+  string base = 2;
+  // Files in the list.
+  uint64 files = 3;
+  // Those of them that were read for it: they were there before the copy.
+  uint64 files_read = 4;
+  // Files of the job that are not in the list.
+  uint64 left_out = 5;
+  // The first 1000 of them, and why.
+  repeated FailedFile left_out_files = 6;
+}

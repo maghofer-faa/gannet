@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod auth;
+pub mod checksums;
 pub mod conflict;
 pub mod destfs;
 pub mod error;

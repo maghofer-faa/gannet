@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use anyhow::Context;
 use clap::{Parser, Subcommand};
 use gannet_api::Endpoint;
-use gannet_api::text::human_bytes;
+use gannet_api::text::{human_bytes, thousands};
 use gannet_api::tonic::transport::Channel;
 use gannet_api::v1::agent_client::AgentClient;
 use gannet_api::v1::{
@@ -25,6 +25,7 @@ use gannet_api::v1::{
     ListPairingsRequest, ListTrustedRequest, PairTarget, Pairing, PairingAnswer, PairingList,
     PairingState, PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, TrustedList,
 };
+use gannet_api::v1::{ChecksumFormat, SaveChecksumsRequest, SaveChecksumsUpdate, SavedChecksums};
 use gannet_cli::CopyArgs;
 use tokio_stream::StreamExt;
 
@@ -120,6 +121,21 @@ enum Cmd {
         /// Job ID.
         id: u64,
     },
+    /// Save a checksum list of what a finished job copied, to check the files
+    /// with later (also with xxhsum). The hashes are those the copy was
+    /// verified with; only files that were there before are read. Exit code
+    /// 1: some files of the job are not in the list, each named.
+    Checksums {
+        /// Job ID.
+        id: u64,
+        /// The kind of list.
+        #[arg(long, value_enum, default_value_t = ListFormat::Xxh128)]
+        format: ListFormat,
+        /// The file to write (default: one named after the copy, in its
+        /// target folder). A file that exists is never replaced.
+        #[arg(long, value_name = "FILE")]
+        out: Option<PathBuf>,
+    },
     /// Stop a job; unfinished files are fetched by the next run.
     Cancel {
         /// Job ID.
@@ -168,6 +184,21 @@ enum Cmd {
         /// The agent's program file. One that runs from elsewhere is ignored.
         agent: PathBuf,
     },
+}
+
+/// The kinds of checksum list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+enum ListFormat {
+    /// A plain text list that xxhsum reads.
+    Xxh128,
+}
+
+impl From<ListFormat> for ChecksumFormat {
+    fn from(f: ListFormat) -> Self {
+        match f {
+            ListFormat::Xxh128 => Self::Xxh128,
+        }
+    }
 }
 
 /// A folder listing: folders with `/`, files with their size.
@@ -424,6 +455,91 @@ async fn watch(client: &mut AgentClient<Channel>, id: u64) -> anyhow::Result<Exi
         return Ok(ExitCode::from(2));
     }
     Ok(report(&last))
+}
+
+/// Save the checksums of job `id`.
+async fn checksums(
+    client: &mut AgentClient<Channel>,
+    id: u64,
+    format: ListFormat,
+    out: Option<PathBuf>,
+) -> anyhow::Result<ExitCode> {
+    let path = match out {
+        // The agent has another working directory.
+        Some(out) => std::path::absolute(&out)
+            .with_context(|| format!("cannot tell where {} is", out.display()))?
+            .display()
+            .to_string(),
+        None => String::new(),
+    };
+    let request = SaveChecksumsRequest {
+        job: id,
+        format: ChecksumFormat::from(format).into(),
+        path,
+    };
+    let mut stream = client.save_checksums(request).await?.into_inner();
+    let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
+    let mut drew = false;
+    let saved = loop {
+        let u = stream.next().await;
+        if drew && !matches!(&u, Some(Ok(u)) if u.saved.is_none()) {
+            eprintln!();
+        }
+        let u = u.context("the agent stopped before the list was written")??;
+        if let Some(saved) = u.saved {
+            break saved;
+        }
+        if tty {
+            eprint!("\r{:<70}", saving_line(&u));
+            let _ = std::io::stderr().flush();
+            drew = true;
+        }
+    };
+    let (out, err) = format_saved(&saved);
+    print!("{out}");
+    eprint!("{err}");
+    Ok(ExitCode::from(u8::from(saved.left_out > 0)))
+}
+
+fn saving_line(u: &SaveChecksumsUpdate) -> String {
+    if u.bytes_to_read > 0 {
+        format!(
+            "reading files that were there before: {} of {}",
+            human_bytes(u.bytes_read),
+            human_bytes(u.bytes_to_read)
+        )
+    } else {
+        format!(
+            "looking at files: {} of {}",
+            thousands(u.files_done),
+            thousands(u.files_total)
+        )
+    }
+}
+
+/// What was saved, and what is not in the list.
+fn format_saved(s: &SavedChecksums) -> (String, String) {
+    let files = |n: u64| format!("{} file{}", thousands(n), if n == 1 { "" } else { "s" });
+    let mut out = format!("{}: {}", s.path, files(s.files));
+    if s.files_read > 0 {
+        out += &format!(
+            ", {} of them read now, as they were there before the copy",
+            thousands(s.files_read)
+        );
+    }
+    out += &format!("\npaths in it start from {}\n", s.base);
+    let mut err = String::new();
+    if s.left_out > 0 {
+        err += &format!("not in the list: {}\n", files(s.left_out));
+        for f in &s.left_out_files {
+            err += &format!("  {}: {}\n", f.path, f.reason);
+        }
+        let more = s.left_out - (s.left_out_files.len() as u64).min(s.left_out);
+        if more > 0 {
+            err += &format!("  and {} more\n", thousands(more));
+        }
+    }
+    (out, err)
 }
 
 /// What to tell the user when the agent stops answering while a job is
@@ -1253,6 +1369,7 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("{}", r.json.trim_end());
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Checksums { id, format, out } => checksums(&mut client, id, format, out).await,
         Cmd::Cancel { id } => {
             client.cancel_job(JobRef { id }).await?;
             println!("cancel requested for job {id}");
@@ -1290,6 +1407,34 @@ async fn main() -> ExitCode {
 mod tests {
     use super::*;
     use gannet_api::copy::ConflictPolicy;
+
+    #[test]
+    fn saved_checksums_say_what_is_missing() {
+        let mut s = SavedChecksums {
+            path: "/a/Reel.xxh128".into(),
+            base: "/a".into(),
+            files: 1200,
+            ..Default::default()
+        };
+        let (out, err) = format_saved(&s);
+        assert_eq!(
+            out,
+            "/a/Reel.xxh128: 1,200 files\npaths in it start from /a\n"
+        );
+        assert_eq!(err, "");
+        s.files_read = 3;
+        s.left_out = 2;
+        s.left_out_files = vec![gannet_api::v1::FailedFile {
+            path: "x.mov".into(),
+            reason: "has changed since the transfer".into(),
+        }];
+        let (out, err) = format_saved(&s);
+        assert!(out.contains("3 of them read now"), "{out}");
+        assert_eq!(
+            err,
+            "not in the list: 2 files\n  x.mov: has changed since the transfer\n  and 1 more\n"
+        );
+    }
 
     #[test]
     fn a_dropped_agent_reads_as_a_plain_message() {
