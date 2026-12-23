@@ -463,6 +463,8 @@ impl Agent for FakeAgent {
             bytes: 6_000,
             included,
             included_bytes: included * 1_000,
+            empty_folders: 0,
+            included_empty_folders: 0,
             extensions: vec![
                 ExtensionCount {
                     extension: "dpx".into(),

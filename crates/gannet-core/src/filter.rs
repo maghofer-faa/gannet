@@ -177,6 +177,28 @@ impl Filter {
         self.left_out(&e.rel_path, e.size, e.mtime).is_none()
     }
 
+    /// Whether the empty folder at `path` is copied: not if it is unticked,
+    /// or if the patterns would leave out whatever was in it. So `proxy/**`
+    /// covers an empty `proxy` too, while one that names files (`*.txt`)
+    /// excludes no folder and includes none. Frames, sizes and times are
+    /// about files only.
+    pub fn keeps_empty_dir(&self, path: &str) -> bool {
+        if !self.picks.ticked(path) {
+            return false;
+        }
+        // The place of a file without a name in it.
+        let within = match path {
+            "" => String::new(),
+            _ => format!("{path}/"),
+        };
+        let inside = match within.split_once('/') {
+            Some((_, inside)) if self.several => inside,
+            _ => within.as_str(),
+        };
+        (self.include.is_empty() || self.include.iter().any(|g| g.matches(inside)))
+            && !self.exclude.iter().any(|g| g.matches(inside))
+    }
+
     /// Why the file at `path` (with `size` and `mtime`) is left out, or
     /// `None` when it is copied.
     pub fn left_out(&self, path: &str, size: u64, mtime: UnixNanos) -> Option<LeftOut> {
@@ -742,6 +764,43 @@ mod tests {
         p.set("b/c", false);
         assert!(!p.none_ticked() && p.ticked("b/x") && !p.ticked("b/c/x"));
         assert_eq!(p.to_string(), "only a.mov, b, without b/c");
+    }
+
+    #[test]
+    fn an_empty_folder_goes_by_ticks_and_the_patterns_that_cover_it() {
+        let keeps = |include: &[&str], exclude: &[&str], several, path: &str| {
+            Filter {
+                include: include.iter().map(|p| g(p)).collect(),
+                exclude: exclude.iter().map(|p| g(p)).collect(),
+                several,
+                ..Default::default()
+            }
+            .keeps_empty_dir(path)
+        };
+        assert!(keeps(&[], &[], false, "sound"));
+        // Patterns for files say nothing about it, unless only those are wanted.
+        assert!(keeps(&[], &["*.txt"], false, "old.txt"));
+        assert!(!keeps(&["*.dpx"], &[], false, "sound"));
+        assert!(!keeps(&[], &["*"], false, "sound"));
+        // Patterns for folders cover it.
+        for path in ["proxy", "proxy/a/b"] {
+            assert!(!keeps(&[], &["proxy/**"], false, path), "{path}");
+            assert!(keeps(&["proxy/**"], &[], false, path), "{path}");
+        }
+        assert!(keeps(&[], &["proxy/**"], false, "proxy2"));
+        // Of several sources, inside each.
+        assert!(!keeps(&[], &["proxy/**"], true, "reel1/proxy"));
+        assert!(keeps(&[], &["reel1/**"], true, "reel1"));
+        // Rules about files leave it alone; ticks do not.
+        let f = Filter {
+            min_size: Some(1),
+            newer_than: Some(1),
+            frames: Some(FrameRange { first: 1, last: 2 }),
+            picks: Picks::new([("a".to_owned(), false), ("a/b".to_owned(), true)]),
+            ..Default::default()
+        };
+        assert!(f.keeps_empty_dir("sound") && f.keeps_empty_dir("a/b"));
+        assert!(!f.keeps_empty_dir("a") && !f.keeps_empty_dir("a/c"));
     }
 
     #[test]

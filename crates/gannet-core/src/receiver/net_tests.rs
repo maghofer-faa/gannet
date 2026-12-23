@@ -403,6 +403,7 @@ fn failures_are_reported_and_never_committed() {
     let mut failed: Vec<_> = r.failed.iter().map(|(p, _)| p.as_str()).collect();
     failed.sort_unstable();
     assert_eq!(failed, ["f1", "f2"]);
+    assert!(r.empty_dirs_untold, "the sender speaks protocol 6");
     // A file that changed at the source is flagged for the user, not failed.
     assert_eq!(r.flagged.len(), 1, "{:?}", r.flagged);
     assert_eq!(r.flagged[0].0, "f0");
@@ -1695,7 +1696,8 @@ fn every_file_of_a_folder_is_listed_without_opening_a_job() {
     let cfg = BrowseConfig::default();
     let stop = AtomicBool::new(false);
     let mut all = Vec::new();
-    let skipped = browse::list_files(e.addr, &cfg, "src", None, &stop, |b| all.extend(b)).unwrap();
+    let skipped =
+        browse::list_files(e.addr, &cfg, "src", None, &stop, |b, _| all.extend(b)).unwrap();
     let mut paths: Vec<(String, u64)> = all.into_iter().map(|w| (w.path, w.size)).collect();
     paths.sort();
     assert_eq!(
@@ -1709,12 +1711,12 @@ fn every_file_of_a_folder_is_listed_without_opening_a_job() {
     assert_eq!(skipped, 0);
     // Inside a folder, paths are relative to it.
     let mut inner = Vec::new();
-    browse::list_files(e.addr, &cfg, "src", Some("reel1"), &stop, |b| {
+    browse::list_files(e.addr, &cfg, "src", Some("reel1"), &stop, |b, _| {
         inner.extend(b)
     })
     .unwrap();
     assert!(inner.iter().any(|w| w.path == "sub/f_0002.dpx"));
-    let err = browse::list_files(e.addr, &cfg, "nope", None, &stop, |_| {}).unwrap_err();
+    let err = browse::list_files(e.addr, &cfg, "nope", None, &stop, |_, _| {}).unwrap_err();
     assert!(err.to_string().contains("not exported"), "{err}");
     // A copy still works afterwards.
     let mut journal = MemJournal::default();
@@ -2011,4 +2013,60 @@ fn the_sender_counts_what_the_receiver_fetches() {
     // Nothing left to fetch.
     assert_eq!(run(&[]).verified, 0);
     assert_eq!(counts(&ended(3)), (0, 0, 0, 0));
+}
+
+/// Empty folders arrive with the files, are found again by the next run, and
+/// one that cannot be made is a failure of its own.
+#[test]
+fn empty_folders_are_copied() {
+    use crate::filter::{Filter, Glob};
+    let e = env(&[("reel1/f_0001.dpx", 10), ("notes/a.txt", 5)]);
+    for d in ["reel1/sound/raw", "later", "proxy/x"] {
+        fs::create_dir_all(join_rel(&e.src, d)).unwrap();
+    }
+    let run = |dst: &Path, exclude: &[&str]| {
+        let cfg = ReceiveConfig {
+            streams: 1,
+            filter: Filter {
+                exclude: exclude.iter().map(|g| Glob::new(g).unwrap()).collect(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        receive(
+            &e.remote(),
+            &mut MemJournal::default(),
+            &mut StdFs::new(dst),
+            &DirectSink::new(dst, 8192),
+            &cfg,
+        )
+        .unwrap()
+    };
+    let all = ["later", "proxy/x", "reel1/sound/raw"];
+    let r = run(&e.dst, &[]);
+    assert_eq!((r.verified, r.empty_dirs_untold), (2, false));
+    assert_eq!(r.empty_dirs, all);
+    assert_eq!(crate::scan::scan(&e.dst).unwrap().empty_dirs, all);
+
+    // Again: what is there stays, also one that is not empty any more.
+    fs::write(e.dst.join("later/new.txt"), b"x").unwrap();
+    let r = run(&e.dst, &[]);
+    assert_eq!((r.identical, r.empty_dirs.len()), (2, 3));
+    assert!(e.dst.join("later/new.txt").exists());
+
+    // Neither what a pattern covers, nor a folder whose files it leaves out.
+    let some = e.dst.join("some");
+    let r = run(&some, &["*.txt", "proxy/**"]);
+    assert_eq!(r.empty_dirs, ["later", "reel1/sound/raw"]);
+    assert!(!some.join("proxy").exists() && !some.join("notes").exists());
+
+    // A file in the way.
+    let blocked = e.dst.join("blocked");
+    fs::create_dir_all(&blocked).unwrap();
+    fs::write(blocked.join("later"), b"a file").unwrap();
+    let r = run(&blocked, &[]);
+    assert_eq!((r.verified, r.empty_dirs.len()), (2, 2));
+    assert_eq!(r.failed.len(), 1, "{:?}", r.failed);
+    assert_eq!(r.failed[0].0, "later");
+    assert_eq!(fs::read(blocked.join("later")).unwrap(), b"a file");
 }

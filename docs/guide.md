@@ -37,8 +37,19 @@ one leaves the queue) and `gannet resume <id>` runs a paused, cancelled,
 failed or interrupted job again, copying only what is not verified yet.
 `gannet copy --move ...` moves instead: once the copy is done with nothing
 failed, each original whose copy was verified (and that has not changed
-since) is deleted, then the folders that left empty. Originals the job did
+since) is deleted, then the folders that left empty and the empty ones that
+are at the destination too. Originals the job did
 not copy, such as files skipped because they were already there, stay.
+
+Empty folders are copied as well, so a prepared folder structure arrives
+complete; the log and the report say how many. With filters, an empty folder is
+left out if it is unticked, if a pattern covers it (`--exclude 'proxy/**'`), or if
+there are include patterns and none does (`--include '*.dpx'` copies no empty
+folder). Frame range, size and date are about files only. A folder that has files
+but none that the filters keep is not created. Between two PCs, both need protocol
+10. With an older one, the files are copied without the empty folders: an older
+receiver counts them as left out by the sender, and a newer one says in its log
+that the sender could not tell about them.
 
 `gannet-gui` shows the same jobs in a window: a table with a row for each
 transfer, and below it the selected one with its speed so far, its files and

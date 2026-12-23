@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::hash::Digest;
 use crate::manifest::{FileId, FileMeta, ManifestEntry, UnixNanos};
-use crate::scan::{PathProblem, validate_rel_path};
+use crate::scan::{PathProblem, validate_rel_dir, validate_rel_path};
 
 /// Protocol version spoken by this build. Version 3 adds
 /// [`Msg::HashFile`] / [`Msg::FileHash`]; version 4 adds
@@ -42,11 +42,13 @@ use crate::scan::{PathProblem, validate_rel_path};
 /// version 8 adds drops ([`Msg::Offer`], [`Msg::DropClosed`]); version 9
 /// adds [`Msg::ListFiles`] (every file of a folder, for Files & Filters);
 /// version 10 adds [`Msg::Wanted`] (how much of the manifest the receiver
-/// fetches). Everything else is unchanged, so protocol 2 to 9 peers still
+/// fetches) and [`Msg::EmptyDirs`]. Everything else is unchanged, so protocol 2 to 9 peers still
 /// work except for those features.
 pub const PROTO_VERSION: u32 = 10;
 /// First protocol version whose receivers say how much they will fetch.
 pub const WANTED_VERSION: u32 = 10;
+/// First protocol version whose senders name the empty folders.
+pub const EMPTY_DIRS_VERSION: u32 = 10;
 /// First protocol version that lists every file of an export folder.
 pub const LIST_FILES_VERSION: u32 = 9;
 /// Most entries a [`Msg::FileList`] batch carries.
@@ -516,6 +518,14 @@ pub enum Msg {
         /// Bytes of them (without the start of a file it continues).
         bytes: u64,
     },
+    /// Sender → receiver (protocol 10), any number of times before the last
+    /// [`Msg::ManifestBatch`] or [`Msg::FileList`]: folders of the source
+    /// with nothing in them, which no file's path tells about. An older
+    /// receiver is told how many there are, among those `skipped`.
+    EmptyDirs {
+        /// `/`-separated paths, relative like those of the files.
+        paths: Vec<String>,
+    },
 }
 
 impl Msg {
@@ -736,6 +746,12 @@ fn validate_msg(msg: &Msg) -> Result<(), ProtoError> {
         Msg::ManifestBatch { entries, .. } | Msg::FileList { entries, .. } => {
             entries.iter().try_for_each(|e| check(&e.path))
         }
+        Msg::EmptyDirs { paths } => paths.iter().try_for_each(|p| {
+            validate_rel_dir(p).map_err(|problem| ProtoError::BadPath {
+                path: p.clone(),
+                problem,
+            })
+        }),
         Msg::OpenJob {
             sub_path: Some(p), ..
         }
@@ -826,6 +842,9 @@ mod tests {
             Msg::Wanted {
                 files: 12,
                 bytes: 1 << 40,
+            },
+            Msg::EmptyDirs {
+                paths: vec!["reel1/sound".into(), "old.partial".into()],
             },
             Msg::HashFile { req: 3, file: 7 },
             Msg::FileHash {

@@ -26,7 +26,7 @@ footage, long image sequences, very large single files.
   network in the clear. Use it on a network you trust, or inside a VPN.
 - **Not an exact clone of a disk.** File contents and modification times are
   always copied, creation times and basic attributes if you ask. Access control
-  lists, symbolic links and empty folders are not.
+  lists, symbolic links and the times of folders are not.
 - **Not finished.** This is an early version. Windows and Linux are tested; the
   macOS build is not.
 

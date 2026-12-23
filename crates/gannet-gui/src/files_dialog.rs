@@ -39,7 +39,7 @@ use jiff::civil::Weekday;
 use crate::agent_link::AgentLink;
 use crate::copy_form::{Field, FormValues, whole_day};
 use crate::files_tree::{OpenFolders, Place, Row, Rows};
-use crate::model::{files_text, human_bytes, thousands};
+use crate::model::{files_text, human_bytes, thousands, with_empty_folders};
 
 /// Typing waits this long before the counts are asked for again.
 const TYPING_PAUSE: Duration = Duration::from_millis(250);
@@ -914,8 +914,14 @@ impl FilesDialog {
                         let why = (!e.dir && ticked && !e.why.is_empty()).then(|| e.why.clone());
                         let facts = if !e.dir {
                             human_bytes(e.bytes)
+                        } else if e.files == 0 && e.empty_folders > 0 {
+                            with_empty_folders(String::new(), 0, e.empty_folders)
                         } else if e.included == e.files {
-                            format!("{} \u{b7} {}", files_text(e.files), human_bytes(e.bytes))
+                            format!(
+                                "{} \u{b7} {}",
+                                with_empty_folders(files_text(e.files), e.files, e.empty_folders),
+                                human_bytes(e.bytes)
+                            )
                         } else {
                             format!(
                                 "{} of {} \u{b7} {}",
@@ -929,7 +935,9 @@ impl FilesDialog {
                                 .w_full()
                                 .gap_2()
                                 .pl(indent)
-                                .when(e.included == 0, |this| this.text_color(muted))
+                                .when(e.included == 0 && e.included_empty_folders == 0, |this| {
+                                    this.text_color(muted)
+                                })
                                 .child(div().w(px(14.)).flex_none().when(e.dir, |this| {
                                     this.child(
                                         Icon::new(if item.is_expanded() {
@@ -1122,11 +1130,13 @@ impl FilesDialog {
         let Some(p) = &self.page else {
             return "Counting the files…".to_owned();
         };
+        let files =
+            |n: u64, empty: u64| with_empty_folders(format!("{} files", thousands(n)), n, empty);
         let mut text = format!(
-            "{} files \u{b7} {}  \u{2192}  {} files \u{b7} {} copied",
-            thousands(p.files),
+            "{} \u{b7} {}  \u{2192}  {} \u{b7} {} copied",
+            files(p.files, p.empty_folders),
             human_bytes(p.bytes),
-            thousands(p.included),
+            files(p.included, p.included_empty_folders),
             human_bytes(p.included_bytes)
         );
         if !p.complete {

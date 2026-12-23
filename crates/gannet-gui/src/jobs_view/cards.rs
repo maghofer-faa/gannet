@@ -1967,12 +1967,19 @@ impl JobsView {
                 "" => crate::model::files_text(page.included),
                 _ => format!("{}+ files", crate::model::thousands(page.included)),
             };
-            format!("{files} \u{b7} {}", human_bytes(page.included_bytes))
+            let what =
+                crate::model::with_empty_folders(files, page.included, page.included_empty_folders);
+            format!("{what} \u{b7} {}", human_bytes(page.included_bytes))
         } else {
             format!(
                 "{}{more} \u{2192} {} \u{b7} {}",
                 crate::model::thousands(page.files),
-                crate::model::files_text(page.included),
+                crate::model::with_empty_folders(
+                    crate::model::files_text(page.included),
+                    // With none of the files, "0 files" has to be said.
+                    page.files,
+                    page.included_empty_folders,
+                ),
                 human_bytes(page.included_bytes)
             )
         };

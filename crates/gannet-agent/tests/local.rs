@@ -630,3 +630,62 @@ async fn a_move_keeps_originals_it_did_not_copy() {
         "not copied by the move, so kept"
     );
 }
+
+/// Empty folders are copied and moved with the rest, told in the log, and a
+/// moved folder leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_folders_are_copied_and_moved() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let src = tmp.path().join("src");
+    let reel = src.join("reel1");
+    for d in ["reel1/later/a", "reel1/later/b", "bare"] {
+        std::fs::create_dir_all(src.join(d)).unwrap();
+    }
+    std::fs::write(reel.join("a.dpx"), vec![1u8; 3000]).unwrap();
+    let mut c = agent(tmp.path()).await;
+
+    let copy = tmp.path().join("copy");
+    for _ in 0..2 {
+        // The second time, all of it is there.
+        let s = run(&mut c, &reel, &copy).await;
+        assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+        assert_eq!((s.empty_folders, s.failed.len()), (2, 0), "{s:?}");
+        assert!(
+            s.log
+                .iter()
+                .any(|l| l.text == "Empty folders created or already there: 2"),
+            "{s:?}"
+        );
+        assert!(copy.join("reel1/later/b").is_dir());
+    }
+    assert!(reel.join("later/a").is_dir(), "a copy leaves the source");
+
+    // Several at once, one of them empty itself.
+    let dest = tmp.path().join("moved");
+    let id = c
+        .submit_job(SubmitJobRequest {
+            local_sources: [&reel, &src.join("bare")]
+                .map(|p| p.display().to_string())
+                .to_vec(),
+            dest: dest.display().to_string(),
+            r#move: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    let s = last_status(&mut c, id).await;
+    assert_eq!((s.moved, s.empty_folders), (1, 3), "{s:?}");
+    assert!(s.not_moved.is_empty(), "{s:?}");
+    for d in ["reel1/later/a", "reel1/later/b", "bare"] {
+        assert!(dest.join(d).is_dir(), "{d}");
+    }
+    assert_eq!(std::fs::read_dir(&src).unwrap().count(), 0);
+
+    // By itself.
+    std::fs::create_dir_all(src.join("bare")).unwrap();
+    let s = move_to(&mut c, &src.join("bare"), &tmp.path().join("one")).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert!(tmp.path().join("one/bare").is_dir() && !src.join("bare").exists());
+}
