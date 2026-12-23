@@ -334,8 +334,8 @@ impl Render for ChecksumsDialog {
             .when(!done, |this| {
                 this.child(div().text_color(cx.theme().muted_foreground).child(
                     "A text file with a checksum for each copied file. \
-                             With it, xxhsum can check later whether the files \
-                             are still the same.",
+                             With it, Check files\u{2026} here or xxhsum anywhere can \
+                             tell later whether the files are still the same.",
                 ))
             })
             .child(self.render_place(cx))

@@ -152,6 +152,9 @@ pub struct JobReport {
     /// A move: originals left in place, and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_moved: Vec<FileNote>,
+    /// A check of files: what came out.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<crate::check::CheckNote>,
 }
 
 /// An existing destination file moved aside.
@@ -229,6 +232,7 @@ mod tests {
             log: vec![],
             moved: None,
             not_moved: vec![],
+            check: None,
         };
         write(&path, &r).unwrap();
         let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();

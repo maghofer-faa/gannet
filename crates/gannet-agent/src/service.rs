@@ -25,11 +25,13 @@ use gannet_api::v1::{
     PairingState, PauseJobResponse, RenamedFile, ResolveConflictsRequest, SubmitJobRequest,
     TrustedDevice as ApiTrusted, TrustedList, UpdateSettingsResponse, Visibility,
 };
+use gannet_api::v1::{CheckFilesRequest, CheckPlan, PlanCheckRequest};
 use gannet_api::v1::{
     ChecksumFormat, ChecksumsPlan, PlanChecksumsRequest, SaveChecksumsRequest, SaveChecksumsUpdate,
     SavedChecksums,
 };
 use gannet_core::auth::LocalKey;
+use gannet_core::checksums::check::CheckError;
 use gannet_core::conflict::{Compare, ConflictPolicy};
 use gannet_core::destfs::StdFs;
 use gannet_core::filter::{Filter, FrameRange, Glob};
@@ -41,6 +43,7 @@ use gannet_core::sender::{Sender, StopListening};
 use gannet_core::sources::{Several, Source};
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::check::{self, CheckSpec, Checking, Manifest};
 use crate::checksums::{self, Copied, SaveError};
 use crate::discovery::{self, Announcement, Discovery};
 use crate::drops::{Drops, OfferState, SentState};
@@ -62,6 +65,9 @@ const ALLOWED_USERS_NOTE: &str = "Exports and the listen address apply at once; 
 pub const DEFAULT_LISTEN: &str = "0.0.0.0:7700";
 /// Files left out of a checksum list that are named to the client.
 const LEFT_OUT_TOLD: usize = 1000;
+
+/// Files with a problem that a check's status names; ListJobFiles has all.
+const CHECK_FAILED_TOLD: usize = 1000;
 /// Jobs kept in the list (this run's and earlier runs').
 pub const KEEP_JOBS: usize = 200;
 
@@ -528,6 +534,10 @@ struct Job {
     disk: Option<String>,
     /// A local copy: what it reads, offered to it by [`LocalSource`].
     served: Option<Source>,
+    /// A check of files, not a copy.
+    check: Option<Checking>,
+    /// The first files a check found something wrong with.
+    check_failed: Mutex<Vec<FailedFile>>,
     /// The run, while the job waits in its disk's queue.
     queued: Mutex<Option<Launch>>,
     /// Pause was asked: the job ends as paused, not cancelled.
@@ -562,6 +572,8 @@ impl std::fmt::Debug for Launch {
 #[derive(Debug, Clone)]
 enum Outcome {
     Done(Box<ReceiveReport>),
+    /// A check came to its end, whatever it found.
+    Checked,
     Failed {
         why: String,
         /// The other PC could not be reached or the connection to it was
@@ -581,7 +593,7 @@ impl Outcome {
         match self {
             Outcome::Failed { why, .. } => Some(why.clone()),
             Outcome::Done(r) => nothing_delivered(r),
-            Outcome::Cancelled | Outcome::Paused => None,
+            Outcome::Checked | Outcome::Cancelled | Outcome::Paused => None,
         }
     }
 }
@@ -695,12 +707,49 @@ impl Job {
                     end,
                 );
             }
+            Outcome::Checked => self.note_checked(&took, elapsed),
             Outcome::Failed { why, .. } => {
                 self.note("error", format!("Failed after {took}: {why}"));
             }
             Outcome::Cancelled => self.note("warn", format!("Cancelled after {took}")),
             Outcome::Paused => self.note("info", format!("Paused after {took}")),
         }
+    }
+
+    /// Note what a check found.
+    fn note_checked(&self, took: &str, elapsed: u64) {
+        let Some(check) = &self.check else { return };
+        for f in check_problems(check, 50) {
+            self.note("error", format!("{}: {}", f.path, f.reason));
+        }
+        let n = check.note();
+        if n.unlisted > 0 {
+            self.note(
+                "info",
+                format!(
+                    "Files in the folder that are not in the list: {}{}",
+                    if n.unlisted_more { "more than " } else { "" },
+                    thousands(n.unlisted)
+                ),
+            );
+        }
+        let bytes = self.progress.bytes_done.load(Ordering::Relaxed);
+        let mut end = format!(
+            "Finished in {took}: {} OK, {} changed, {} missing, {} unreadable, {} not checked",
+            thousands(n.ok),
+            thousands(n.changed),
+            thousands(n.missing),
+            thousands(n.unreadable),
+            thousands(n.not_checked)
+        );
+        if bytes > 0 && elapsed >= 1000 {
+            end += &format!(
+                " · {} at {}/s on average",
+                human_bytes(bytes),
+                human_bytes(rate(bytes, elapsed))
+            );
+        }
+        self.note(if n.problems() == 0 { "info" } else { "error" }, end);
     }
 
     /// Not ended yet: running or queued.
@@ -742,9 +791,13 @@ impl Job {
             },
             report_path: lock(&self.report_path).clone().unwrap_or_default(),
             started_unix: report::unix_secs(self.started_at),
-            request: Some(self.request.clone()),
+            request: self.check.is_none().then(|| self.request.clone()),
             log: lock(&self.log).iter().cloned().map(Into::into).collect(),
-            current_files: p.current_files(),
+            current_files: match self.check.as_ref().map(Checking::live) {
+                None => p.current_files(),
+                Some(check) => check.map(|c| c.current_files()).unwrap_or_default(),
+            },
+            check: self.check.as_ref().map(|c| c.note().into()),
             ..Default::default()
         };
         match lock(&self.outcome).clone() {
@@ -753,6 +806,10 @@ impl Job {
                 s.elapsed_ms = 0;
             }
             None => {}
+            Some(Outcome::Checked) => {
+                s.state = JobState::Done as i32;
+                s.failed = lock(&self.check_failed).clone();
+            }
             Some(Outcome::Done(r)) => {
                 s.state = JobState::Done as i32;
                 if let Some(why) = nothing_delivered(&r) {
@@ -865,8 +922,18 @@ impl Job {
             not_moved: Vec::new(),
             conflict_files: Vec::new(),
             log: lock(&self.log).clone(),
+            check: self.check.as_ref().map(Checking::note),
         };
         match outcome {
+            Outcome::Checked => {
+                r.failed = lock(&self.check_failed)
+                    .iter()
+                    .map(|f| FileNote {
+                        path: f.path.clone(),
+                        reason: f.reason.clone(),
+                    })
+                    .collect();
+            }
             Outcome::Done(d) => {
                 if let Some(why) = nothing_delivered(d) {
                     r.state = "failed";
@@ -909,6 +976,17 @@ impl Job {
         }
         r
     }
+}
+
+/// The first `most` files `check` found something wrong with.
+fn check_problems(check: &Checking, most: usize) -> Vec<FailedFile> {
+    let rows = check.live().map(|c| c.page(0, most, true).0);
+    (rows.unwrap_or_default().into_iter())
+        .map(|r| FailedFile {
+            path: r.path,
+            reason: r.note,
+        })
+        .collect()
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1645,6 +1723,8 @@ impl AgentService {
             progress: Arc::new(Progress::default()),
             disk: local_source.as_ref().map(|_| disk_of(&dest)),
             served: local_source.clone(),
+            check: None,
+            check_failed: Mutex::default(),
             queued: Mutex::new(None),
             pausing: Default::default(),
             moved: Mutex::new(None),
@@ -1681,6 +1761,7 @@ impl AgentService {
             started_unix: report::unix_secs(job.started_at),
             request: hex(&prost::Message::encode_to_vec(&request_for_resume)),
             auto_resume: r.auto_resume.unwrap_or(true),
+            check: None,
         };
         let start_path = jobs_dir.join(format!("{key}{}", history::JOB_SUFFIX));
         if let Err(e) = std::fs::create_dir_all(&jobs_dir).and_then(|()| start.save(&start_path)) {
@@ -1706,7 +1787,6 @@ impl AgentService {
             expect = Some(*local_key.fingerprint());
             key = Some(local_key);
         }
-        let disk = job.disk.clone();
         let run_job_ = Arc::clone(&job);
         let run = move || {
             let job = run_job_;
@@ -1803,23 +1883,128 @@ impl AgentService {
                 launch_next(&inner, disk);
             }
         };
-        // A local copy waits while another copy to the same disk runs or
-        // waits; it starts when that one ends.
+        self.launch(&job, run);
+        Ok(id)
+    }
+
+    /// Start `job`. A local copy or a check waits while another one on the
+    /// same disk runs or waits; it starts when that one ends.
+    fn launch(&self, job: &Job, run: impl FnOnce() + Send + 'static) {
         // Decided under the jobs lock, which `launch_next` takes too: a
-        // copy that ends meanwhile either is seen ended here or sees this
+        // job that ends meanwhile either is seen ended here or sees this
         // one queued.
         let jobs = lock(&self.inner.jobs);
-        let busy = disk.as_ref().is_some_and(|d| {
+        let busy = job.disk.as_ref().and_then(|d| {
             jobs.values()
-                .any(|j| j.id != id && j.disk.as_ref() == Some(d) && j.is_running())
+                .find(|j| j.id != job.id && j.disk.as_ref() == Some(d) && j.is_running())
         });
-        if busy {
-            job.note("info", "Queued: waits for the copy to the same disk");
+        if let Some(other) = busy {
+            let what = match other.check {
+                None => "the copy to the same disk",
+                Some(_) => "the check on the same disk",
+            };
+            job.note("info", format!("Queued: waits for {what}"));
             *lock(&job.queued) = Some(Launch(Box::new(run)));
         } else {
             std::thread::spawn(run);
         }
-        drop(jobs);
+    }
+
+    /// Check the files in `folder` (empty: where the list says) against the
+    /// list `manifest`. `again` is the key of an earlier run of the same
+    /// check, which this one replaces.
+    fn start_check(
+        &self,
+        manifest: &str,
+        folder: &str,
+        again: Option<String>,
+    ) -> Result<u64, Status> {
+        let manifest = read_manifest(manifest)?;
+        let folder = if folder.is_empty() {
+            manifest.default_folder()
+        } else {
+            PathBuf::from(folder)
+        };
+        if !folder.is_absolute() {
+            return Err(Status::invalid_argument("give the folder's full path"));
+        }
+        if let Err(e) = std::fs::read_dir(&folder) {
+            return Err(Status::failed_precondition(format!(
+                "cannot open {}: {e}",
+                folder.display()
+            )));
+        }
+        let checking = Checking::new(manifest, &folder);
+        let spec = checking.spec.clone();
+        let started_at = SystemTime::now();
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        // Unlike a copy, a check has nothing to resume: each has its own
+        // files, so that the results of earlier ones stay.
+        let key = again.unwrap_or_else(|| {
+            let nanos = started_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            journal_key(
+                "check",
+                &spec.manifest,
+                &format!("{nanos} {id}"),
+                &spec.folder,
+            )
+        });
+        let job = Arc::new(Job {
+            id,
+            key: key.clone(),
+            from: "local".into(),
+            source: spec.manifest.clone(),
+            dest: spec.folder.clone(),
+            started: Mutex::new(Instant::now()),
+            started_at,
+            progress: Arc::new(Progress::default()),
+            disk: Some(disk_of(&folder)),
+            served: None,
+            check: Some(checking),
+            check_failed: Mutex::default(),
+            queued: Mutex::new(None),
+            pausing: Default::default(),
+            moved: Mutex::new(None),
+            log: Mutex::new(Vec::new()),
+            file_log: Mutex::default(),
+            report_path: Mutex::new(None),
+            filter: String::new(),
+            on_conflict: ConflictPolicy::SkipIdentical,
+            request: SubmitJobRequest::default(),
+            outcome: Mutex::new(None),
+            ended_ms: AtomicU64::new(0),
+        });
+        {
+            let mut jobs = lock(&self.inner.jobs);
+            let same = |j: &Job| j.check.as_ref().is_some_and(|c| c.spec == spec);
+            if jobs.values().any(|j| same(j) && j.is_running()) {
+                return Err(Status::failed_precondition(
+                    "the same check is already running",
+                ));
+            }
+            jobs.insert(id, Arc::clone(&job));
+        }
+        self.prune();
+        let jobs_dir = self.inner.state_dir.join("jobs");
+        let start = JobStart {
+            from: job.from.clone(),
+            root: spec.manifest.clone(),
+            sub_path: String::new(),
+            dest: spec.folder.clone(),
+            started_unix: report::unix_secs(started_at),
+            request: String::new(),
+            auto_resume: true,
+            check: Some(spec),
+        };
+        let start_path = jobs_dir.join(format!("{key}{}", history::JOB_SUFFIX));
+        if let Err(e) = std::fs::create_dir_all(&jobs_dir).and_then(|()| start.save(&start_path)) {
+            eprintln!("cannot record job start in {}: {e}", start_path.display());
+        }
+        let inner = Arc::clone(&self.inner);
+        let running = Arc::clone(&job);
+        self.launch(&job, move || run_check(&inner, &running, &jobs_dir));
         Ok(id)
     }
 
@@ -1829,6 +2014,11 @@ impl AgentService {
         let job = self.job(id)?;
         if !job.is_running() {
             return Err(Status::failed_precondition(format!("job {id} has ended")));
+        }
+        if job.check.is_some() {
+            return Err(Status::failed_precondition(
+                "a check can't be paused; cancel it, and check again from the start",
+            ));
         }
         job.pausing.store(true, Ordering::Relaxed);
         job.note("info", "Pause asked");
@@ -1937,6 +2127,12 @@ impl AgentService {
     }
 
     fn resume_job(&self, id: u64) -> Result<u64, Status> {
+        if let Some((spec, key)) = self.ended_check(id)? {
+            let new = self.start_check(&spec.manifest, &spec.folder, Some(key))?;
+            lock(&self.inner.jobs).remove(&id);
+            lock(&self.inner.history).remove(&id);
+            return Ok(new);
+        }
         let request = if let Ok(job) = self.job(id) {
             if job.is_running() {
                 return Err(Status::failed_precondition(format!("job {id} is running")));
@@ -1961,6 +2157,29 @@ impl AgentService {
 }
 
 impl AgentService {
+    /// What job `id` checked and its key, if it is a check that has ended.
+    fn ended_check(&self, id: u64) -> Result<Option<(CheckSpec, String)>, Status> {
+        if let Ok(job) = self.job(id) {
+            let Some(check) = &job.check else {
+                return Ok(None);
+            };
+            if job.is_running() {
+                return Err(Status::failed_precondition(format!("job {id} is running")));
+            }
+            return Ok(Some((check.spec.clone(), job.key.clone())));
+        }
+        let history = lock(&self.inner.history);
+        let past = history.get(&id);
+        Ok(past.and_then(|p| {
+            let check = p.status.check.as_ref()?;
+            let spec = CheckSpec {
+                manifest: check.manifest.clone(),
+                folder: check.folder.clone(),
+            };
+            Some((spec, p.key.clone()))
+        }))
+    }
+
     /// Finished job `id` as a copy whose checksums can be saved.
     fn copied(&self, id: u64) -> Result<Copied, Status> {
         let refuse = |why: String| Err(Status::failed_precondition(why));
@@ -1974,6 +2193,9 @@ impl AgentService {
             Ok(job) => (job.key.clone(), job.status(), Some(job.request.clone())),
             Err(e) => past(id).ok_or(e)?,
         };
+        if status.check.is_some() {
+            return refuse(format!("job {id} is a check and copied nothing"));
+        }
         if status.state != JobState::Done as i32 {
             return refuse(format!(
                 "job {id} has not finished, so there is nothing complete to list"
@@ -2024,6 +2246,64 @@ impl AgentService {
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1_000_000_000),
         })
+    }
+}
+
+/// Read the checksum list at `path`.
+fn read_manifest(path: &str) -> Result<Manifest, Status> {
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Err(Status::invalid_argument("give the list's full path"));
+    }
+    Manifest::read(path).map_err(Status::failed_precondition)
+}
+
+/// Run the check `job` to its end and leave its report and results in
+/// `jobs_dir`.
+fn run_check(inner: &Inner, job: &Job, jobs_dir: &Path) {
+    let Some(checking) = &job.check else { return };
+    *lock(&job.started) = Instant::now();
+    job.note(
+        "info",
+        format!("Started: files in {} against {}", job.dest, job.source),
+    );
+    let outcome = match checking.live().map(|c| c.run(&job.progress)) {
+        Some(Ok(_)) => Outcome::Checked,
+        Some(Err(CheckError::Folder(..))) if job.progress.is_cancelled() => Outcome::Cancelled,
+        Some(Err(CheckError::Stopped)) | None => Outcome::Cancelled,
+        Some(Err(e)) => Outcome::Failed {
+            why: e.to_string(),
+            lost: false,
+        },
+    };
+    let elapsed = job.elapsed_ms();
+    *lock(&job.check_failed) = check_problems(checking, CHECK_FAILED_TOLD);
+    job.note_end(&outcome, elapsed);
+    if let Some(why) = outcome.failure() {
+        inner.on_error.report(&format!(
+            "gannet job {} (check of {}) failed: {why}",
+            job.id, job.dest
+        ));
+    }
+    // As with a copy: one the stopping agent cancelled writes nothing, stays
+    // interrupted, and is started again (from the beginning).
+    if !(matches!(outcome, Outcome::Cancelled) && inner.stopping.load(Ordering::Relaxed)) {
+        let results = jobs_dir.join(format!("{}{}", job.key, check::RESULTS_SUFFIX));
+        if let Err(e) = checking.store(&results) {
+            eprintln!("cannot keep the results in {}: {e}", results.display());
+        }
+        let path = jobs_dir.join(format!("{}{}", job.key, history::REPORT_SUFFIX));
+        if report::write(&path, &job.report(&outcome, elapsed)).is_ok() {
+            *lock(&job.report_path) = Some(path.display().to_string());
+        }
+    }
+    {
+        let mut slot = lock(&job.outcome);
+        job.ended_ms.store(elapsed, Ordering::Relaxed);
+        *slot = Some(outcome);
+    }
+    if let Some(disk) = &job.disk {
+        launch_next(inner, disk);
     }
 }
 
@@ -2234,10 +2514,25 @@ impl AgentService {
         let candidates: Vec<(u64, JobStart)> = lock(&self.inner.history)
             .iter()
             .filter_map(|(id, past)| Some((*id, past.resume.clone()?)))
-            .filter(|(_, start)| start.auto_resume && !start.request.is_empty())
+            .filter(|(_, start)| {
+                start.auto_resume && (start.check.is_some() || !start.request.is_empty())
+            })
             .collect();
         let mut started = Vec::new();
         for (old_id, start) in candidates {
+            if start.check.is_some() {
+                match self.resume_job(old_id) {
+                    Ok(id) => {
+                        if let Ok(job) = self.job(id) {
+                            let why = "The agent stopped during this check: started over";
+                            job.note("info", why);
+                        }
+                        started.push(id);
+                    }
+                    Err(e) => eprintln!("cannot check {} again: {}", start.dest, e.message()),
+                }
+                continue;
+            }
             let request = unhex(&start.request)
                 .and_then(|b| <SubmitJobRequest as prost::Message>::decode(b.as_slice()).ok());
             let Some(request) = request else {
@@ -2483,7 +2778,25 @@ impl Agent for AgentService {
                 (past.key.clone(), past.status.clone(), None)
             }
         };
-        let journal = self.inner.state_dir.join("jobs").join(format!("{key}.db"));
+        let jobs_dir = self.inner.state_dir.join("jobs");
+        if let Some(note) = &status.check {
+            // Of one that just ended, the counts are asked again: they have
+            // to go with what was stored.
+            let job = self.job(r.job).ok();
+            let checking = job.as_ref().and_then(|j| j.check.as_ref());
+            let live = checking.and_then(Checking::live);
+            let counts = checking.map_or_else(|| note.clone().into(), Checking::note);
+            let results = jobs_dir.join(format!("{key}{}", check::RESULTS_SUFFIX));
+            let files = tokio::task::spawn_blocking(move || match live {
+                Some(check) => Ok(check::live_page(&check, &r)),
+                None => check::stored_page(&results, &counts, &r),
+            })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map_err(|e| Status::internal(format!("cannot read the results: {e}")))?;
+            return Ok(Response::new(files));
+        }
+        let journal = jobs_dir.join(format!("{key}.db"));
         let files = tokio::task::spawn_blocking(move || {
             job_files(&journal, &status, activity.as_ref(), &r)
         })
@@ -2573,6 +2886,35 @@ impl Agent for AgentService {
             });
         });
         Ok(Response::new(ReceiverStream::new(rx)))
+    }
+
+    async fn plan_check(
+        &self,
+        req: Request<PlanCheckRequest>,
+    ) -> Result<Response<CheckPlan>, Status> {
+        let path = req.into_inner().manifest;
+        let manifest = tokio::task::spawn_blocking(move || read_manifest(&path))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(CheckPlan {
+            folder: display_path(&manifest.default_folder()),
+            files: manifest.list.entries.len() as u64,
+            checksum: manifest.checksum(),
+            unusable: manifest.list.bad.len() as u64,
+        }))
+    }
+
+    async fn check_files(
+        &self,
+        req: Request<CheckFilesRequest>,
+    ) -> Result<Response<JobRef>, Status> {
+        let r = req.into_inner();
+        let agent = self.clone();
+        let id =
+            tokio::task::spawn_blocking(move || agent.start_check(&r.manifest, &r.folder, None))
+                .await
+                .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(JobRef { id }))
     }
 
     async fn pause_job(&self, req: Request<JobRef>) -> Result<Response<PauseJobResponse>, Status> {

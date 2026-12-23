@@ -7,6 +7,7 @@
 
 use std::fmt;
 
+pub mod check;
 pub mod list;
 
 /// A kind of hash a list can hold and gannet can compute.

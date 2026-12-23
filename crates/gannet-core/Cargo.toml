@@ -13,13 +13,15 @@ workspace = true
 
 [dependencies]
 gannet-sys.workspace = true
+md-5 = "0.11"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"
 thiserror = "2"
-xxhash-rust = { version = "0.8", features = ["xxh3"] }
+unicode-normalization = "0.1"
+xxhash-rust = { version = "0.8", features = ["xxh3", "xxh32", "xxh64"] }
 
 [dev-dependencies]
 proptest = "1"

@@ -324,7 +324,21 @@ impl Card {
         }
     }
 
-    /// Its name: the item copied.
+    /// Whether it checks files, and copies none.
+    pub fn is_check(&self) -> bool {
+        self.job.as_ref().is_some_and(crate::model::is_check)
+    }
+
+    /// Its name in the table, which says that a check is one.
+    pub fn title(&self) -> String {
+        if self.is_check() {
+            format!("Check: {}", self.name())
+        } else {
+            self.name()
+        }
+    }
+
+    /// Its name: the item copied, or the checksum list.
     pub fn name(&self) -> String {
         match &self.job {
             // Something sent here: the row knows its name.

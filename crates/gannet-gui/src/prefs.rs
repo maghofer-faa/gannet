@@ -75,6 +75,8 @@ pub struct Prefs {
     pub browse_from: Option<String>,
     /// The folder a target was last picked in.
     pub browse_to: Option<String>,
+    /// The folder a checksum list was last picked in.
+    pub browse_lists: Option<String>,
 }
 
 impl Global for Prefs {}
@@ -136,6 +138,7 @@ impl Prefs {
                 "update_begun" => prefs.update_begun = Version::parse(value),
                 "browse_from" => prefs.browse_from = Some(value.to_owned()),
                 "browse_to" => prefs.browse_to = Some(value.to_owned()),
+                "browse_lists" => prefs.browse_lists = Some(value.to_owned()),
                 _ => {}
             }
         }
@@ -191,6 +194,7 @@ impl Prefs {
         for (key, folder) in [
             ("browse_from", &self.browse_from),
             ("browse_to", &self.browse_to),
+            ("browse_lists", &self.browse_lists),
         ] {
             // One with a line break in its name can't be kept.
             if let Some(folder) = folder.as_ref().filter(|f| !f.contains('\n')) {
@@ -291,6 +295,7 @@ mod tests {
             update_begun: Version::parse("0.5.0"),
             browse_from: Some("/mnt/scans = new".into()),
             browse_to: Some(r"\\nas\archive".into()),
+            browse_lists: Some(r"D:\lists".into()),
         };
         assert_eq!(Prefs::parse(&prefs.text()), prefs);
         let console = Prefs {

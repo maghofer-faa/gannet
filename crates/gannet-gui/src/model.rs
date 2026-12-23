@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub use gannet_api::text::{duration, human_bytes, thousands};
 use gannet_api::v1::{
-    AgentInfo, DeviceList, DropList, JobState, JobStatus, PairingList, TrustedList,
+    AgentInfo, CheckResult, DeviceList, DropList, JobState, JobStatus, PairingList, TrustedList,
 };
 
 use crate::speed_graph::SpeedGraph;
@@ -274,8 +274,32 @@ pub fn is_move(job: &JobStatus) -> bool {
     job.request.as_ref().is_some_and(|r| r.r#move)
 }
 
-/// Whether Resume applies: the job stopped before every file was copied.
+/// Whether the job checks files against a checksum list, and copies none.
+pub fn is_check(job: &JobStatus) -> bool {
+    job.check.is_some()
+}
+
+/// What a check found wrong: "2 changed, 1 missing"; empty if nothing.
+pub fn check_problems(c: &CheckResult) -> String {
+    [
+        (c.changed, "changed"),
+        (c.missing, "missing"),
+        (c.unreadable, "unreadable"),
+        (c.not_checked, "not checked"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, what)| format!("{} {what}", thousands(n)))
+    .collect::<Vec<_>>()
+    .join(", ")
+}
+
+/// Whether Resume applies: the job stopped before every file was copied. A
+/// check has nothing to go on from; it is done anew with Check again.
 pub fn is_resumable(job: &JobStatus) -> bool {
+    if is_check(job) {
+        return false;
+    }
     match JobState::try_from(job.state).unwrap_or(JobState::Unspecified) {
         JobState::Paused | JobState::Cancelled | JobState::Failed | JobState::Interrupted => true,
         JobState::Done => !job.failed.is_empty() || !job.flagged.is_empty(),
@@ -478,8 +502,12 @@ impl JobRow {
             (_, Some(secs)) => time_left_text(secs),
             _ => "Calculating time left…".to_owned(),
         };
+        let checked = job.check.as_ref();
         let progress = match status {
             RowStatus::Draft => String::new(),
+            RowStatus::Running if checked.is_some() && !known => "Reading the list…".to_owned(),
+            RowStatus::Cancelled if checked.is_some() => "Cancelled, with no result".to_owned(),
+            RowStatus::Interrupted if checked.is_some() => "Interrupted, with no result".to_owned(),
             RowStatus::Queued => match disk_of(&job.dest) {
                 Some(disk) => format!("Waiting for {disk}"),
                 None => "Waiting for the copy to the same disk".to_owned(),
@@ -511,6 +539,23 @@ impl JobRow {
                 "Cancelled at {pct} · {} copied",
                 human_bytes(job.bytes_done)
             ),
+            RowStatus::Done | RowStatus::DoneWithErrors if let Some(c) = checked => {
+                let mut text = match check_problems(c) {
+                    none if none.is_empty() => match c.ok {
+                        1 => "The file is OK".to_owned(),
+                        n => format!("All {} files are OK", thousands(n)),
+                    },
+                    bad => format!("{bad}, {} OK", thousands(c.ok)),
+                };
+                if c.unlisted > 0 {
+                    text += &format!(
+                        " · {}{} not in the list",
+                        if c.unlisted_more { "more than " } else { "" },
+                        count(c.unlisted, "file is", "files are")
+                    );
+                }
+                text
+            }
             RowStatus::NeedsDecision => {
                 let n = job.conflicts.len() as u64;
                 format!(
@@ -577,10 +622,14 @@ impl JobRow {
         Self {
             id: job.id,
             status,
-            state: status.label(),
+            state: match status {
+                RowStatus::Done if checked.is_some() => "All OK",
+                RowStatus::DoneWithErrors if checked.is_some() => "Problems found",
+                _ => status.label(),
+            },
             running,
             resumable: is_resumable(job),
-            can_copy_again: !job.source.starts_with("drop/"),
+            can_copy_again: !job.source.starts_with("drop/") && !is_check(job),
             cancelling: cancelling && running,
             from: job.from.clone(),
             source: job.source.clone(),
@@ -712,7 +761,7 @@ pub fn failure_help(error: &str, dest: &str) -> FailureHelp {
 
 /// `error` as a sentence: without the part of gannet it came from and
 /// without the system's error number.
-fn plain_error(error: &str) -> String {
+pub fn plain_error(error: &str) -> String {
     let mut e = error.trim();
     for prefix in ["transfer error: ", "destination I/O error: ", "io: "] {
         e = e.strip_prefix(prefix).unwrap_or(e);
@@ -924,7 +973,7 @@ fn bytes_moved(job: &JobStatus) -> u64 {
 /// How far a file being copied is, 0 to 1, and whether that is of reading
 /// it back; `None` from an agent that does not say.
 pub fn file_share(f: &gannet_api::v1::JobFile) -> Option<(f32, bool)> {
-    let bytes = f.bytes.filter(|_| f.state == "copying")?;
+    let bytes = (f.bytes).filter(|_| matches!(f.state.as_str(), "copying" | "checking"))?;
     let share = if f.size == 0 {
         1.0
     } else {
@@ -1175,6 +1224,9 @@ pub fn detail_title(job: &JobStatus) -> (String, String) {
             .unwrap_or(&job.source)
             .to_owned()
     };
+    if is_check(job) {
+        return (name, format!("Check · job {}", job.id));
+    }
     let kind = if is_move(job) { "Move" } else { "Copy" };
     let from = match job.request.as_ref().map(|r| r.sent_by.as_str()) {
         _ if local => "This PC",
@@ -1297,6 +1349,30 @@ pub fn detail_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
     ];
     if is_running(job) || job.bytes_done > job.bytes_skipped {
         facts.push(("Speed", format!("{}/s", human_bytes(rate(job)))));
+    }
+    if let Some(c) = &job.check {
+        if job.state == JobState::Done as i32 {
+            for (label, n) in [
+                ("OK", c.ok),
+                ("Changed", c.changed),
+                ("Missing", c.missing),
+                ("Unreadable", c.unreadable),
+                ("Not checked", c.not_checked),
+                ("Not in the list", c.unlisted),
+            ] {
+                if n > 0 {
+                    facts.push((label, thousands(n)));
+                }
+            }
+        }
+        facts.push((
+            "Checked",
+            format!(
+                "Each file in the list read from the disk and its {} checksum compared",
+                c.checksum
+            ),
+        ));
+        return facts;
     }
     if is_running(job) {
         facts.push(("Streams", job.streams.to_string()));
@@ -1584,6 +1660,49 @@ mod tests {
         assert_eq!(human_bytes(999), "999 B");
         assert_eq!(human_bytes(12_500_000), "12.5 MB");
         assert_eq!(human_bytes(10_000_000_000_000), "10.0 TB");
+    }
+
+    #[test]
+    fn a_check_is_no_copy() {
+        let mut j = job(3, JobState::Done, 10_000_000_000, 8_000);
+        j.from = "local".into();
+        j.source = r"D:\archive\reel.xxh128".into();
+        j.check = Some(CheckResult {
+            checksum: "XXH128".into(),
+            ok: 1200,
+            unlisted: 1,
+            ..Default::default()
+        });
+        let row = JobRow::new(&j, false);
+        assert_eq!(
+            row.progress,
+            "All 1,200 files are OK · 1 file is not in the list"
+        );
+        assert_eq!((row.status, row.state), (RowStatus::Done, "All OK"));
+        assert!(!row.can_copy_again && !row.resumable);
+
+        let c = j.check.as_mut().unwrap();
+        (c.changed, c.missing, c.unlisted) = (2, 1, 0);
+        j.failed = vec![Default::default(); 3];
+        let row = JobRow::new(&j, false);
+        assert_eq!(row.progress, "2 changed, 1 missing, 1,200 OK");
+        assert_eq!(row.status, RowStatus::DoneWithErrors);
+        assert_eq!(row.state, "Problems found");
+        assert!(!row.can_copy_again && !row.resumable);
+        let facts = detail_facts(&j);
+        let labels: Vec<&str> = facts.iter().map(|(l, _)| *l).collect();
+        assert_eq!(
+            labels,
+            [
+                "Files", "Data", "Time", "Speed", "OK", "Changed", "Missing", "Checked"
+            ]
+        );
+
+        j.state = JobState::Cancelled as i32;
+        j.failed.clear();
+        let row = JobRow::new(&j, false);
+        assert_eq!(row.progress, "Cancelled, with no result");
+        assert!(!row.can_copy_again && !row.resumable);
     }
 
     #[test]

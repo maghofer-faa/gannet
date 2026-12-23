@@ -264,7 +264,7 @@ pub struct JobsView {
     selected_at: Option<usize>,
     local_ended: Vec<JobStatus>,
     /// The notice to show, once the window can.
-    finished_notice: Option<(String, bool, Option<String>)>,
+    finished_notice: Option<(&'static str, String, bool, Option<String>)>,
     /// The pane below the table is open.
     detail_open: bool,
     /// Saves the window's place once it stops moving.
@@ -824,6 +824,8 @@ impl JobsView {
         };
         if card.job.is_none() || card.row.status == RowStatus::Waiting {
             self.stop(card);
+        } else if card.is_check() {
+            pane::confirm_cancel_check(self.link.clone(), id, card.name(), window, cx);
         } else {
             pane::confirm_cancel(self.link.clone(), id, card.name(), window, cx);
         }
@@ -841,10 +843,52 @@ impl JobsView {
         crate::checksums_dialog::open(self.link.clone(), id, &card.name(), window, cx);
     }
 
+    /// Check files…: pick a checksum list, then say where its files are.
+    pub fn check_files(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let this = cx.weak_entity();
+        crate::check_dialog::pick_list(None, window, cx, move |list, window, cx| {
+            let _ = this.update(cx, |this, cx| {
+                this.open_check(list, String::new(), window, cx);
+            });
+        });
+    }
+
+    /// Check what check `id` did once more: the same list and folder, which
+    /// can be changed first.
+    pub fn check_again(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let check = (self.link.snapshot().jobs.get(&id)).and_then(|j| j.check.clone());
+        if let Some(check) = check {
+            self.open_check(check.manifest, check.folder, window, cx);
+        }
+    }
+
+    /// The dialog that starts a check; the check it starts is selected.
+    fn open_check(
+        &mut self,
+        list: String,
+        folder: String,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let this = cx.weak_entity();
+        let started = move |id, window: &mut Window, cx: &mut App| {
+            let _ = this.update(cx, |this, cx| {
+                this.tab = WindowTab::Local;
+                if !this.filter.keeps(RowStatus::Running) {
+                    this.filter = JobFilter::All;
+                }
+                this.open_detail(id, window, cx);
+                cx.notify();
+            });
+        };
+        crate::check_dialog::open(self.link.clone(), list, folder, window, cx, started);
+    }
+
     /// Open New copy filled in like job `id`: same sender, source and
     /// destination, so the copy can be run again or changed first.
     pub fn copy_again(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(job) = self.link.snapshot().jobs.get(&id).cloned() else {
+        let job = self.link.snapshot().jobs.get(&id).cloned();
+        let Some(job) = job.filter(|j| !crate::model::is_check(j)) else {
             return;
         };
         self.new_draft(FormValues::default(), window, cx);
@@ -1491,7 +1535,7 @@ impl JobsView {
                     .as_ref()
                     .filter(|_| self.detail_open)
                     .and_then(|c| c.job.as_ref())
-                    .filter(|j| is_running(j))
+                    .filter(|j| is_running(j) && !crate::model::is_check(j))
                     .map(|j| j.dest.trim().to_owned()),
             )
             // The favorites, while they are shown.
@@ -1778,11 +1822,11 @@ impl JobsView {
         }
         self.local_active = active;
         if self.local_active.is_empty() && !self.local_ended.is_empty() {
-            let (text, ok) = finished_text(&self.local_ended);
+            let (title, text, ok) = finished_text(&self.local_ended);
             // One destination for all of them: offer to open it.
             let first = self.local_ended.first().map(|j| j.dest.clone());
             let one_dest = first.filter(|d| self.local_ended.iter().all(|j| j.dest == *d));
-            self.finished_notice = Some((text, ok, one_dest));
+            self.finished_notice = Some((title, text, ok, one_dest));
             self.local_ended.clear();
         }
     }
@@ -1792,7 +1836,7 @@ impl JobsView {
     fn show_finished(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         use gpui_kit::component::WindowExt as _;
         use gpui_kit::component::notification::{Notification, NotificationDelivery};
-        let Some((text, ok, dest)) = self.finished_notice.take() else {
+        let Some((title, text, ok, dest)) = self.finished_notice.take() else {
             return;
         };
         let note = if ok {
@@ -1821,9 +1865,7 @@ impl JobsView {
             NotificationDelivery::InAppAndSystem
         };
         window.push_notification(
-            note.title("Copies finished")
-                .id::<CopiesFinished>()
-                .delivery(delivery),
+            note.title(title).id::<CopiesFinished>().delivery(delivery),
             cx,
         );
     }
@@ -1862,7 +1904,10 @@ impl JobsView {
     /// The toolbar: New transfer, what applies to the selected row, and
     /// which rows show.
     fn render_toolbar(&self, window: &Window, cx: &Context<'_, Self>) -> impl IntoElement {
-        let narrow = crate::ui::content_size(window).width < window.rem_size() * NARROW_REMS;
+        let width = crate::ui::content_size(window).width;
+        let narrow = width < window.rem_size() * NARROW_REMS;
+        // The folder says enough by itself.
+        let tight = width < window.rem_size() * TIGHT_REMS;
         let connected = self.connection == Connection::Connected;
         // They are about one row.
         let one = connected && !self.several_selected();
@@ -1874,17 +1919,19 @@ impl JobsView {
         let tool = |id: &'static str, icon: IconName, label: &'static str, on: bool| {
             Button::new(id)
                 .small()
-                .icon(icon)
                 .map(|b| {
-                    if narrow {
+                    if narrow || (tight && id == "tool-open-folder") {
                         b.tooltip(label)
                     } else {
                         b.label(label)
                     }
                 })
+                .icon(icon)
                 .disabled(!on)
         };
-        let can_pause = card.is_some_and(|c| c.job.is_some() && c.row.running && !c.row.cancelling);
+        let can_pause = card.is_some_and(|c| {
+            c.job.is_some() && c.row.running && !c.row.cancelling && !c.is_check()
+        });
         let folder = card
             .filter(|c| c.job.is_some())
             .map(|c| std::path::PathBuf::from(&c.row.dest));
@@ -1902,12 +1949,20 @@ impl JobsView {
                 Button::new("new-copy")
                     .small()
                     .icon(IconName::Plus)
-                    .label("New transfer")
+                    .label(if narrow { "New" } else { "New transfer" })
                     .tooltip(shortcut_hint("New transfer", "N"))
                     .disabled(!connected)
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.new_draft(FormValues::default(), window, cx);
                     })),
+            )
+            .child(
+                Button::new("check-files")
+                    .small()
+                    .label(if narrow { "Check…" } else { "Check files…" })
+                    .tooltip("Compare files with a list of their checksums")
+                    .disabled(!connected)
+                    .on_click(cx.listener(|this, _, window, cx| this.check_files(window, cx))),
             )
             .child(
                 tool("tool-pause", IconName::Pause, "Pause", can_pause)
@@ -2563,8 +2618,10 @@ impl Render for JobsView {
     }
 }
 
-/// Below this width (in rem) the toolbar leaves out words.
-const NARROW_REMS: f32 = 66.;
+/// Below these widths (in rem) the toolbar leaves out words: first that of
+/// Open folder, then those of all commands for a row.
+const TIGHT_REMS: f32 = 80.;
+const NARROW_REMS: f32 = 73.;
 
 /// The pane's share of the window's height until it is dragged, and the least
 /// of each part.
@@ -2578,12 +2635,66 @@ const ADDED_TITLE_BAR: gpui_kit::Pixels = gpui_kit::px(48.);
 /// How long the window must rest before its place is saved.
 const SAVE_PLACE_AFTER: Duration = Duration::from_millis(500);
 
-/// Identifies the "copies finished" notice, so a new one replaces it.
+/// Identifies the notice about what finished, so a new one replaces it.
 struct CopiesFinished;
 
-/// What the end-of-copies notice says about `ended`, and whether all went
-/// well.
-fn finished_text(ended: &[JobStatus]) -> (String, bool) {
+/// What the notice says about `ended`: its title, its text, and whether all
+/// went well.
+fn finished_text(ended: &[JobStatus]) -> (&'static str, String, bool) {
+    let (checks, copies): (Vec<JobStatus>, Vec<JobStatus>) =
+        ended.iter().cloned().partition(crate::model::is_check);
+    match (&checks[..], &copies[..]) {
+        ([], _) => {
+            let (text, ok) = copies_text(&copies);
+            ("Copies finished", text, ok)
+        }
+        (_, []) => {
+            let (text, ok) = checks_text(&checks);
+            let title = match checks.len() {
+                1 => "Check finished",
+                _ => "Checks finished",
+            };
+            (title, text, ok)
+        }
+        _ => {
+            let (copied, copies_ok) = copies_text(&copies);
+            let (checked, checks_ok) = checks_text(&checks);
+            let text = format!("{copied} {checked}");
+            ("Transfers finished", text, copies_ok && checks_ok)
+        }
+    }
+}
+
+/// What came out of the checks `ended`, and whether all were good.
+fn checks_text(ended: &[JobStatus]) -> (String, bool) {
+    if let [one] = ended {
+        let row = JobRow::new(one, false);
+        let text = format!("{}: {}.", crate::model::detail_title(one).0, row.progress);
+        return (text, row.status == RowStatus::Done);
+    }
+    let count = |s: RowStatus| {
+        (ended.iter())
+            .filter(|j| RowStatus::of(j, false) == s)
+            .count()
+    };
+    let good = count(RowStatus::Done);
+    let bad = count(RowStatus::DoneWithErrors);
+    let other = ended.len() - good - bad;
+    let text = [
+        (good, "with all files OK"),
+        (bad, "with problems"),
+        (other, "without a result"),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, how)| format!("{n} check{} {how}", if n == 1 { "" } else { "s" }))
+    .collect::<Vec<_>>()
+    .join(", ");
+    (format!("{text}."), good == ended.len())
+}
+
+/// The same for copies.
+fn copies_text(ended: &[JobStatus]) -> (String, bool) {
     let rows: Vec<RowStatus> = ended.iter().map(|j| RowStatus::of(j, false)).collect();
     let count = |s: RowStatus| rows.iter().filter(|&&r| r == s).count();
     let done = count(RowStatus::Done);

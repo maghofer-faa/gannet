@@ -65,6 +65,33 @@ everything the job did not copy (failed files, conflicts, files kept as they
 were). The command names what is left out and then ends with exit code 1. When the
 same copy has run several times, the latest run has the list.
 
+`gannet check <list>` checks files against a checksum list. Besides gannet's own
+lists it takes those of `xxhsum` (XXH64, XXH3, XXH128), `md5sum`, `sha1sum` and
+`sha256sum`, in both styles these tools write (`<checksum>  <file>` and with `--tag`),
+from Windows or Unix. The files are looked for in the folder the list is in; `--dir
+FOLDER` names another one. Each file is read from the disk, not from the system's
+cache, and nothing is changed or written there. What can come out for a file:
+
+- **OK**: it has the checksum in the list.
+- **Changed**: it has another one.
+- **Missing**: it is not there.
+- **Unreadable**: it is there, but reading it failed.
+- **Not checked**: the list has it in a way gannet can't check, such as a kind of
+  checksum it doesn't know, a line it can't read, or a path that leads out of the
+  folder.
+
+Files in the folder that the list doesn't have are counted too; they say nothing
+against the others. The exit code is 0 only if every file in the list is OK, 1 if not,
+and 2 if the check did not get to its end. A list with no checksum in it is an error.
+A list with checksums of 32 digits may be MD5 or XXH128; if it doesn't say which, by
+its name or in its lines, a file may fit either.
+
+A check is a job of the agent like a copy: it waits for others on the same disk, it
+goes on when the terminal or window closes, and its result stays in the list. It can be
+cancelled but not paused. If the agent stops during a check, it does the check again
+from the start the next time it runs. Files on a hard disk are read one after the other,
+those on an SSD or a share four at a time.
+
 `gannet-gui` shows the same jobs in a window: a table with a row for each
 transfer, and below it the selected one with its speed so far, its files and
 its log. The log says when each file was in place and how long it took. The
@@ -83,6 +110,12 @@ double click or Ctrl+\ opens it again.
 saves the same list as `gannet checksums`. It says first where the list goes
 (**Change folder…** picks another place), and afterwards how many files are in it
 and which are not.
+
+**Check files…** does the same as `gannet check`: choose the list, look at the folder
+its files are looked for in (**Change folder…** picks another), and **Start**. The check
+is a row in the table that says how many files are OK, changed or missing; the lower part
+lists the files, those with a problem first. **Check again…**, in its menu and in the
+lower part, starts the same check once more.
 
 Ctrl+click selects several transfers, Shift+click all up to the one clicked,
 Ctrl+A all of them. **Delete** takes the selected ones out of the list, **Clear

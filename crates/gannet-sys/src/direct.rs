@@ -86,6 +86,31 @@ pub fn volume_of(path: &Path) -> Option<String> {
     }
 }
 
+/// Whether the disk holding `path` has heads that must move between files
+/// (a hard disk). `None` where the system does not say.
+pub fn has_seek_penalty(path: &Path) -> Option<bool> {
+    #[cfg(windows)]
+    {
+        sys::has_seek_penalty(path)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let dev = std::fs::metadata(path).ok()?.dev();
+        let disk = format!("/sys/dev/block/{}:{}", libc::major(dev), libc::minor(dev));
+        // Of a partition, the disk it is on says it.
+        ["queue/rotational", "../queue/rotational"]
+            .iter()
+            .find_map(|f| std::fs::read_to_string(Path::new(&disk).join(f)).ok())
+            .map(|s| s.trim() == "1")
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = path;
+        None
+    }
+}
+
 /// Free and total bytes of the disk holding `path` (or, if it does not
 /// exist yet, its nearest existing parent): free is what this account may
 /// still write.
@@ -553,6 +578,48 @@ mod sys {
         }
         let end = out.iter().position(|&c| c == 0).unwrap_or(out.len());
         Ok(String::from_utf16_lossy(&out[..end]))
+    }
+
+    pub fn has_seek_penalty(path: &Path) -> Option<bool> {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows_sys::Win32::System::IO::DeviceIoControl;
+        use windows_sys::Win32::System::Ioctl::{
+            DEVICE_SEEK_PENALTY_DESCRIPTOR, IOCTL_STORAGE_QUERY_PROPERTY, PropertyStandardQuery,
+            STORAGE_PROPERTY_QUERY, StorageDeviceSeekPenaltyProperty,
+        };
+        let root = volume_of(path).ok()?;
+        let letter = root.trim_start_matches(r"\\?\").trim_end_matches('\\');
+        if letter.len() != 2 || !letter.ends_with(':') {
+            return None;
+        }
+        // Asking needs no right to read the volume.
+        let volume = OpenOptions::new()
+            .access_mode(0)
+            .open(format!(r"\\.\{letter}"))
+            .ok()?;
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceSeekPenaltyProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let mut answer = DEVICE_SEEK_PENALTY_DESCRIPTOR::default();
+        let size = std::mem::size_of::<DEVICE_SEEK_PENALTY_DESCRIPTOR>() as u32;
+        let mut written = 0u32;
+        // SAFETY: `volume` is open for the whole call; the pointers are to
+        // `query` and `answer` with their sizes, and `written` is writable.
+        let ok = unsafe {
+            DeviceIoControl(
+                volume.as_raw_handle(),
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                std::ptr::from_ref(&query).cast(),
+                std::mem::size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                std::ptr::from_mut(&mut answer).cast(),
+                size,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        (ok != 0 && written >= size).then_some(answer.IncursSeekPenalty)
     }
 
     pub fn open_volume(dir: &Path) -> io::Result<File> {
