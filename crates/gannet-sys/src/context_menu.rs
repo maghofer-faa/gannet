@@ -247,7 +247,11 @@ mod tests {
             let selection: IObjectWithSelection = click.cast().unwrap();
             selection.SetSelection(&items).unwrap();
             click.Execute().unwrap();
-            assert_eq!(clicks.try_recv().unwrap(), selected);
+            // Windows writes out short names (RUNNER~1) in the paths it gives.
+            let full = |paths: &[PathBuf]| -> Vec<PathBuf> {
+                paths.iter().map(|p| p.canonicalize().unwrap()).collect()
+            };
+            assert_eq!(full(&clicks.try_recv().unwrap()), full(&selected));
             assert!(clicks.try_recv().is_err(), "one call for all");
 
             // The window is gone: Explorer hears that it did not work.
