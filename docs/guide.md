@@ -84,6 +84,14 @@ Alt+Right go back and forward, F5 reads the folder again, Ctrl+H shows hidden
 files. A share that does not answer holds nothing up: another folder can be opened
 meanwhile.
 
+With a device in From, **Browse…** opens the same picker in what that PC exports.
+Several files and folders of one folder can be picked there. They arrive under their
+own names, as from this PC (`gannet copy --from` puts what is in the folder into the
+target itself). **Add…**
+lists the devices as well while nothing of this PC is in From, as a transfer copies
+from one PC. A device lists up to 5000 files of a folder; one with more is
+copied whole.
+
 On Windows, the installer adds **Copy with gannet…** to the context menu of files
 and folders (a box in Setup, ticked at first). It opens gannet with a new transfer that
 holds everything selected, or adds one to the window that is already open; only the

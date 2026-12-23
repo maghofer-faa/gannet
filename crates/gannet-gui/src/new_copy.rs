@@ -192,7 +192,9 @@ impl NewCopyForm {
         self.set_text(Field::Peer, &job.from, window, cx);
         self.set_text(Field::Export, export, window, cx);
         self.set_text(Field::SubPath, sub, window, cx);
-        self.set_text(Field::Dest, &job.dest, window, cx);
+        self.values.set_landed(&job.dest);
+        let dest = self.values.get(Field::Dest).to_owned();
+        self.set_text(Field::Dest, &dest, window, cx);
         self.submit_error = None;
     }
 

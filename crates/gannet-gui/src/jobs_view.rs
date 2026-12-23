@@ -287,7 +287,6 @@ pub struct JobsView {
     device_search: Entity<gpui_kit::component::input::InputState>,
     _device_search: gpui_kit::Subscription,
     /// What a Source tile shows of a device's export, per draft.
-    tile_browse: std::collections::HashMap<u64, cards::TileBrowse>,
     /// Free and total space where a target folder is, by its path, and the
     /// paths asked about.
     disk_space: std::collections::HashMap<String, crate::agent_link::TargetSpace>,
@@ -541,7 +540,6 @@ impl JobsView {
             tile_modes: Default::default(),
             editing_dest: None,
             favorites_open: None,
-            tile_browse: Default::default(),
             counts: Default::default(),
             files_dialog: None,
             device_search,

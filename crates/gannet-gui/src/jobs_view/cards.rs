@@ -24,7 +24,7 @@ use super::JobsView;
 use crate::agent_link::TargetSpace;
 use crate::copy_form::{Field, FormValues};
 use crate::model::{JobRow, Pace, RowStatus, SpeedGraph, detail_title, human_bytes};
-use crate::picker::{self, Ask, Remember};
+use crate::picker::{self, Ask, Others, Picked, Remember, There};
 use crate::source_rows::{SourceRow, source_rows};
 
 /// What one row shows: its words, and what the pane needs besides (the job
@@ -56,7 +56,6 @@ struct DeviceChoice {
     address: String,
     fingerprint: String,
     detail: String,
-    exports: Vec<String>,
 }
 
 /// Sources, and the rows made of them.
@@ -75,16 +74,6 @@ pub struct DraftCount {
     pub page: Option<gannet_api::v1::PreviewPage>,
     pub asking: bool,
     pub asked: std::time::Instant,
-}
-
-/// Browsing a device's export in a Source tile: the folder shown and
-/// what is in it.
-#[derive(Debug, Clone, Default)]
-pub struct TileBrowse {
-    pub loading: bool,
-    pub folders: Vec<String>,
-    pub files: usize,
-    pub error: Option<String>,
 }
 
 /// Card ids of copies other PCs make from this one.
@@ -582,11 +571,11 @@ impl JobsView {
                     [one] if std::path::Path::new(one).is_file());
         tile_foot(cx)
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .children(listable.then(|| self.count_line(id)).flatten()),
+                h_flex().flex_1().min_w_0().overflow_hidden().children(
+                    listable
+                        .then(|| self.count_line(id, filters > 0, cx))
+                        .flatten(),
+                ),
             )
             .child(
                 Button::new(SharedString::from(format!("chip-more-{id}")))
@@ -694,7 +683,8 @@ impl JobsView {
         if values.send_to.is_some() {
             return None;
         }
-        let needs = self.counts.get(&id)?.page.as_ref()?.included_bytes;
+        let page = self.counts.get(&id)?.page.as_ref()?;
+        let needs = page.error.is_empty().then_some(page.included_bytes)?;
         let TargetSpace::There { free, .. } =
             *self.disk_space.get(values.get(Field::Dest).trim())?
         else {
@@ -755,7 +745,20 @@ impl JobsView {
             .then_some("Clear the device on the right first: transfers always involve this PC");
         let head = self.side_head("source", id, device, blocked, cx);
         if device {
-            return head.into_any_element();
+            let peer = values.get(Field::Peer).trim().to_owned();
+            return head
+                .when(!peer.is_empty(), |this| {
+                    this.child(
+                        Button::new(SharedString::from(format!("source-browse-{id}")))
+                            .small()
+                            .label("Browse…")
+                            .tooltip("Pick what to copy from it")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.browse_device(id, window, cx);
+                            })),
+                    )
+                })
+                .into_any_element();
         }
         head.child(
             Button::new(SharedString::from(format!("draft-add-{id}")))
@@ -894,7 +897,6 @@ impl JobsView {
                         address,
                         fingerprint: r.fingerprint.clone(),
                         detail,
-                        exports: r.exports.clone(),
                     },
                     why,
                 ))
@@ -931,73 +933,6 @@ impl JobsView {
             parts.push(format!("{unreachable} can't be reached"));
         }
         (!parts.is_empty()).then(|| capitalized(&parts.join(" · ")))
-    }
-
-    /// Show what is in `export`/`sub` of the device at `peer` in draft
-    /// `id`'s Source tile.
-    fn browse_tile(
-        &mut self,
-        id: u64,
-        peer: String,
-        export: String,
-        sub: String,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let (e, p) = (export.clone(), sub.clone());
-        self.edit_draft(id, window, cx, move |v| {
-            v.local = false;
-            v.set(Field::Export, e);
-            v.set(Field::SubPath, p);
-        });
-        self.load_tile(id, peer, export, sub, cx);
-    }
-
-    /// Ask what is in `export`/`sub` at `peer` for draft `id`'s Source tile.
-    fn load_tile(
-        &mut self,
-        id: u64,
-        peer: String,
-        export: String,
-        sub: String,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.tile_browse.insert(
-            id,
-            TileBrowse {
-                loading: true,
-                ..Default::default()
-            },
-        );
-        let answer = self.link.peer_dir(peer, export, sub);
-        cx.spawn(async move |this, cx| {
-            let result = answer
-                .await
-                .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
-            let _ = this.update(cx, |this, cx| {
-                let browse = match result {
-                    Ok(dir) => TileBrowse {
-                        loading: false,
-                        folders: dir
-                            .entries
-                            .iter()
-                            .filter(|e| e.dir)
-                            .map(|e| e.name.clone())
-                            .collect(),
-                        files: dir.entries.iter().filter(|e| !e.dir).count(),
-                        error: None,
-                    },
-                    Err(e) => TileBrowse {
-                        loading: false,
-                        error: Some(e),
-                        ..Default::default()
-                    },
-                };
-                this.tile_browse.insert(id, browse);
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     /// A list of devices inside a tile; picking one calls `pick`.
@@ -1124,22 +1059,15 @@ impl JobsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let address = d.address.clone();
-        let first = d.exports.first().cloned();
         self.edit_draft(id, window, cx, move |v| {
             v.local = false;
             v.send_to = None;
             v.move_sources = false;
-            v.set(Field::Peer, address);
+            v.set(Field::Peer, d.address);
             v.set(Field::Export, "");
             v.set(Field::SubPath, "");
         });
-        // One export: straight into it.
-        if d.exports.len() == 1
-            && let Some(export) = first
-        {
-            self.browse_tile(id, d.address, export, String::new(), window, cx);
-        }
+        self.browse_device(id, window, cx);
     }
 
     fn pick_target_device(
@@ -1168,7 +1096,6 @@ impl JobsView {
         room: usize,
         cx: &Context<'_, Self>,
     ) -> AnyElement {
-        let theme = cx.theme();
         let (src_device, _) = self.tile_devices(id, values);
         let frame = tile_frame(("from-tile", id), cx).when(src_device, |t| {
             t.border_color(crate::palette::semantic(cx).inbound.opacity(0.5))
@@ -1178,49 +1105,14 @@ impl JobsView {
             let rows = self.source_rows(&values.local_sources);
             let more = rows.len().saturating_sub(MANY_SOURCES);
             let list = tile_list(("from-list", id))
-                .children(rows.iter().take(MANY_SOURCES).enumerate().map(|(ix, row)| {
-                    let name = row.name.clone();
-                    // Beside the name, the frames and the button.
-                    let beside = name.chars().count()
-                        + row.frames.as_ref().map_or(0, |f| f.chars().count() + 2);
-                    let left = room.saturating_sub(beside + 8);
-                    let gone = row.paths.clone();
-                    h_flex()
-                        .h(TILE_ROW)
-                        .flex_none()
-                        .pl_2()
-                        .pr_1()
-                        .gap_2()
-                        .child(div().flex_none().max_w_1_2().truncate().child(name))
-                        .children(row.frames.clone().map(|frames| {
-                            div()
-                                .flex_none()
-                                .text_xs()
-                                .text_color(theme.drag_border)
-                                .child(frames)
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(theme.muted_foreground)
-                                .child(crate::model::fit_path(&row.parent, left)),
-                        )
-                        .child(
-                            Button::new(SharedString::from(format!("draft-{id}-source-{ix}")))
-                                .xsmall()
-                                .ghost()
-                                .icon(IconName::Close)
-                                .tooltip("Take it out")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    let gone = gone.clone();
-                                    this.edit_draft(id, window, cx, move |v| {
-                                        v.local_sources.retain(|p| !gone.contains(p));
-                                    });
-                                })),
-                        )
-                }))
+                .children(
+                    (rows.iter().take(MANY_SOURCES).enumerate()).map(|(ix, row)| {
+                        let gone = row.paths.clone();
+                        self.source_row(id, ix, row, room, cx, move |v| {
+                            v.local_sources.retain(|p| !gone.contains(p));
+                        })
+                    }),
+                )
                 .when(more > 0, |this| {
                     let more = crate::model::thousands(more as u64);
                     this.child(tile_hint(format!("and {more} more"), cx))
@@ -1246,8 +1138,68 @@ impl JobsView {
                 .into_any_element();
         }
         frame
-            .child(self.source_device(id, values, cx))
+            .child(self.source_device(id, values, room, cx))
             .child(foot)
+            .into_any_element()
+    }
+
+    /// A row of what is copied; `take_out` changes the draft when its button
+    /// is clicked.
+    fn source_row(
+        &self,
+        id: u64,
+        ix: usize,
+        row: &SourceRow,
+        room: usize,
+        cx: &Context<'_, Self>,
+        take_out: impl Fn(&mut FormValues) + 'static,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        // Beside the name, the frames and the button.
+        let beside =
+            row.name.chars().count() + row.frames.as_ref().map_or(0, |f| f.chars().count() + 2);
+        let left = room.saturating_sub(beside + 8);
+        h_flex()
+            .id(SharedString::from(format!("from-{id}-{ix}")))
+            .test_support()
+            .aria_label(row.name.clone())
+            .h(TILE_ROW)
+            .flex_none()
+            .pl_2()
+            .pr_1()
+            .gap_2()
+            .child(
+                div()
+                    .flex_none()
+                    .max_w_1_2()
+                    .truncate()
+                    .child(row.name.clone()),
+            )
+            .children(row.frames.clone().map(|frames| {
+                div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.drag_border)
+                    .child(frames)
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(theme.muted_foreground)
+                    .child(crate::model::fit_path(&row.parent, left)),
+            )
+            .child(
+                Button::new(SharedString::from(format!("draft-{id}-source-{ix}")))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Take it out")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.edit_draft(id, window, cx, &take_out);
+                    })),
+            )
             .into_any_element()
     }
 
@@ -1260,8 +1212,14 @@ impl JobsView {
         last.1.clone()
     }
 
-    /// A device's export: picked and browsed right in From.
-    fn source_device(&self, id: u64, values: &FormValues, cx: &Context<'_, Self>) -> AnyElement {
+    /// A device to copy from, and what was picked there.
+    fn source_device(
+        &self,
+        id: u64,
+        values: &FormValues,
+        room: usize,
+        cx: &Context<'_, Self>,
+    ) -> AnyElement {
         let theme = cx.theme();
         let tile = tile_list(("from-list", id));
         let peer = values.get(Field::Peer).trim().to_owned();
@@ -1283,24 +1241,21 @@ impl JobsView {
                 }))
                 .into_any_element();
         }
-        let choice = self
-            .device_choices(false, cx)
-            .into_iter()
-            .map(|(d, _)| d)
-            .find(|d| d.address == peer);
-        let name = choice.as_ref().map_or(peer.clone(), |d| d.name.clone());
-        let exports = choice.map(|d| d.exports).unwrap_or_default();
-        let export = values.get(Field::Export).trim().to_owned();
-        let sub = values
-            .get(Field::SubPath)
-            .trim()
-            .trim_matches('/')
-            .to_owned();
+        let known = (self.remote.read(cx).sources().into_iter()).find(|d| d.address == peer);
         let device_line = h_flex()
-            .px_2()
+            .h(TILE_ROW)
+            .flex_none()
+            .pl_2()
+            .pr_1()
             .gap_1p5()
-            .child(crate::ui::online_dot(true, cx))
-            .child(div().flex_1().text_sm().truncate().child(name))
+            .child(crate::ui::online_dot(known.is_some(), cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(known.map_or(peer, |d| d.name)),
+            )
             .child(
                 Button::new(("from-other", id))
                     .xsmall()
@@ -1308,7 +1263,6 @@ impl JobsView {
                     .label("Another device")
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
-                        this.tile_browse.remove(&id);
                         this.edit_draft(id, window, cx, |v| {
                             v.set(Field::Peer, "");
                             v.set(Field::Export, "");
@@ -1316,149 +1270,45 @@ impl JobsView {
                         });
                     })),
             );
+        let export = values.get(Field::Export).trim();
         if export.is_empty() {
-            // Its exports to choose from.
             return tile
                 .child(device_line)
-                .child(
-                    v_flex()
-                        .gap_0p5()
-                        .children(exports.into_iter().enumerate().map(|(ix, name)| {
-                            let (p, n) = (peer.clone(), name.clone());
-                            h_flex()
-                                .id(SharedString::from(format!("export-{id}-{ix}")))
-                                .test_support()
-                                .aria_label(name.clone())
-                                .gap_2()
-                                .px_2()
-                                .py_1()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.list_hover))
-                                .child(Icon::new(IconName::Folder).small())
-                                .child(div().text_sm().child(name))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.browse_tile(
-                                        id,
-                                        p.clone(),
-                                        n.clone(),
-                                        String::new(),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                        })),
-                )
+                .child(tile_hint("Browse… picks what to copy from it", cx))
                 .into_any_element();
         }
-        // Inside an export: where we are, its folders, and Up.
-        let browse = self.tile_browse.get(&id).cloned().unwrap_or_default();
-        let mut crumbs = vec![export.clone()];
-        crumbs.extend(sub.split('/').filter(|p| !p.is_empty()).map(str::to_owned));
-        let up = {
-            let (p, e, s) = (peer.clone(), export.clone(), sub.clone());
-            move |this: &mut Self, window: &mut Window, cx: &mut Context<'_, Self>| match s
-                .rsplit_once('/')
-            {
-                Some((parent, _)) => {
-                    this.browse_tile(id, p.clone(), e.clone(), parent.to_owned(), window, cx)
-                }
-                None if !s.is_empty() => {
-                    this.browse_tile(id, p.clone(), e.clone(), String::new(), window, cx)
-                }
-                None => {
-                    this.tile_browse.remove(&id);
-                    this.edit_draft(id, window, cx, |v| v.set(Field::Export, ""));
-                }
-            }
+        let sub = values.get(Field::SubPath).trim().trim_matches('/');
+        let folder = if sub.is_empty() {
+            export.to_owned()
+        } else {
+            format!("{export}/{sub}")
         };
+        let items = values.remote_items();
+        let paths: Vec<String> = match &items {
+            Some(items) => items.iter().map(|i| format!("{folder}/{i}")).collect(),
+            None => vec![folder.clone()],
+        };
+        let rows = self.source_rows(&paths);
+        let more = rows.len().saturating_sub(MANY_SOURCES);
+        let inside = folder.len() + 1;
+        let whole = items.is_none();
         tile.child(device_line)
-            .child(
-                h_flex()
-                    .gap_1()
-                    .child(
-                        Button::new(SharedString::from(format!("browse-up-{id}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(IconName::ArrowUp)
-                            .tooltip("Up one folder")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                up(this, window, cx);
-                            })),
-                    )
-                    .child(
-                        div()
-                            .id(("browse-path", id))
-                            .test_support()
-                            .min_w_0()
-                            .truncate()
-                            .text_base()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(crumbs.join(" › ")),
-                    ),
-            )
-            .child(match (&browse.error, browse.loading) {
-                (Some(e), _) => div()
-                    .text_xs()
-                    .text_color(crate::palette::semantic(cx).failed)
-                    .child(format!("Couldn't look inside: {e}"))
-                    .into_any_element(),
-                (None, true) => div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Looking…")
-                    .into_any_element(),
-                (None, false) => v_flex()
-                    .id(("browse-folders", id))
-                    .max_h(px(160.))
-                    .overflow_y_scroll()
-                    .gap_0p5()
-                    .children(browse.folders.iter().enumerate().map(|(ix, f)| {
-                        let (p, e) = (peer.clone(), export.clone());
-                        let deeper = if sub.is_empty() {
-                            f.clone()
+            .children(
+                (rows.iter().take(MANY_SOURCES).enumerate()).map(|(ix, row)| {
+                    let paths = row.paths.clone();
+                    self.source_row(id, ix, row, room, cx, move |v| {
+                        let gone = if whole {
+                            HashSet::new()
                         } else {
-                            format!("{sub}/{f}")
+                            paths.iter().map(|p| p[inside..].to_owned()).collect()
                         };
-                        h_flex()
-                            .id(SharedString::from(format!("folder-{id}-{ix}")))
-                            .test_support()
-                            .aria_label(f.clone())
-                            .gap_2()
-                            .px_2()
-                            .py_0p5()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.list_hover))
-                            .child(Icon::new(IconName::Folder).small())
-                            .child(div().text_sm().truncate().child(f.clone()))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.browse_tile(
-                                    id,
-                                    p.clone(),
-                                    e.clone(),
-                                    deeper.clone(),
-                                    window,
-                                    cx,
-                                );
-                            }))
-                    }))
-                    .child(
-                        div()
-                            .px_2()
-                            .text_xs()
-                            .text_color(theme.muted_foreground)
-                            .child(match (browse.folders.len(), browse.files) {
-                                (0, 0) => "Empty".to_owned(),
-                                (_, 0) => "This folder is copied, with all in it".to_owned(),
-                                (_, n) => format!(
-                                    "{n} file{} here · this folder is copied, with all in it",
-                                    if n == 1 { "" } else { "s" }
-                                ),
-                            }),
-                    )
-                    .into_any_element(),
+                        v.drop_items(&gone);
+                    })
+                }),
+            )
+            .when(more > 0, |this| {
+                let more = crate::model::thousands(more as u64);
+                this.child(tile_hint(format!("and {more} more"), cx))
             })
             .into_any_element()
     }
@@ -2087,19 +1937,34 @@ impl JobsView {
     }
 
     /// What draft `id` copies, as counted so far: "1,240 files · 5.2 GB",
-    /// or "1,240 → 980 files" with filters.
-    fn count_line(&self, id: u64) -> Option<AnyElement> {
+    /// or "1,240 → 980 files" when `filtered`; or why they
+    /// can't be.
+    fn count_line(&self, id: u64, filtered: bool, cx: &App) -> Option<AnyElement> {
         let page = self.counts.get(&id)?.page.as_ref()?;
+        let line = div()
+            .id(SharedString::from(format!("draft-count-{id}")))
+            .test_support()
+            .min_w_0()
+            .truncate();
+        if !page.error.is_empty() {
+            let why = SharedString::from(page.error.clone());
+            return Some(
+                line.text_color(crate::palette::semantic(cx).failed)
+                    .child("Couldn't look inside")
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(why.clone()).build(window, cx)
+                    })
+                    .into_any_element(),
+            );
+        }
         let more = if page.complete { "" } else { "+" };
-        let text = if page.included == page.files {
-            format!(
-                "{} \u{b7} {}",
-                match more {
-                    "" => crate::model::files_text(page.files),
-                    _ => format!("{}+ files", crate::model::thousands(page.files)),
-                },
-                human_bytes(page.bytes)
-            )
+        // What was picked in a device's folder is all there is to it.
+        let text = if page.included == page.files || !filtered {
+            let files = match more {
+                "" => crate::model::files_text(page.included),
+                _ => format!("{}+ files", crate::model::thousands(page.included)),
+            };
+            format!("{files} \u{b7} {}", human_bytes(page.included_bytes))
         } else {
             format!(
                 "{}{more} \u{2192} {} \u{b7} {}",
@@ -2108,42 +1973,12 @@ impl JobsView {
                 human_bytes(page.included_bytes)
             )
         };
-        Some(
-            div()
-                .id(SharedString::from(format!("draft-count-{id}")))
-                .test_support()
-                .flex_none()
-                .child(text)
-                .into_any_element(),
-        )
+        Some(line.child(text).into_any_element())
     }
 
     /// Count what each draft copying files on this PC takes, again when its
     /// sources or filters change; while the agent lists, ask again.
     pub(super) fn ask_counts(&mut self, cx: &mut Context<'_, Self>) {
-        // A device's folder kept in a draft (from an earlier run): its
-        // Source tile shows what is in it.
-        let unbrowsed: Vec<(u64, String, String, String)> = self
-            .drafts
-            .list()
-            .iter()
-            .filter(|d| !d.values.local && !self.tile_browse.contains_key(&d.id))
-            .filter_map(|d| {
-                let v = &d.values;
-                let (peer, export) = (v.get(Field::Peer).trim(), v.get(Field::Export).trim());
-                (!peer.is_empty() && !export.is_empty()).then(|| {
-                    (
-                        d.id,
-                        peer.to_owned(),
-                        export.to_owned(),
-                        v.get(Field::SubPath).trim().trim_matches('/').to_owned(),
-                    )
-                })
-            })
-            .collect();
-        for (id, peer, export, sub) in unbrowsed {
-            self.load_tile(id, peer, export, sub, cx);
-        }
         let now = std::time::Instant::now();
         let mut wanted = Vec::new();
         for d in self.drafts.list() {
@@ -2238,10 +2073,57 @@ impl JobsView {
             .and_then(|d| d.values.local_sources.last())
             .and_then(|p| std::path::Path::new(p).parent())
             .map_or(String::new(), |p| p.to_string_lossy().into_owned());
-        let ask = Ask::sources().starting(&beside);
+        // A transfer copies from one PC: the others are offered while
+        // nothing of this one is in it, and it isn't sent to one.
+        let open = (self.drafts.get(id))
+            .is_some_and(|d| d.values.local_sources.is_empty() && d.values.send_to.is_none());
+        self.pick_sources(id, Ask::sources().starting(&beside), open, window, cx);
+    }
+
+    /// Pick what draft `id` copies from its device.
+    fn browse_device(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(v) = self.drafts.get(id).map(|d| d.values.clone()) else {
+            return;
+        };
+        let address = v.get(Field::Peer).trim().to_owned();
+        let known = (self.remote.read(cx).sources().into_iter()).find(|d| d.address == address);
+        let mut root = v.get(Field::Export).trim().to_owned();
+        if let (true, Some([one])) = (root.is_empty(), known.as_ref().map(|d| &d.exports[..])) {
+            // One export: straight into it.
+            root.clone_from(one);
+        }
+        let there = There {
+            device: known.map_or_else(|| address.clone(), |d| d.name),
+            address,
+            root,
+            path: (v.get(Field::SubPath).trim().trim_matches('/')).to_owned(),
+        };
+        self.pick_sources(id, Ask::from_device(there), true, window, cx);
+    }
+
+    fn pick_sources(
+        &mut self,
+        id: u64,
+        ask: Ask,
+        devices: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let others = devices.then(|| Others {
+            link: self.link.clone(),
+            remote: self.remote.clone(),
+        });
         let this = cx.weak_entity();
-        picker::open(ask, window, cx, move |paths, window, cx| {
-            let _ = this.update(cx, |this, cx| this.add_sources(id, &paths, window, cx));
+        picker::show(ask, others, window, cx, move |picked, window, cx| {
+            let _ = this.update(cx, |this, cx| match picked {
+                Picked::Here(paths) => {
+                    this.tile_modes.entry(id).or_default().0 = false;
+                    this.add_sources(id, &paths, window, cx);
+                }
+                Picked::There(there, taken) => {
+                    this.edit_draft(id, window, cx, |v| v.take_from(&there, taken));
+                }
+            });
         });
     }
 
