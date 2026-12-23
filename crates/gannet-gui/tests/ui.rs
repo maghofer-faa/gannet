@@ -2696,6 +2696,15 @@ async fn a_dropped_draft_waits_until_started(cx: &mut TestAppContext) {
     click(cx, handle, &format!("dest-edit-{draft}"));
     type_into(cx, handle, field_id(Field::Dest), dest);
     assert!(!shown(cx, handle, "draft-missing"));
+    // Enter takes the path and starts nothing.
+    press(cx, handle, "enter");
+    assert!(!shown(cx, handle, &field_id(Field::Dest)));
+    assert!(agent.submitted.lock().unwrap().is_empty());
+    cx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!((v.shown_draft(), v.drafts().len()), (Some(draft), 1));
+        assert_eq!(v.drafts()[0].values.get(Field::Dest), dest);
+    });
     click(cx, handle, "new-copy-start");
     pump(cx, &view, |v| v.drafts().is_empty());
     let sent = agent.submitted.lock().unwrap()[0].clone();
