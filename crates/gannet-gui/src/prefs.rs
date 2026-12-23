@@ -69,6 +69,10 @@ pub struct Prefs {
     /// The version whose installation began, until a window has said how it
     /// went.
     pub update_begun: Option<Version>,
+    /// The folder files were last added from.
+    pub browse_from: Option<String>,
+    /// The folder a target was last picked in.
+    pub browse_to: Option<String>,
 }
 
 impl Global for Prefs {}
@@ -127,6 +131,8 @@ impl Prefs {
                 }
                 "update_dismissed" => prefs.update_dismissed = Version::parse(value),
                 "update_begun" => prefs.update_begun = Version::parse(value),
+                "browse_from" => prefs.browse_from = Some(value.to_owned()),
+                "browse_to" => prefs.browse_to = Some(value.to_owned()),
                 _ => {}
             }
         }
@@ -175,6 +181,15 @@ impl Prefs {
         }
         if let Some(version) = self.update_begun {
             text += &format!("update_begun = {version}\n");
+        }
+        for (key, folder) in [
+            ("browse_from", &self.browse_from),
+            ("browse_to", &self.browse_to),
+        ] {
+            // One with a line break in its name can't be kept.
+            if let Some(folder) = folder.as_ref().filter(|f| !f.contains('\n')) {
+                text += &format!("{key} = {folder}\n");
+            }
         }
         text
     }
@@ -267,6 +282,8 @@ mod tests {
             update_checked: Version::parse("0.4.0").map(|v| (1_797_000_000, v)),
             update_dismissed: Version::parse("0.4.0"),
             update_begun: Version::parse("0.5.0"),
+            browse_from: Some("/mnt/scans = new".into()),
+            browse_to: Some(r"\\nas\archive".into()),
         };
         assert_eq!(Prefs::parse(&prefs.text()), prefs);
         let console = Prefs {

@@ -4,11 +4,30 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
+use gpui_kit::{App, Global};
+
 /// The favorite folders and where they are kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Favorites {
     path: Option<PathBuf>,
     places: Vec<String>,
+}
+
+impl Global for Favorites {}
+
+/// The favorites (none when none were set up).
+pub fn current(cx: &App) -> &Favorites {
+    static NONE: Favorites = Favorites {
+        path: None,
+        places: Vec::new(),
+    };
+    cx.try_global().unwrap_or(&NONE)
+}
+
+/// Give `place` a star, or take it away, wherever the favorites show.
+pub fn toggle(cx: &mut App, place: &str) -> Result<(), String> {
+    (cx.default_global::<Favorites>().toggle(place))
+        .map_err(|e| format!("Couldn't save the favorites: {e}"))
 }
 
 impl Favorites {

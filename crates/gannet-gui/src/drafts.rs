@@ -260,7 +260,10 @@ pub fn row(d: &Draft) -> JobRow {
         match v.local_sources.as_slice() {
             [] => "New transfer".to_owned(),
             [one] => file_name(one),
-            [first, rest @ ..] => format!("{} +{} more", file_name(first), rest.len()),
+            [first, rest @ ..] => {
+                let more = crate::model::thousands(rest.len() as u64);
+                format!("{} +{more} more", file_name(first))
+            }
         }
     } else {
         let export = v.get(Field::Export).trim();

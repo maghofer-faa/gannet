@@ -72,6 +72,18 @@ a device: the other PC is then offered only the rest. Files dragged onto From or
 To go there, and onto the table above, into a new transfer; dropped onto a
 favorite shown while dragging, they are copied there at once.
 
+**Add…** in From picks files and folders together, **Browse…** in To one folder;
+both open gannet's own picker, as does everything else that asks for a folder.
+At its left are the favorites, the user's folders and the drives with their free
+space. The frames of an image sequence are one row, which the arrow beside it
+takes apart. Typing filters what is shown and selects the first that fits; Enter
+opens a folder or takes files, Backspace goes up, Ctrl+Enter takes what is
+selected, or the open folder if nothing is. Ctrl+V goes to a copied path and
+Ctrl+L lets one be typed, `\\server` for the shares of a server too. Alt+Left and
+Alt+Right go back and forward, F5 reads the folder again, Ctrl+H shows hidden
+files. A share that does not answer holds nothing up: another folder can be opened
+meanwhile.
+
 On Windows, the installer adds **Copy with gannet…** to the context menu of files
 and folders (a box in Setup, ticked at first). It opens gannet with a new transfer that
 holds everything selected, or adds one to the window that is already open; only the
@@ -83,8 +95,8 @@ entries of other programs have it too. Drives don't have it.
 menu does not reach such a window. Recent senders are offered as shortcuts
 (kept in `%LOCALAPPDATA%\gannet\gui\recent-peers.txt`, or
 `~/.local/state/gannet/gui/` elsewhere). In the same folder, `favorites.txt`
-keeps the favorite targets, one path per line, and `prefs.txt` the window's
-place and size.
+keeps the favorites, one path per line, and `prefs.txt` the window's place and
+size and the folders last picked in.
 
 ## Settings and who may use the agent
 

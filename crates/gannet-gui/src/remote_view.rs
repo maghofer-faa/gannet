@@ -29,13 +29,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window, div,
-    prelude::FluentBuilder as _, px,
+    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::agent_link::{AgentLink, DropCommand, TrustCommand};
 use crate::model::human_bytes;
+use crate::picker::{self, Ask, Remember};
 use crate::ui::field_error;
 
 /// First peer protocol that takes drops.
@@ -74,6 +74,11 @@ pub struct PairingCard {
     pub waiting: bool,
     /// Why it did not work, once it did not.
     pub failed: Option<String>,
+}
+
+/// Picks a folder to export, starting in `now`.
+fn export_folder(now: &str) -> Ask {
+    Ask::folder("Export a folder", "Export", "Export").starting(now)
 }
 
 /// `why` as a sentence: a capital first letter and a full stop.
@@ -696,23 +701,26 @@ impl RemoteView {
     /// Share another folder: ask for it; it is named after the folder and
     /// shown to trusted PCs only.
     fn add_export(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Export".into()),
+        self.pick_folder(export_folder(""), window, cx, |this, dir, window, cx| {
+            this.add_export_at(dir, window, cx);
         });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = answer.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let path = dir.to_string_lossy().into_owned();
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.add_export_at(path, window, cx);
-                });
+    }
+
+    /// Pick one folder of this PC, for `then`.
+    fn pick_folder(
+        &self,
+        ask: Ask,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+        then: impl Fn(&mut Self, String, &mut Window, &mut Context<'_, Self>) + 'static,
+    ) {
+        let this = cx.weak_entity();
+        picker::open(ask, window, cx, move |paths, window, cx| {
+            if let Some(dir) = paths.into_iter().next() {
+                let dir = dir.to_string_lossy().into_owned();
+                let _ = this.update(cx, |this, cx| then(this, dir, window, cx));
             }
-        })
-        .detach();
+        });
     }
 
     /// Export the folder at `path`, named after it (made unique).
@@ -773,44 +781,26 @@ impl RemoteView {
 
     /// Point export `ix` at another folder.
     fn browse_export(&mut self, ix: usize, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Export".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = answer.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let path = dir.to_string_lossy().into_owned();
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.change_export(ix, Some(Box::new(move |e| e.path = path)), window, cx);
-                });
-            }
-        })
-        .detach();
+        let now = (self.exports())
+            .and_then(|e| e.get(ix))
+            .map_or(String::new(), |e| e.path.clone());
+        self.pick_folder(
+            export_folder(&now),
+            window,
+            cx,
+            move |this, path, window, cx| {
+                this.change_export(ix, Some(Box::new(move |e| e.path = path)), window, cx);
+            },
+        );
     }
 
     /// Ask for the folder received transfers go to.
     fn browse_receive(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Receive here".into()),
+        let now = (self.settings.as_ref()).map_or(String::new(), |s| s.receive_folder.clone());
+        let ask = Ask::folder("Receive transfers in", "Receive here", "Receive in").starting(&now);
+        self.pick_folder(ask, window, cx, |this, dir, window, cx| {
+            this.save_receive(move |s| s.receive_folder = dir, window, cx);
         });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = answer.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    let dir = dir.to_string_lossy().into_owned();
-                    this.save_receive(move |s| s.receive_folder = dir, window, cx);
-                });
-            }
-        })
-        .detach();
     }
 
     /// Take what the agent reported last.
@@ -1044,28 +1034,22 @@ impl RemoteView {
             );
             return;
         }
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Put it here".into()),
+        let ask = Ask::folder(
+            format!("Put what {from} sends in"),
+            "Put it here",
+            "Put it in",
+        )
+        .starting(&card.dest)
+        .remembering(Remember::To);
+        self.pick_folder(ask, window, cx, move |this, dir, window, cx| {
+            this.drop_command(
+                format!("offer-{id}"),
+                DropCommand::Accept(id, dir),
+                format!("accept what {from} sends"),
+                window,
+                cx,
+            );
         });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = answer.await
-                && let Some(dir) = paths.into_iter().next()
-            {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.drop_command(
-                        format!("offer-{id}"),
-                        DropCommand::Accept(id, dir.display().to_string()),
-                        format!("accept what {from} sends"),
-                        window,
-                        cx,
-                    );
-                });
-            }
-        })
-        .detach();
     }
 
     /// Visible, but only to programs on this PC (listening on loopback).

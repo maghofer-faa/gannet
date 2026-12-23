@@ -2,6 +2,9 @@
 //! sent or offered, another PC's copy from this one), and setting up a
 //! draft in the pane below.
 
+use std::collections::HashSet;
+use std::rc::Rc;
+
 use gannet_api::v1::{DropState, JobStatus, Outbound, SentDrop};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -12,15 +15,17 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathBuilder, PathPromptOptions, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, Window, canvas, div, linear_color_stop, linear_gradient, point,
-    prelude::FluentBuilder as _, px,
+    PathBuilder, SharedString, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _,
+    Window, canvas, div, linear_color_stop, linear_gradient, point, prelude::FluentBuilder as _,
+    px,
 };
 
 use super::JobsView;
 use crate::agent_link::TargetSpace;
 use crate::copy_form::{Field, FormValues};
 use crate::model::{JobRow, Pace, RowStatus, SpeedGraph, detail_title, human_bytes};
+use crate::picker::{self, Ask, Remember};
+use crate::source_rows::{SourceRow, source_rows};
 
 /// What one row shows: its words, and what the pane needs besides (the job
 /// itself, its speed, a draft's values).
@@ -53,6 +58,12 @@ struct DeviceChoice {
     detail: String,
     exports: Vec<String>,
 }
+
+/// Sources, and the rows made of them.
+pub type SourceRows = (Vec<String>, Rc<Vec<SourceRow>>);
+
+/// Rows shown in From; more are only counted.
+const MANY_SOURCES: usize = 200;
 
 /// More devices than this in a tile: a search field shows.
 const MANY_DEVICES: usize = 6;
@@ -747,19 +758,12 @@ impl JobsView {
             return head.into_any_element();
         }
         head.child(
-            Button::new(("draft-add-folder", id))
+            Button::new(SharedString::from(format!("draft-add-{id}")))
                 .small()
-                .label("Add folder…")
+                .label("Add…")
+                .tooltip("Pick files and folders")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.add_to_draft(id, true, window, cx);
-                })),
-        )
-        .child(
-            Button::new(("draft-add", id))
-                .small()
-                .label("Add files…")
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.add_to_draft(id, false, window, cx);
+                    this.add_to_draft(id, window, cx);
                 })),
         )
         .into_any_element()
@@ -800,7 +804,7 @@ impl JobsView {
                 })),
         )
         .child(
-            Button::new(("dest-browse", id))
+            Button::new(SharedString::from(format!("dest-browse-{id}")))
                 .small()
                 .label("Browse…")
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1171,20 +1175,16 @@ impl JobsView {
         });
         let foot = self.source_foot(id, values, cx);
         if !src_device {
-            let sources = values.local_sources.clone();
+            let rows = self.source_rows(&values.local_sources);
+            let more = rows.len().saturating_sub(MANY_SOURCES);
             let list = tile_list(("from-list", id))
-                .children(sources.into_iter().enumerate().map(|(ix, path)| {
-                    let whole = std::path::Path::new(&path);
-                    let name = whole
-                        .file_name()
-                        .map_or(path.clone(), |n| n.to_string_lossy().into_owned());
-                    let parent = whole
-                        .parent()
-                        .map(|p| p.to_string_lossy().into_owned())
-                        .unwrap_or_default();
-                    // Beside the name and the button.
-                    let left = room.saturating_sub(name.chars().count() + 8);
-                    let gone = path.clone();
+                .children(rows.iter().take(MANY_SOURCES).enumerate().map(|(ix, row)| {
+                    let name = row.name.clone();
+                    // Beside the name, the frames and the button.
+                    let beside = name.chars().count()
+                        + row.frames.as_ref().map_or(0, |f| f.chars().count() + 2);
+                    let left = room.saturating_sub(beside + 8);
+                    let gone = row.paths.clone();
                     h_flex()
                         .h(TILE_ROW)
                         .flex_none()
@@ -1192,13 +1192,20 @@ impl JobsView {
                         .pr_1()
                         .gap_2()
                         .child(div().flex_none().max_w_1_2().truncate().child(name))
+                        .children(row.frames.clone().map(|frames| {
+                            div()
+                                .flex_none()
+                                .text_xs()
+                                .text_color(theme.drag_border)
+                                .child(frames)
+                        }))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .truncate()
                                 .text_color(theme.muted_foreground)
-                                .child(crate::model::fit_path(&parent, left)),
+                                .child(crate::model::fit_path(&row.parent, left)),
                         )
                         .child(
                             Button::new(SharedString::from(format!("draft-{id}-source-{ix}")))
@@ -1209,11 +1216,15 @@ impl JobsView {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     let gone = gone.clone();
                                     this.edit_draft(id, window, cx, move |v| {
-                                        v.local_sources.retain(|p| *p != gone);
+                                        v.local_sources.retain(|p| !gone.contains(p));
                                     });
                                 })),
                         )
                 }))
+                .when(more > 0, |this| {
+                    let more = crate::model::thousands(more as u64);
+                    this.child(tile_hint(format!("and {more} more"), cx))
+                })
                 .child(tile_hint("Drop files or folders here", cx));
             return frame
                 // Files and folders dropped here are added.
@@ -1226,20 +1237,8 @@ impl JobsView {
                     cx.listener(move |this, paths: &gpui_kit::ExternalPaths, window, cx| {
                         cx.stop_propagation();
                         this.files_over = false;
-                        let paths: Vec<String> = paths
-                            .paths()
-                            .iter()
-                            .map(|p| p.to_string_lossy().into_owned())
-                            .collect();
                         this.tile_modes.entry(id).or_default().0 = false;
-                        this.edit_draft(id, window, cx, move |v| {
-                            v.local = true;
-                            for p in paths {
-                                if !v.local_sources.contains(&p) {
-                                    v.local_sources.push(p);
-                                }
-                            }
-                        });
+                        this.add_sources(id, paths.paths(), window, cx);
                     }),
                 )
                 .child(list)
@@ -1250,6 +1249,15 @@ impl JobsView {
             .child(self.source_device(id, values, cx))
             .child(foot)
             .into_any_element()
+    }
+
+    /// The rows for `sources`, made anew only when those changed.
+    fn source_rows(&self, sources: &[String]) -> Rc<Vec<SourceRow>> {
+        let mut last = self.source_rows.borrow_mut();
+        if last.0 != sources {
+            *last = (sources.to_vec(), Rc::new(source_rows(sources)));
+        }
+        last.1.clone()
     }
 
     /// A device's export: picked and browsed right in From.
@@ -1592,7 +1600,7 @@ impl JobsView {
         star: SharedString,
         cx: &Context<'_, Self>,
     ) -> gpui_kit::Div {
-        let starred = self.favorites.contains(place);
+        let starred = crate::favorites::current(cx).contains(place);
         let to = place.to_owned();
         h_flex()
             .h(TILE_ROW)
@@ -1644,7 +1652,7 @@ impl JobsView {
         cx: &Context<'_, Self>,
     ) -> Vec<AnyElement> {
         let theme = cx.theme();
-        let places = self.favorites.places();
+        let places = crate::favorites::current(cx).places();
         if places.is_empty() {
             let text = "No favorites yet. Choose a target folder, then click the star beside it.";
             return vec![tile_hint(text, cx).into_any_element()];
@@ -1706,15 +1714,10 @@ impl JobsView {
 
     /// Give `place` a star, or take it away.
     pub fn toggle_favorite(&mut self, place: &str, cx: &mut Context<'_, Self>) {
-        if let Err(e) = self.favorites.toggle(place) {
-            self.problem = Some(format!("Couldn't save the favorites: {e}"));
+        if let Err(e) = crate::favorites::toggle(cx, place) {
+            self.problem = Some(e);
         }
         cx.notify();
-    }
-
-    /// The favorite folders.
-    pub fn favorites(&self) -> &[String] {
-        self.favorites.places()
     }
 
     /// Sending needs this PC reachable (the other PC copies from it): say
@@ -2228,58 +2231,62 @@ impl JobsView {
         self.refresh(cx);
     }
 
-    /// Ask for files to add to draft `id`.
-    fn add_to_draft(
+    /// Pick files and folders to add to draft `id`.
+    fn add_to_draft(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+        // Beside what was added last.
+        let beside = (self.drafts.get(id))
+            .and_then(|d| d.values.local_sources.last())
+            .and_then(|p| std::path::Path::new(p).parent())
+            .map_or(String::new(), |p| p.to_string_lossy().into_owned());
+        let ask = Ask::sources().starting(&beside);
+        let this = cx.weak_entity();
+        picker::open(ask, window, cx, move |paths, window, cx| {
+            let _ = this.update(cx, |this, cx| this.add_sources(id, &paths, window, cx));
+        });
+    }
+
+    /// Add `paths` to what draft `id` copies, each once.
+    fn add_sources(
         &mut self,
         id: u64,
-        folders: bool,
+        paths: &[std::path::PathBuf],
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: !folders,
-            directories: folders,
-            multiple: true,
-            prompt: Some("Copy".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = answer.await {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.edit_draft(id, window, cx, |v| {
-                        for p in paths {
-                            let p = p.to_string_lossy().into_owned();
-                            if !v.local_sources.contains(&p) {
-                                v.local_sources.push(p);
-                            }
-                        }
-                    });
-                });
+        self.edit_draft(id, window, cx, |v| {
+            v.local = true;
+            let mut there: HashSet<String> = v.local_sources.iter().cloned().collect();
+            for p in paths {
+                let p = p.to_string_lossy().into_owned();
+                if there.insert(p.clone()) {
+                    v.local_sources.push(p);
+                }
             }
-        })
-        .detach();
+        });
     }
 
-    /// Ask for a folder to copy draft `id` into.
+    /// Pick a folder to copy draft `id` into.
     fn browse_draft_dest(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Copy here".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = answer.await
-                && let Some(dest) = paths.into_iter().next()
-            {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.favorites_open = None;
-                    this.edit_draft(id, window, cx, |v| {
-                        v.set(Field::Dest, dest.to_string_lossy().into_owned());
-                    });
+        let dest = if self.panel_draft == Some(id) {
+            (self.new_copy.read(cx).values().get(Field::Dest)).to_owned()
+        } else {
+            String::new()
+        };
+        let ask = Ask::folder("Copy to", "Copy here", "Copy to")
+            .starting(&dest)
+            .remembering(Remember::To);
+        let this = cx.weak_entity();
+        picker::open(ask, window, cx, move |paths, window, cx| {
+            let Some(dest) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.favorites_open = None;
+                this.edit_draft(id, window, cx, |v| {
+                    v.set(Field::Dest, dest.to_string_lossy().into_owned());
                 });
-            }
-        })
-        .detach();
+            });
+        });
     }
 
     /// Start draft `id`. It gives way to its job; if the form finds
@@ -2443,10 +2450,10 @@ fn tile_foot(cx: &App) -> gpui_kit::Div {
 }
 
 /// What can be done in a From or To box.
-fn tile_hint(text: &'static str, cx: &App) -> impl IntoElement {
+fn tile_hint(text: impl Into<SharedString>, cx: &App) -> impl IntoElement {
     div()
         .px_2()
         .py_1()
         .text_color(cx.theme().muted_foreground)
-        .child(text)
+        .child(text.into())
 }
