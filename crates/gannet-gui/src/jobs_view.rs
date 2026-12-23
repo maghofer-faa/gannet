@@ -2042,7 +2042,7 @@ impl JobsView {
             .min_w_0()
             // The library's bar grows with what is in it, and would push the
             // window's own buttons out.
-            .max_w(crate::ui::content_size(window).width - TITLE_BAR_KEPT)
+            .max_w(crate::ui::content_size(window).width - crate::ui::title_bar_kept(window, cx))
             .overflow_hidden()
             .gap_3()
             .pr_2()
@@ -2505,9 +2505,6 @@ impl Render for JobsView {
 
 /// Below this width (in rem) the toolbar leaves out words.
 const NARROW_REMS: f32 = 66.;
-
-/// What the title bar keeps for the window's own buttons and its start edge.
-const TITLE_BAR_KEPT: gpui_kit::Pixels = gpui_kit::px(120.);
 
 /// The pane's share of the window's height until it is dragged, and the least
 /// of each part.
