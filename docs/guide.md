@@ -199,9 +199,9 @@ brings the rows back.
 **New transfer** adds a draft and sets it up in the lower part: From and To side
 by side, each either this PC or a device, with an arrow between them that says
 what happens (gray until both are chosen) and the `gannet copy` options below.
-The star beside the target makes it a favorite. **Favorites** lists those
-with their free space: a click on one makes it the target, a click on its star
-takes it out of the list. The line at the bottom of From says how much is
+The star beside a target makes it a favorite. **Favorites** lists those
+with their free space: a click on one makes it the target, a tick adds it to the
+others, a click on its star takes it out of the list. The line at the bottom of From says how much is
 copied, the one at the bottom of To where it arrives and whether it fits.
 **Files & Filters**, in From, shows the
 folders as a tree to tick, and leaves files out by type, frame range, size or
@@ -210,7 +210,12 @@ a device: the other PC is then offered only the rest. Files dragged onto From or
 To go there, and onto the table above, into a new transfer; dropped onto a
 favorite shown while dragging, they are copied there at once.
 
-**Add…** in From picks files and folders together, **Browse…** in To one folder;
+To takes several folders, which get the same files at once (see [Several
+targets](#several-targets)): each **Add…**, dropped folder, pasted path (Ctrl+V) or
+tick in Favorites adds one, the cross beside a target takes it out. If one may be too
+full, Start asks whether to leave it out until there is room.
+
+**Add…** in From picks files and folders together, in To one folder;
 both open gannet's own picker, as does everything else that asks for a folder.
 At its left are the favorites, the user's folders and the drives with their free
 space. The frames of an image sequence are one row, which the arrow beside it

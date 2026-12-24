@@ -2,7 +2,7 @@
 //! sent or offered, another PC's copy from this one), and setting up a
 //! draft in the pane below.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use gannet_api::v1::{CopyEnd, DropState, JobStatus, Outbound, SentDrop};
@@ -324,7 +324,7 @@ impl Card {
     /// Where it goes: a folder on this PC, or the other PC.
     pub fn to(&self) -> String {
         match &self.draft {
-            Some(_) if self.row.dest.is_empty() => self.row.dest_short.clone(),
+            Some(v) if v.dests().len() != 1 => self.row.dest_short.clone(),
             Some(v) if v.send_to.is_some() => self.row.dest_short.clone(),
             _ => self.row.dest.clone(),
         }
@@ -472,7 +472,7 @@ impl JobsView {
     pub fn change_target(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.copy_again(id, window, cx);
         if let Some(draft) = self.panel_draft {
-            self.browse_draft_dest(draft, window, cx);
+            self.browse_draft_dest(draft, true, window, cx);
         }
     }
 
@@ -654,11 +654,8 @@ impl JobsView {
         let theme = cx.theme();
         let id = card.row.id;
         let missing = crate::drafts::missing(values).or_else(|| {
-            matches!(
-                self.target_problem(id, values),
-                Some(TargetProblem::Gone(_))
-            )
-            .then_some("target can't be reached")
+            self.is_target_gone(id, values)
+                .then_some("target can't be reached")
         });
         let moving = values.local && values.move_sources;
         h_flex()
@@ -723,20 +720,25 @@ impl JobsView {
             )
     }
 
-    /// "Fits, 1.5 TB left after", once both sizes are known.
+    /// "Fits, 1.5 TB left after", once all sizes are known.
     fn fits(&self, id: u64, values: &FormValues) -> Option<String> {
         if values.send_to.is_some() {
             return None;
         }
         let page = self.counts.get(&id)?.page.as_ref()?;
         let needs = page.error.is_empty().then_some(page.included_bytes)?;
-        let TargetSpace::There { free, .. } =
-            *self.disk_space.get(values.get(Field::Dest).trim())?
-        else {
-            return None;
-        };
-        let left = free.checked_sub(needs)?;
-        Some(format!("Fits, {} left after", human_bytes(left)))
+        let dests = values.dests();
+        let mut left = 0;
+        for dest in &dests {
+            let TargetSpace::There { free, .. } = *self.disk_space.get(*dest)? else {
+                return None;
+            };
+            left = free.checked_sub(needs)?;
+        }
+        Some(match dests.len() {
+            1 => format!("Fits, {} left after", human_bytes(left)),
+            _ => "Fits on all".to_owned(),
+        })
     }
 
     /// "From" or "To" with its This PC | Device switch.
@@ -833,7 +835,10 @@ impl JobsView {
                 .ghost()
                 .icon(gpui_kit::assets::IconName::Pencil)
                 .tooltip(crate::jobs_view::shortcut_hint(
-                    "Type the path, or paste one",
+                    match values.dests().len() {
+                        0 | 1 => "Type the path, or paste one",
+                        _ => "Type the path of the last target, or paste one more",
+                    },
                     "V",
                 ))
                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -853,9 +858,10 @@ impl JobsView {
         .child(
             Button::new(SharedString::from(format!("dest-browse-{id}")))
                 .small()
-                .label("Browse…")
+                .label("Add…")
+                .tooltip("Pick a folder to copy to; several get the same files at once")
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.browse_draft_dest(id, window, cx);
+                    this.browse_draft_dest(id, false, window, cx);
                 })),
         )
         .into_any_element()
@@ -1415,41 +1421,56 @@ impl JobsView {
             };
             return frame.child(list).into_any_element();
         }
-        let dest = values.get(Field::Dest).trim().to_owned();
+        let dests = values.dests();
         let choosing = self.favorites_open == Some(id);
         let editing = bound && self.editing_dest == Some(id);
         let rows = if choosing {
-            self.favorite_rows(id, &dest, room, cx)
-        } else if dest.is_empty() {
+            self.favorite_rows(id, values, room, cx)
+        } else if dests.is_empty() {
             vec![
                 tile_hint(
-                    "Choose a folder with Favorites or Browse…, drop one here, or paste its path",
+                    "Choose a folder with Favorites or Add…, drop one here, or paste its path. \
+                     Several folders get the same files at once.",
                     cx,
                 )
                 .into_any_element(),
             ]
         } else {
-            vec![
-                self.place_row(
-                    &dest,
-                    room,
-                    SharedString::from(format!("star-{id}")),
-                    false,
-                    cx,
-                )
-                .id(SharedString::from(format!("dest-{id}")))
-                .test_support()
-                .into_any_element(),
-            ]
+            let several = dests.len() > 1;
+            let problems = match several {
+                true => self.target_problems(id, values),
+                false => Vec::new(),
+            };
+            let row = |(ix, dest): (usize, &&str)| {
+                let star = SharedString::from(format!("star-{id}-{ix}"));
+                let problem = problems.iter().find(|(d, _)| d == dest);
+                let gone = (*dest).to_owned();
+                self.place_row(dest, room, star, false, problem.map(|(_, p)| p), cx)
+                    .id(SharedString::from(format!("dest-{id}-{ix}")))
+                    .test_support()
+                    .aria_label((*dest).to_owned())
+                    .child(
+                        Button::new(SharedString::from(format!("dest-remove-{id}-{ix}")))
+                            .xsmall()
+                            .ghost()
+                            .icon(IconName::Close)
+                            .tooltip("Take this target out")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.edit_draft(id, window, cx, |v| v.remove_dest(&gone));
+                            })),
+                    )
+                    .into_any_element()
+            };
+            dests.iter().enumerate().map(row).collect()
         };
         let foot = (!choosing)
             .then(|| self.target_foot(id, values, cx))
             .flatten();
         frame
-            // One folder dropped here is the target.
+            // Folders dropped here are targets.
             .drag_over::<gpui_kit::ExternalPaths>(|style, paths, _, cx| {
-                let one_folder = matches!(paths.paths(), [p] if p.is_dir());
-                if one_folder {
+                if paths.paths().iter().all(|p| p.is_dir()) {
                     style
                         .border_color(cx.theme().primary)
                         .bg(cx.theme().primary.opacity(0.06))
@@ -1461,16 +1482,15 @@ impl JobsView {
                 cx.listener(move |this, paths: &gpui_kit::ExternalPaths, window, cx| {
                     cx.stop_propagation();
                     this.files_over = false;
-                    match paths.paths() {
-                        [p] if p.is_dir() => {
-                            let p = p.to_string_lossy().into_owned();
-                            this.set_target_folder(id, p, window, cx);
-                        }
-                        _ => {
-                            this.problem =
-                                Some("Target takes one folder: drop a single folder there.".into());
-                            cx.notify();
-                        }
+                    let paths = paths.paths();
+                    if paths.iter().all(|p| p.is_dir()) {
+                        let text = |p: &std::path::PathBuf| p.to_string_lossy().into_owned();
+                        let folders: Vec<String> = paths.iter().map(text).collect();
+                        this.add_targets(id, &folders, window, cx);
+                    } else {
+                        this.problem =
+                            Some("Files can't be a target: drop only folders there.".into());
+                        cx.notify();
                     }
                 }),
             )
@@ -1492,17 +1512,24 @@ impl JobsView {
             .into_any_element()
     }
 
-    /// A folder with its free space and its star.
+    /// A folder with its free space, in color if that is a problem, and its
+    /// star.
     fn place_row(
         &self,
         place: &str,
         room: usize,
         star: SharedString,
         selected: bool,
+        problem: Option<&TargetProblem>,
         cx: &Context<'_, Self>,
     ) -> gpui_kit::Div {
         let theme = cx.theme();
         let on_accent = selected.then_some(theme.primary_foreground);
+        let sem = crate::palette::semantic(cx);
+        let space = on_accent.or(problem.map(|p| match p {
+            TargetProblem::Gone(_) => sem.failed,
+            TargetProblem::Full { .. } => sem.attention,
+        }));
         let starred = crate::favorites::current(cx).contains(place);
         let to = place.to_owned();
         h_flex()
@@ -1523,7 +1550,7 @@ impl JobsView {
             )
             .children(
                 self.space_line(place, cx)
-                    .map(|line| line.when_some(on_accent, |this, c| this.text_color(c))),
+                    .map(|line| line.when_some(space, |this, c| this.text_color(c))),
             )
             // A path being typed is no folder yet.
             .when(std::path::Path::new(place).is_absolute(), |this| {
@@ -1554,11 +1581,12 @@ impl JobsView {
             })
     }
 
-    /// The favorites, to pick the target of draft `id` from with a click.
+    /// The favorites, to pick the target of draft `id` from with a click, or
+    /// several with their ticks.
     fn favorite_rows(
         &self,
         id: u64,
-        dest: &str,
+        values: &FormValues,
         room: usize,
         cx: &Context<'_, Self>,
     ) -> Vec<AnyElement> {
@@ -1571,31 +1599,63 @@ impl JobsView {
         let row = |(ix, place): (usize, &String)| {
             let to = place.clone();
             let whole = SharedString::from(place.clone());
-            let selected = crate::favorites::same_place(place, dest);
-            self.place_row(
-                place,
-                room,
-                SharedString::from(format!("favorite-star-{ix}")),
-                selected,
-                cx,
-            )
-            .id(SharedString::from(format!("favorite-{ix}")))
-            .test_support()
-            .aria_label(place.clone())
-            .cursor_pointer()
-            .focusable()
-            .tab_stop(true)
-            .when(!selected, |this| {
-                this.focus_visible(|s| s.bg(theme.list_hover))
-                    .hover(|s| s.bg(theme.list_hover))
-            })
-            .tooltip(move |window, cx| {
-                gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.set_target_folder(id, to.clone(), window, cx);
-            }))
-            .into_any_element()
+            let selected = values.has_dest(place);
+            let several = values.dests().len() > 1;
+            let gone = self.disk_space.get(place) == Some(&TargetSpace::Gone);
+            let tick = {
+                let to = place.clone();
+                gpui_kit::component::checkbox::Checkbox::new(SharedString::from(format!(
+                    "favorite-tick-{ix}"
+                )))
+                .checked(selected)
+                .disabled(gone && !selected)
+                .tooltip(match (gone, selected) {
+                    (true, false) => "It is not connected",
+                    (_, true) => "Don't copy to it",
+                    (false, false) => "Copy to it as well",
+                })
+                .on_click(cx.listener(move |this, _: &bool, window, cx| {
+                    cx.stop_propagation();
+                    this.toggle_target(id, &to, window, cx);
+                }))
+            };
+            h_flex()
+                .flex_none()
+                .pl_2()
+                .when(selected, |this| this.bg(theme.list_active))
+                .child(tick)
+                .child(
+                    self.place_row(
+                        place,
+                        room.saturating_sub(4),
+                        SharedString::from(format!("favorite-star-{ix}")),
+                        selected,
+                        None,
+                        cx,
+                    )
+                    .flex_1()
+                    .min_w_0()
+                    .id(SharedString::from(format!("favorite-{ix}")))
+                    .test_support()
+                    .aria_label(place.clone())
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .when(!selected, |this| {
+                        this.focus_visible(|s| s.bg(theme.list_hover))
+                            .hover(|s| s.bg(theme.list_hover))
+                    })
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(whole.clone()).build(window, cx)
+                    })
+                    // One target: this one instead. Several: one more, or one less.
+                    .on_click(cx.listener(move |this, _, window, cx| match several {
+                        false => this.set_target_folder(id, to.clone(), window, cx),
+                        true if gone && !selected => {}
+                        true => this.toggle_target(id, &to, window, cx),
+                    })),
+                )
+                .into_any_element()
         };
         places.iter().enumerate().map(row).collect()
     }
@@ -1710,26 +1770,49 @@ impl JobsView {
         )
     }
 
-    /// What stands in the way of copying draft `id` to its target, as far as
-    /// the agent told.
-    fn target_problem(&self, id: u64, values: &FormValues) -> Option<TargetProblem> {
+    /// What stands in the way of copying draft `id` to its targets, as far
+    /// as the agent told: what can't be reached first.
+    fn target_problems(&self, id: u64, values: &FormValues) -> Vec<(String, TargetProblem)> {
         if values.send_to.is_some() {
-            return None;
+            return Vec::new();
         }
-        let dest = values.get(Field::Dest).trim();
-        match *self.disk_space.get(dest)? {
-            TargetSpace::Gone => Some(TargetProblem::Gone(place_of(dest))),
-            TargetSpace::There { free, .. } => {
-                let page = self.counts.get(&id)?.page.as_ref()?;
-                (page.included_bytes > free).then_some(TargetProblem::Full {
-                    needs: page.included_bytes,
-                    free,
-                })
-            }
+        let needs = (self.counts.get(&id))
+            .and_then(|c| c.page.as_ref())
+            .map(|p| p.included_bytes);
+        let mut problems = Vec::new();
+        let mut on_disk: HashMap<String, u64> = HashMap::new();
+        for dest in values.dests() {
+            // Targets on one disk need the room several times.
+            let targets = (crate::model::disk_of(dest)).map_or(1, |disk| {
+                let n = on_disk.entry(disk).or_default();
+                *n += 1;
+                *n
+            });
+            let problem = match (self.disk_space.get(dest), needs) {
+                (Some(TargetSpace::Gone), _) => TargetProblem::Gone(place_of(dest)),
+                (Some(&TargetSpace::There { free, .. }), Some(needs))
+                    if needs.saturating_mul(targets) > free =>
+                {
+                    TargetProblem::Full {
+                        needs: needs.saturating_mul(targets),
+                        free,
+                    }
+                }
+                _ => continue,
+            };
+            problems.push((dest.to_owned(), problem));
         }
+        problems.sort_by_key(|(_, p)| matches!(p, TargetProblem::Full { .. }));
+        problems
     }
 
-    /// The line at the bottom of To: what is wrong with the folder, or else
+    /// Whether a target of draft `id` can't be reached now.
+    fn is_target_gone(&self, id: u64, values: &FormValues) -> bool {
+        let problems = self.target_problems(id, values);
+        matches!(problems.first(), Some((_, TargetProblem::Gone(_))))
+    }
+
+    /// The line at the bottom of To: what is wrong with a folder, or else
     /// where the files will be and whether they fit.
     fn target_foot(
         &self,
@@ -1737,33 +1820,51 @@ impl JobsView {
         values: &FormValues,
         cx: &Context<'_, Self>,
     ) -> Option<AnyElement> {
-        if let Some(problem) = self.target_problem(id, values) {
-            let sem = crate::palette::semantic(cx);
+        let sem = crate::palette::semantic(cx);
+        let several = values.dests().len() > 1;
+        let note = |key: &str, color: gpui_kit::Hsla, icon: IconName, text: String| {
+            tile_foot(cx)
+                .id(SharedString::from(format!("{key}-{id}")))
+                .test_support()
+                .aria_label(text.clone())
+                .text_color(color)
+                .child(Icon::new(icon).xsmall().flex_none())
+                .child(div().flex_1().min_w_0().child(text))
+        };
+        if let Some((dest, problem)) = self.target_problems(id, values).into_iter().next() {
             let (color, text) = match problem {
                 TargetProblem::Gone(place) => (
                     sem.failed,
-                    format!("{place} can't be reached. Connect it, or choose another folder."),
+                    match several {
+                        true => format!("{place} can't be reached. Connect it, or take it out."),
+                        false => format!(
+                            "{place} can't be reached. Connect it, or choose another folder."
+                        ),
+                    },
                 ),
-                TargetProblem::Full { needs, free } => (
-                    sem.attention,
-                    format!(
-                        "May not fit: {} to copy, {} free.",
-                        human_bytes(needs),
-                        human_bytes(free)
-                    ),
-                ),
+                TargetProblem::Full { needs, free } => {
+                    let (needs, free) = (human_bytes(needs), human_bytes(free));
+                    let text = match several {
+                        true => format!(
+                            "May not fit in {}: {needs} to copy, {free} free.",
+                            crate::model::short_path(&dest)
+                        ),
+                        false => format!("May not fit: {needs} to copy, {free} free."),
+                    };
+                    (sem.attention, text)
+                }
             };
-            return Some(
-                tile_foot(cx)
-                    .id(SharedString::from(format!("target-problem-{id}")))
-                    .test_support()
-                    .aria_label(text.clone())
-                    .text_color(color)
-                    .child(Icon::new(IconName::TriangleAlert).xsmall().flex_none())
-                    .child(div().flex_1().min_w_0().child(text))
-                    .into_any_element(),
-            );
+            let icon = IconName::TriangleAlert;
+            return Some(note("target-problem", color, icon, text).into_any_element());
         }
+        let same_disk = shared_disk(&values.dests()).map(|disk| {
+            note(
+                "target-same-disk",
+                cx.theme().muted_foreground,
+                IconName::Info,
+                format!("Several targets are on one disk ({disk}): slower, and no second backup."),
+            )
+        });
         let landing = crate::drafts::landing(values)?;
         let new = matches!(
             self.disk_space.get(values.get(Field::Dest).trim()),
@@ -1771,34 +1872,40 @@ impl JobsView {
                 new_folder: true,
                 ..
             })
-        );
+        ) && !several;
+        let landing = match new {
+            true => format!("{landing} · new folder"),
+            false => landing,
+        };
         Some(
-            tile_foot(cx)
+            v_flex()
+                .flex_none()
+                .children(same_disk)
                 .child(
-                    div()
-                        .id(SharedString::from(format!("target-landing-{id}")))
-                        .test_support()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .child(if new {
-                            format!("{landing} · new folder")
-                        } else {
-                            landing
-                        }),
+                    tile_foot(cx)
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("target-landing-{id}")))
+                                .test_support()
+                                .aria_label(landing.clone())
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(landing),
+                        )
+                        .children(self.fits(id, values).map(|text| {
+                            div()
+                                .flex_none()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(text)
+                        })),
                 )
-                .children(self.fits(id, values).map(|text| {
-                    div()
-                        .flex_none()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(text)
-                }))
                 .into_any_element(),
         )
     }
 
-    /// Make `path` the target folder of draft `id`, unless it is inside
-    /// what it copies.
+    /// Make `path` the only target of draft `id`, unless it is inside what
+    /// it copies.
     pub fn set_target_folder(
         &mut self,
         id: u64,
@@ -1806,27 +1913,77 @@ impl JobsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.may_be_target(id, &path, cx) {
+            self.favorites_open = None;
+            self.edit_targets(id, window, cx, |d| d.set_dest(&path));
+        }
+    }
+
+    /// Copy draft `id` to `folders` as well.
+    pub fn add_targets(
+        &mut self,
+        id: u64,
+        folders: &[String],
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if folders.iter().all(|f| self.may_be_target(id, f, cx)) {
+            self.favorites_open = None;
+            self.edit_targets(id, window, cx, |d| {
+                folders.iter().for_each(|f| d.add_dest(f));
+            });
+        }
+    }
+
+    /// Copy draft `id` to `place` as well, or no longer.
+    fn toggle_target(
+        &mut self,
+        id: u64,
+        place: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.may_be_target(id, place, cx) {
+            self.edit_targets(id, window, cx, |d| match d.has_dest(place) {
+                true => d.remove_dest(place),
+                false => d.add_dest(place),
+            });
+        }
+    }
+
+    /// Whether `path` is outside of what draft `id` copies; says so if not.
+    fn may_be_target(&mut self, id: u64, path: &str, cx: &mut Context<'_, Self>) -> bool {
         let inside = self.drafts.get(id).is_some_and(|d| {
             d.values.local
                 && d.values
                     .local_sources
                     .iter()
-                    .any(|s| std::path::Path::new(&path).starts_with(s))
+                    .any(|s| std::path::Path::new(path).starts_with(s))
         });
         if inside {
             self.problem = Some("The target can't be inside what is copied.".into());
             cx.notify();
-            return;
         }
-        self.favorites_open = None;
-        self.tile_modes.entry(id).or_default().1 = false;
-        self.edit_draft(id, window, cx, move |d| {
-            d.send_to = None;
-            d.set(Field::Dest, path);
-        });
+        !inside
     }
 
-    /// Type the target path of draft `id`: its field shows, focused.
+    /// Change the folders draft `id` copies to: it no longer sends.
+    fn edit_targets(
+        &mut self,
+        id: u64,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+        f: impl FnOnce(&mut FormValues),
+    ) {
+        self.tile_modes.entry(id).or_default().1 = false;
+        self.edit_draft(id, window, cx, |d| {
+            d.send_to = None;
+            f(d);
+        });
+        self.ask_disk_space(cx);
+    }
+
+    /// Type the last target's path of draft `id`: its field shows, focused.
     fn edit_dest(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.open_detail(id, window, cx);
         self.editing_dest = Some(id);
@@ -1873,7 +2030,10 @@ impl JobsView {
                     .checked(moving)
                     .disabled(!local)
                     .tooltip(if local {
-                        "Delete each original once its copy is verified"
+                        match values.dests().len() {
+                            0 | 1 => "Delete each original once its copy is verified",
+                            _ => "Delete the originals once every target has a verified copy",
+                        }
                     } else {
                         "Move works for files on this PC"
                     })
@@ -2247,8 +2407,14 @@ impl JobsView {
         });
     }
 
-    /// Pick a folder to copy draft `id` into.
-    fn browse_draft_dest(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
+    /// Pick a folder to copy draft `id` into, as well or `instead`.
+    fn browse_draft_dest(
+        &mut self,
+        id: u64,
+        instead: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         let dest = if self.panel_draft == Some(id) {
             (self.new_copy.read(cx).values().get(Field::Dest)).to_owned()
         } else {
@@ -2262,11 +2428,10 @@ impl JobsView {
             let Some(dest) = paths.into_iter().next() else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| {
-                this.favorites_open = None;
-                this.edit_draft(id, window, cx, |v| {
-                    v.set(Field::Dest, dest.to_string_lossy().into_owned());
-                });
+            let dest = dest.to_string_lossy().into_owned();
+            let _ = this.update(cx, |this, cx| match instead {
+                true => this.set_target_folder(id, dest, window, cx),
+                false => this.add_targets(id, &[dest], window, cx),
             });
         });
     }
@@ -2281,20 +2446,106 @@ impl JobsView {
         };
         // It would fail at once: the pane says what is wrong.
         if let Some(v) = &values
-            && matches!(self.target_problem(id, v), Some(TargetProblem::Gone(_)))
+            && self.is_target_gone(id, v)
         {
             self.open_detail(id, window, cx);
             return;
         }
-        if let Some(v) = values
+        if let Some(v) = &values
             && let Some(target) = v.send_to.clone()
         {
-            self.send_draft(id, v.local_sources, target, window, cx);
+            self.send_draft(id, v.local_sources.clone(), target, window, cx);
             return;
         }
+        // One of several that is too full: go on without it, once asked.
+        if let Some(v) = &values
+            && v.dests().len() > 1
+        {
+            let problems = self.target_problems(id, v);
+            if !problems.is_empty() {
+                self.ask_to_wait(id, v, &problems, window, cx);
+                return;
+            }
+        }
+        self.submit_draft(id, Vec::new(), window, cx);
+    }
+
+    /// Ask whether to start draft `id` with those of its targets that have
+    /// room, and with the others once they have.
+    fn ask_to_wait(
+        &mut self,
+        id: u64,
+        values: &FormValues,
+        full: &[(String, TargetProblem)],
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        use gpui_kit::component::WindowExt as _;
+        let dests = values.dests();
+        let waits: Vec<u64> = (dests.iter())
+            .map(|d| {
+                let problem = full.iter().find(|(f, _)| f == d);
+                problem.map_or(0, |(_, p)| match p {
+                    TargetProblem::Full { needs, .. } => *needs,
+                    TargetProblem::Gone(_) => 0,
+                })
+            })
+            .collect();
+        let (title, rest) = match full {
+            all if all.len() == dests.len() => (
+                "Start once there is room?".to_owned(),
+                "Nothing is copied to a target before it has room for all.",
+            ),
+            [(one, _)] => (
+                format!("Start without {}?", crate::model::short_path(one)),
+                "It is left out until there is room; the other targets start now.",
+            ),
+            many => (
+                format!("Start without {} of the targets?", many.len()),
+                "They are left out until there is room; the other targets start now.",
+            ),
+        };
+        let lines: Vec<String> = (full.iter())
+            .filter_map(|(dest, p)| match p {
+                TargetProblem::Full { needs, free } => Some(format!(
+                    "{}: {} to copy, {} free.",
+                    crate::model::short_path(dest),
+                    human_bytes(*needs),
+                    human_bytes(*free)
+                )),
+                TargetProblem::Gone(_) => None,
+            })
+            .collect();
+        let text = format!("{} {rest}", lines.join(" "));
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, waits) = (this.clone(), waits.clone());
+            alert
+                .title(title.clone())
+                .description(text.clone())
+                .ok_text("Start")
+                .cancel_text("Cancel")
+                .show_cancel(true)
+                .on_ok(move |_, window, cx| {
+                    let waits = waits.clone();
+                    let _ = this.update(cx, |this, cx| this.submit_draft(id, waits, window, cx));
+                    true
+                })
+        });
+    }
+
+    fn submit_draft(
+        &mut self,
+        id: u64,
+        wait_for_free: Vec<u64>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.select(id, window, cx);
         self.starting = Some(id);
-        self.new_copy.update(cx, |form, cx| form.submit(window, cx));
+        self.new_copy.update(cx, |form, cx| {
+            form.submit_waiting(wait_for_free, window, cx);
+        });
         // Refused before it reached the agent.
         if !self.new_copy.read(cx).is_submitting() && self.panel_draft == Some(id) {
             self.starting = None;
@@ -2343,6 +2594,13 @@ fn place_of(path: &str) -> String {
         Some((drive, _)) if drive.len() == 1 => format!("Drive {}:", drive.to_uppercase()),
         _ => "This folder".to_owned(),
     }
+}
+
+/// A disk that two of `dests` are on.
+fn shared_disk(dests: &[&str]) -> Option<String> {
+    let mut seen = HashSet::new();
+    let mut disks = dests.iter().filter_map(|d| crate::model::disk_of(d));
+    disks.find(|disk| !seen.insert(disk.to_lowercase()))
 }
 
 fn capitalized(s: &str) -> String {

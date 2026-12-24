@@ -2617,7 +2617,7 @@ async fn favorites_are_starred_picked_and_removed(cx: &mut TestAppContext) {
             });
         })
         .unwrap();
-        click(cx, handle, &format!("star-{draft}"));
+        click(cx, handle, &format!("star-{draft}-0"));
     }
     let kept = || std::fs::read_to_string(dir.join("favorites.txt")).unwrap();
     assert_eq!(kept(), format!("{one}\n{two}\n"));
@@ -3958,6 +3958,115 @@ async fn the_target_is_checked_before_start(cx: &mut TestAppContext) {
     click(cx, handle, "new-copy-start");
     pump(cx, &view, |v| v.drafts().is_empty());
     assert_eq!(agent.submitted.lock().unwrap().len(), 1);
+}
+
+/// To is a list: folders are added and taken out one by one, or ticked in
+/// Favorites. One that is too full is left out, once asked.
+#[gpui_kit::test]
+async fn a_draft_copies_to_several_targets(cx: &mut TestAppContext) {
+    let dir = std::env::temp_dir().join(format!("gannet-gui-targets-{}", std::process::id()));
+    let recent = RecentPeers::load(Some(dir.join("recent-peers.txt")));
+    let (handle, view, agent) = open(cx, "targets", recent).await;
+    let (source, disks) = if cfg!(windows) {
+        (r"C:\scans\reel1", [r"D:\", r"E:\", r"E:\"])
+    } else {
+        ("/scans/reel1", ["/d/", "/e/", "/e/"])
+    };
+    let [a, small, b] = [("a", 0), ("small", 1), ("b", 2)].map(|(n, d)| format!("{}{n}", disks[d]));
+    let gone = format!("{}gone", disks[0]);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.copy_here(vec![source.into()], window, cx);
+            for place in [&a, &b, &gone] {
+                v.toggle_favorite(place, cx);
+            }
+        });
+    })
+    .unwrap();
+    settle(cx);
+    let draft = cx.read(|cx| view.read(cx).shown_draft().unwrap());
+    let dests = |cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            let form = view.read(cx).new_copy_form().read(cx);
+            let dests = form.values().dests().into_iter().map(str::to_owned);
+            dests.collect::<Vec<_>>()
+        })
+    };
+    let add = |cx: &mut TestAppContext, folders: &[String]| {
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| v.add_targets(draft, folders, window, cx));
+        })
+        .unwrap();
+        settle(cx);
+    };
+    let problem = format!("target-problem-{draft}");
+    let same_disk = format!("target-same-disk-{draft}");
+
+    // Two at once, one of them again, and none inside the source.
+    add(cx, &[a.clone(), b.clone()]);
+    add(cx, std::slice::from_ref(&a));
+    add(cx, &[format!("{source}/sub")]);
+    assert_eq!(dests(cx), [a.clone(), b.clone()]);
+    let landing = label_of(cx, handle, &format!("target-landing-{draft}"));
+    assert_eq!(landing, "Arrives as reel1 in 2 folders");
+    cx.read(|cx| {
+        let v = view.read(cx);
+        let row = gannet_gui::drafts::row(&v.drafts()[0]);
+        assert_eq!(row.dest_short, "2 targets");
+    });
+
+    // A tick in Favorites adds and takes out, and the list stays.
+    click(cx, handle, &format!("dest-favorites-{draft}"));
+    wait_until(cx, "the drive that is gone", |cx| {
+        click(cx, handle, "favorite-tick-2");
+        let there = dests(cx).contains(&gone);
+        if there {
+            click(cx, handle, "favorite-tick-2");
+        }
+        !there
+    });
+    click(cx, handle, "favorite-tick-1");
+    assert_eq!(dests(cx), std::slice::from_ref(&a));
+    click(cx, handle, "favorite-tick-1");
+    assert!(shown(cx, handle, "favorite-0"));
+    press(cx, handle, "escape");
+
+    // Two on one disk are allowed, with a word about it.
+    assert!(!shown(cx, handle, &same_disk));
+    add(cx, &[format!("{}c", disks[2])]);
+    if cfg!(windows) {
+        wait_until(cx, "the note", |cx| shown(cx, handle, &same_disk));
+    }
+    click(cx, handle, &format!("dest-remove-{draft}-1"));
+    assert_eq!(dests(cx), [a.clone(), format!("{}c", disks[2])]);
+    click(cx, handle, &format!("dest-remove-{draft}-1"));
+
+    // One that can't be reached stops it, until it is taken out.
+    add(cx, std::slice::from_ref(&gone));
+    wait_until(cx, "the missing drive", |cx| shown(cx, handle, &problem));
+    assert!(shown(cx, handle, "draft-missing"));
+    click(cx, handle, &format!("dest-remove-{draft}-1"));
+    assert!(!shown(cx, handle, "draft-missing"));
+
+    // Too little room on one: it waits, if that is wanted.
+    add(cx, std::slice::from_ref(&small));
+    wait_until(cx, "too little room", |cx| shown(cx, handle, &problem));
+    click(cx, handle, "new-copy-start");
+    settle(cx);
+    assert!(agent.submitted.lock().unwrap().is_empty(), "it asks");
+    press(cx, handle, "escape");
+    settle(cx);
+    assert!(agent.submitted.lock().unwrap().is_empty());
+    click(cx, handle, "new-copy-start");
+    settle(cx);
+    press(cx, handle, "enter");
+    pump(cx, &view, |v| v.drafts().is_empty());
+    let sent = agent.submitted.lock().unwrap()[0].clone();
+    assert_eq!((sent.dest, sent.wait_for_free), (a, 0));
+    assert_eq!(sent.more_targets.len(), 1);
+    assert_eq!(sent.more_targets[0].dest, small);
+    assert!(sent.more_targets[0].wait_for_free > 1_000);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 /// What has ended comes last, the latest first and with its time; the pane

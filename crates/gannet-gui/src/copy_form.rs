@@ -179,6 +179,9 @@ pub struct SendTarget {
 pub struct FormValues {
     /// Text of each field, indexed by [`Field::index`].
     pub text: [String; Field::ALL.len()],
+    /// Targets besides the one in [`Field::Dest`], which was added last, in
+    /// the order they were added.
+    pub earlier_dests: Vec<String>,
     /// The fingerprint of the PC in [`Field::Peer`], when it was picked
     /// from a list: any of its addresses will do then, the fastest best.
     pub peer_device: String,
@@ -357,6 +360,61 @@ impl FormValues {
             self.peer_device.clear();
         }
         self.text[field.index()] = text;
+    }
+
+    /// The folders to copy to, in the order they were added.
+    pub fn dests(&self) -> Vec<&str> {
+        let last = self.get(Field::Dest).trim();
+        let earlier = self.earlier_dests.iter().map(String::as_str);
+        earlier.chain((!last.is_empty()).then_some(last)).collect()
+    }
+
+    /// Whether `folder` is one of [`Self::dests`], however it is written.
+    pub fn has_dest(&self, folder: &str) -> bool {
+        let same = |d: &&str| crate::favorites::same_place(d, folder);
+        self.dests().iter().any(same)
+    }
+
+    /// Copy to `folder` as well, unless it is a target already.
+    pub fn add_dest(&mut self, folder: &str) {
+        if self.has_dest(folder) {
+            return;
+        }
+        let last = self.get(Field::Dest).trim().to_owned();
+        if !last.is_empty() {
+            self.earlier_dests.push(last);
+        }
+        self.set(Field::Dest, folder);
+    }
+
+    /// Copy to `folder` only.
+    pub fn set_dest(&mut self, folder: &str) {
+        self.earlier_dests.clear();
+        self.set(Field::Dest, folder);
+    }
+
+    /// No longer copy to `folder`.
+    pub fn remove_dest(&mut self, folder: &str) {
+        let same = |d: &str| crate::favorites::same_place(d, folder);
+        self.earlier_dests.retain(|d| !same(d));
+        if same(self.get(Field::Dest)) {
+            let last = self.earlier_dests.pop().unwrap_or_default();
+            self.set(Field::Dest, last);
+        }
+    }
+
+    /// The targets as full paths.
+    fn dest_paths(&self) -> Result<Vec<std::path::PathBuf>, String> {
+        let dests = self.dests();
+        if dests.is_empty() {
+            return copy::parse_dest("").map(|p| vec![p]);
+        }
+        for (ix, d) in dests.iter().enumerate() {
+            if (dests[..ix].iter()).any(|e| crate::favorites::same_place(e, d)) {
+                return Err(format!("{d:?} is there twice"));
+            }
+        }
+        dests.into_iter().map(copy::parse_dest).collect()
     }
 
     /// Copy from the PC at `address`; `fingerprint` when it was picked from
@@ -697,14 +755,13 @@ impl FormValues {
                 copy::parse_src(&src)
             },
         );
-        let dest = check(
-            &mut errors,
-            Field::Dest,
-            copy::parse_dest(self.get(Field::Dest)),
-        )
-        .map(|dest| match self.kept_name() {
-            Some(name) => dest.join(name),
-            None => dest,
+        let dests = check(&mut errors, Field::Dest, self.dest_paths()).and_then(|dests| {
+            let name = self.kept_name();
+            let mut dests = dests.into_iter().map(|dest| match &name {
+                Some(name) => dest.join(name),
+                None => dest,
+            });
+            Some((dests.next()?, dests.collect()))
         });
         let streams = check(
             &mut errors,
@@ -716,27 +773,29 @@ impl FormValues {
             errors.push((Field::Sources, NOTHING_TICKED.to_owned()));
             return Err(errors);
         }
-        match (from, src, dest, streams, filter) {
-            (Some(from), Some(src), Some(dest), Some(streams), Some(filter)) => Ok(CopySpec {
-                local_sources: Vec::new(),
-                from,
-                device: self.peer_device.clone(),
-                src,
-                dest,
-                more_dests: Vec::new(),
-                wait_for_free: Vec::new(),
-                streams,
-                on_conflict: self.on_conflict,
-                compare_hash: self.compare_hash,
-                keep_created: self.keep_created,
-                keep_attributes: self.keep_attributes,
-                verify: self.verify,
-                no_auto_resume: self.no_auto_resume,
-                save_checksums: self.save_checksums,
-                move_sources: false,
-                filter,
-                source_picks: Vec::new(),
-            }),
+        match (from, src, dests, streams, filter) {
+            (Some(from), Some(src), Some((dest, more_dests)), Some(streams), Some(filter)) => {
+                Ok(CopySpec {
+                    local_sources: Vec::new(),
+                    from,
+                    device: self.peer_device.clone(),
+                    src,
+                    dest,
+                    more_dests,
+                    wait_for_free: Vec::new(),
+                    streams,
+                    on_conflict: self.on_conflict,
+                    compare_hash: self.compare_hash,
+                    keep_created: self.keep_created,
+                    keep_attributes: self.keep_attributes,
+                    verify: self.verify,
+                    no_auto_resume: self.no_auto_resume,
+                    save_checksums: self.save_checksums,
+                    move_sources: false,
+                    filter,
+                    source_picks: Vec::new(),
+                })
+            }
             _ => Err(errors),
         }
     }
@@ -983,6 +1042,36 @@ mod tests {
         v.set(Field::Export, "scans");
         v.set(Field::Dest, if cfg!(windows) { r"D:\in" } else { "/in" });
         v
+    }
+
+    #[test]
+    fn targets_are_added_and_taken_out_in_their_order() {
+        let [a, b, c] = ["a", "b", "c"].map(|d| match cfg!(windows) {
+            true => format!(r"D:\{d}"),
+            false => format!("/{d}"),
+        });
+        let mut v = filled();
+        v.set_dest(&a);
+        v.add_dest(&b);
+        v.add_dest(&c);
+        v.add_dest(&format!("{b}/"));
+        assert_eq!(v.dests(), [&a, &b, &c], "each once");
+        let spec = v.spec().unwrap();
+        assert_eq!(spec.dest, std::path::Path::new(&a));
+        assert_eq!(spec.more_dests, [&b, &c].map(std::path::PathBuf::from));
+        v.remove_dest(&c);
+        assert_eq!((v.dests(), v.get(Field::Dest)), (vec![&*a, &*b], &*b));
+        v.remove_dest(&a);
+        assert_eq!(v.dests(), [&b]);
+
+        // The same one typed again.
+        v.add_dest(&a);
+        v.set(Field::Dest, &*b);
+        assert_eq!(v.spec().unwrap_err()[0].0, Field::Dest);
+        v.set_dest(&a);
+        assert_eq!(v.dests(), [&a]);
+        v.remove_dest(&a);
+        assert!(v.dests().is_empty() && v.spec().is_err());
     }
 
     #[test]

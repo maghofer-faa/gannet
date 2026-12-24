@@ -664,9 +664,16 @@ async fn serve(
             Some(cmd) = commands.recv() => match cmd {
                 Command::Submit(request, reply) => {
                     let mut c = client.clone();
+                    let more = request.more_targets.len();
                     let answer =
                         tokio::time::timeout(SUBMIT_TIMEOUT, c.submit_job(*request)).await;
                     let _ = reply.send(match answer {
+                        // An older agent knows the first target only.
+                        Ok(Ok(job)) if job.get_ref().more.len() < more => {
+                            Err("the agent is older than this window and copies to the \
+                                 first target only; restart the agent, then start this again"
+                                .into())
+                        }
                         Ok(Ok(job)) => Ok(job.into_inner().id),
                         Ok(Err(status)) => Err(status.message().to_owned()),
                         Err(_) => Err("the agent did not answer in time".into()),

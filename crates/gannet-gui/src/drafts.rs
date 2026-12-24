@@ -30,7 +30,8 @@ impl Draft {
         let v = &self.values;
         !v.local_sources.is_empty()
             || v.send_to.is_some()
-            || [Field::Peer, Field::Export, Field::Dest]
+            || !v.dests().is_empty()
+            || [Field::Peer, Field::Export]
                 .iter()
                 .any(|&f| !v.get(f).trim().is_empty())
     }
@@ -41,6 +42,7 @@ impl Draft {
 #[serde(default)]
 struct Saved {
     text: Vec<String>,
+    earlier_dests: Vec<String>,
     peer_device: String,
     on_conflict: String,
     compare_hash: bool,
@@ -65,6 +67,7 @@ impl Saved {
     fn of(v: &FormValues) -> Self {
         Self {
             text: v.text.to_vec(),
+            earlier_dests: v.earlier_dests.clone(),
             peer_device: v.peer_device.clone(),
             on_conflict: v.on_conflict.name().to_owned(),
             compare_hash: v.compare_hash,
@@ -93,6 +96,7 @@ impl Saved {
 
     fn values(&self) -> FormValues {
         let mut v = FormValues {
+            earlier_dests: self.earlier_dests.clone(),
             peer_device: self.peer_device.clone(),
             on_conflict: gannet_api::copy::parse_conflict(&self.on_conflict)
                 .unwrap_or(ConflictPolicy::SkipIdentical),
@@ -224,7 +228,7 @@ pub fn missing(v: &FormValues) -> Option<&'static str> {
     } else if v.send_to.is_some() {
         // Sent: the other PC decides where it lands.
         None
-    } else if v.get(Field::Dest).trim().is_empty() {
+    } else if v.dests().is_empty() {
         Some("needs a target")
     } else if v.spec().is_err() {
         Some("needs a look")
@@ -234,10 +238,16 @@ pub fn missing(v: &FormValues) -> Option<&'static str> {
 }
 
 /// Where what `v` copies ends up: "Arrives as …\out\reel1". `None` while the
-/// source or the target is open, or another PC decides.
+/// source or the target is open, or another PC decides. With several
+/// targets: "Arrives as reel1 in 3 folders".
 pub fn landing(v: &FormValues) -> Option<String> {
-    let dest = v.get(Field::Dest).trim();
-    if dest.is_empty() || v.send_to.is_some() {
+    let dests = v.dests();
+    let to = match dests[..] {
+        [] => return None,
+        [one] => Landing::In(one),
+        _ => Landing::Each(dests.len()),
+    };
+    if v.send_to.is_some() {
         return None;
     }
     if !v.local {
@@ -245,30 +255,51 @@ pub fn landing(v: &FormValues) -> Option<String> {
             return None;
         }
         if let Some(name) = v.kept_name() {
-            return Some(arrives_as(dest, &name));
+            return Some(to.arrives_as(&name));
         }
         return Some(match v.remote_items() {
-            Some(items) => items_arrive(items.len(), dest),
+            Some(items) => to.items_arrive(items.len()),
             // A file, or the contents of a folder: into the target itself.
-            None => format!("Arrives directly in {}", short_path(dest)),
+            None => format!("Arrives directly in {}", to.text()),
         });
     }
     match v.local_sources.as_slice() {
         [] => None,
-        [one] => Some(arrives_as(dest, &file_name(one))),
-        many => Some(items_arrive(many.len(), dest)),
+        [one] => Some(to.arrives_as(&file_name(one))),
+        many => Some(to.items_arrive(many.len())),
     }
 }
 
-fn arrives_as(dest: &str, name: &str) -> String {
-    let path = std::path::Path::new(dest).join(name);
-    format!("Arrives as {}", short_path(&path.to_string_lossy()))
+/// The folder a copy lands in, or how many.
+#[derive(Clone, Copy)]
+enum Landing<'a> {
+    In(&'a str),
+    Each(usize),
 }
 
-fn items_arrive(count: usize, dest: &str) -> String {
-    let count = crate::model::thousands(count as u64);
-    let s = if count == "1" { " arrives" } else { "s arrive" };
-    format!("{count} item{s} in {}", short_path(dest))
+impl Landing<'_> {
+    fn text(self) -> String {
+        match self {
+            Landing::In(dest) => short_path(dest),
+            Landing::Each(n) => format!("{n} folders"),
+        }
+    }
+
+    fn arrives_as(self, name: &str) -> String {
+        match self {
+            Landing::In(dest) => {
+                let path = std::path::Path::new(dest).join(name);
+                format!("Arrives as {}", short_path(&path.to_string_lossy()))
+            }
+            Landing::Each(_) => format!("Arrives as {name} in {}", self.text()),
+        }
+    }
+
+    fn items_arrive(self, count: usize) -> String {
+        let count = crate::model::thousands(count as u64);
+        let s = if count == "1" { " arrives" } else { "s arrive" };
+        format!("{count} item{s} in {}", self.text())
+    }
 }
 
 /// "reel1", or "reel1 +2 more".
@@ -299,7 +330,8 @@ pub fn row(d: &Draft) -> JobRow {
             (false, false) => format!("{export}/{sub}"),
         }
     };
-    let dest = v.get(Field::Dest).trim().to_owned();
+    let dests = v.dests();
+    let dest = dests.join(", ");
     let from = if v.local {
         "This PC".to_owned()
     } else {
@@ -322,10 +354,11 @@ pub fn row(d: &Draft) -> JobRow {
         cancelling: false,
         from,
         source,
-        dest_short: match (&v.send_to, dest.is_empty()) {
+        dest_short: match (&v.send_to, &dests[..]) {
             (Some(t), _) => t.name.clone(),
-            (None, true) => "No target".to_owned(),
-            (None, false) => short_path(&dest),
+            (None, []) => "No target".to_owned(),
+            (None, [one]) => short_path(one),
+            (None, many) => format!("{} targets", many.len()),
         },
         dest,
         files: String::new(),
@@ -378,6 +411,9 @@ mod tests {
             "Draft move · ready to start"
         );
 
+        v.add_dest(if cfg!(windows) { r"E:\in" } else { "/more" });
+        drafts.set(id, &v);
+        assert_eq!(row(drafts.get(id).unwrap()).dest_short, "2 targets");
         let again = Drafts::load(Some(tmp.clone()));
         assert_eq!(again.list().len(), 1);
         assert_eq!(again.list()[0].values, v, "kept on disk as it was");
