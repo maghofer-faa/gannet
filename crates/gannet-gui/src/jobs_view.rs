@@ -13,6 +13,7 @@ mod finished;
 mod pane;
 mod selection;
 mod table;
+mod targets;
 
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Selectable as _, Sizable as _,
@@ -70,6 +71,10 @@ actions!(
         SelectPrevious,
         /// Select the row below.
         SelectNext,
+        /// Show the target above in the pane, of a transfer to several.
+        PreviousTarget,
+        /// Show the target below in the pane.
+        NextTarget,
         /// Open the pane on the selected row.
         OpenSelected,
         /// Paste a path as a target of the draft in hand.
@@ -163,6 +168,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(panel, TogglePanel, Some(KEY_CONTEXT)),
         KeyBinding::new("up", SelectPrevious, Some(KEY_CONTEXT)),
         KeyBinding::new("down", SelectNext, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-up", PreviousTarget, Some(KEY_CONTEXT)),
+        KeyBinding::new("alt-down", NextTarget, Some(KEY_CONTEXT)),
         KeyBinding::new("enter", OpenSelected, Some(KEY_CONTEXT)),
         KeyBinding::new("delete", DeleteSelected, Some(KEY_CONTEXT)),
         // The key a Mac's keyboard calls delete.
@@ -258,6 +265,10 @@ pub struct JobsView {
     anchor: Option<u64>,
     /// It as last listed, whatever the filter leaves out.
     shown: Option<cards::Card>,
+    /// The target the tabs are about, of a transfer to several: its row, and
+    /// its place there.
+    target: Option<(u64, u32)>,
+    targets_scroll: gpui_kit::ScrollHandle,
     /// It has been in the list, at this place: once it is gone, the row
     /// there is selected. (A job just started is not listed yet.)
     selected_at: Option<usize>,
@@ -485,7 +496,7 @@ impl JobsView {
         ];
         let weak = cx.weak_entity();
         let table = cx.new(|cx| {
-            let mut rows = table::Transfers::new(weak, link.clone());
+            let mut rows = table::Transfers::new(weak);
             rows.fit(f32::from(crate::ui::content_size(window).width));
             TableState::new(rows, window, cx)
                 .loop_selection(false)
@@ -531,6 +542,8 @@ impl JobsView {
             files_over: false,
             pinned: false,
             selected_id: None,
+            target: None,
+            targets_scroll: gpui_kit::ScrollHandle::default(),
             marked: Default::default(),
             anchor: None,
             shown: None,
@@ -672,6 +685,7 @@ impl JobsView {
             self.selected_id = Some(id);
             self.selected_at = None;
             self.shown = None;
+            self.target = None;
         }
         self.show_selected(window, cx);
     }
@@ -694,7 +708,9 @@ impl JobsView {
             }
         }
         let job = id.filter(|id| self.detail_open && draft.is_none() && !cards::has_no_detail(*id));
-        if self.detail.read(cx).id() != job {
+        // Which target's job it shows, the refresh below decides.
+        let several = job.is_some_and(targets::is_group);
+        if !several && self.detail.read(cx).id() != job {
             let known = job.and_then(|id| self.link.snapshot().jobs.get(&id).cloned());
             self.detail.update(cx, |d, cx| match job {
                 Some(id) => d.show(id, known, cx),
@@ -788,22 +804,36 @@ impl JobsView {
         }
     }
 
-    /// Run ended job `id` again from where it stopped. A detail showing
-    /// it moves to the new job; an error shows above the list.
+    /// Run ended job `id` again from where it stopped, or all targets of row
+    /// `id` that lack something. A detail showing it moves to the new job; an
+    /// error shows above the list.
     pub fn resume(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let answer = self.link.resume(id);
+        let answer = if targets::is_group(id) {
+            let jobs = self.card(id).map(|c| targets::resumable(&c.targets));
+            match jobs.unwrap_or_default().as_slice() {
+                [] => return,
+                [one] => self.link.resume(*one),
+                several => self.link.resume_together(several.to_vec()),
+            }
+        } else {
+            self.link.resume(id)
+        };
         let link = self.link.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = answer
                 .await
                 .unwrap_or_else(|_| Err("the connection to the agent has ended".into()));
             let _ = this.update_in(cx, |this, window, cx| match result {
+                // A row of several targets stays, with new jobs in it.
                 Ok(new) => {
-                    if this.selected_id == Some(id) {
+                    if this.selected_id == Some(id) && !targets::is_group(id) {
                         this.select(new, window, cx);
                     }
                 }
-                Err(e) => link.set_error(format!("Couldn't resume job {id}: {e}")),
+                Err(e) => link.set_error(match targets::is_group(id) {
+                    true => format!("Couldn't resume the transfer: {e}"),
+                    false => format!("Couldn't resume job {id}: {e}"),
+                }),
             });
         })
         .detach();
@@ -812,32 +842,35 @@ impl JobsView {
     /// Stop transfer `id`: a job after asking, something sent by taking it
     /// back, another PC's copy at once.
     pub fn cancel_row(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let listed = self.cards.iter().find(|c| c.row.id == id);
-        let Some(card) = listed
-            .or(self.shown.as_ref().filter(|c| c.row.id == id))
-            .filter(|c| pane::can_cancel(c))
-        else {
+        let Some(card) = self.card(id).filter(|c| pane::can_cancel(c)) else {
             return;
         };
-        if card.job.is_none() || card.row.status == RowStatus::Waiting {
+        if card.job.is_none() || card.row.status == RowStatus::Waiting && !card.row.running {
             self.stop(card);
         } else if card.is_check() {
             pane::confirm_cancel_check(self.link.clone(), id, card.name(), window, cx);
         } else {
-            pane::confirm_cancel(self.link.clone(), id, card.name(), window, cx);
+            let jobs = self.jobs_of(id).into_iter().filter(|c| pane::can_cancel(c));
+            let jobs = jobs.map(|c| c.row.id).collect();
+            // One target of several is named by its folder.
+            let one = !targets::is_group(id)
+                && card.job.as_ref().and_then(crate::model::group_of).is_some();
+            let what = match one {
+                true => format!("the copy to {}", card.row.dest),
+                false => card.name(),
+            };
+            pane::confirm_cancel(self.link.clone(), jobs, what, window, cx);
         }
     }
 
     /// Open Save checksums for finished job `id`.
     pub fn save_checksums(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let listed = self.cards.iter().find(|c| c.row.id == id);
-        let Some(card) = listed
-            .or(self.shown.as_ref().filter(|c| c.row.id == id))
-            .filter(|c| pane::can_save_checksums(c))
-        else {
+        // Those of several targets are the same.
+        let mut jobs = self.jobs_of(id).into_iter();
+        let Some(card) = jobs.find(|c| pane::can_save_checksums(c)) else {
             return;
         };
-        crate::checksums_dialog::open(self.link.clone(), id, &card.name(), window, cx);
+        crate::checksums_dialog::open(self.link.clone(), card.row.id, &card.name(), window, cx);
     }
 
     /// Check files…: pick a checksum list, then say where its files are.
@@ -884,13 +917,27 @@ impl JobsView {
     /// Open New copy filled in like job `id`: same sender, source and
     /// destination, so the copy can be run again or changed first.
     pub fn copy_again(&mut self, id: u64, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let job = self.link.snapshot().jobs.get(&id).cloned();
-        let Some(job) = job.filter(|j| !crate::model::is_check(j)) else {
-            return;
+        let jobs = match self.jobs_of(id) {
+            // Not listed yet.
+            none if none.is_empty() => self
+                .link
+                .snapshot()
+                .jobs
+                .get(&id)
+                .cloned()
+                .into_iter()
+                .collect(),
+            cards => cards
+                .iter()
+                .filter_map(|c| c.job.clone())
+                .collect::<Vec<_>>(),
         };
+        if jobs.is_empty() || jobs.iter().any(crate::model::is_check) {
+            return;
+        }
         self.new_draft(FormValues::default(), window, cx);
         self.new_copy
-            .update(cx, |form, cx| form.fill_from(&job, window, cx));
+            .update(cx, |form, cx| form.fill_from(&jobs, window, cx));
     }
 
     /// Open New copy on these files and folders of this PC (dropped onto
@@ -1391,9 +1438,13 @@ impl JobsView {
             row
         }));
         rows.extend(later.iter().map(|(_, id)| extra[id].row.clone()));
-        rows.extend(snapshot.rows());
+        let (jobs, several) = targets::gather(snapshot.rows(), &snapshot);
+        self.select_row_of_target(&several);
+        rows.extend(jobs);
+        extra.extend(several.into_iter().map(|c| (c.row.id, c)));
         let ended_at = |id: u64| -> Option<u64> {
             match extra.get(&id) {
+                Some(c) if !c.targets.is_empty() => c.when,
                 Some(c) if c.sent.is_some() => c.sent.as_ref().map(|d| d.created_unix),
                 Some(c) if c.outbound.is_some() => self
                     .outbound_seen
@@ -1408,17 +1459,22 @@ impl JobsView {
         if !removed.is_empty() {
             // One that was stopped is listed until it has ended.
             rows.retain(|r| {
-                let key = match extra.get(&r.id) {
-                    Some(card) => selection::key_of(card),
-                    None => snapshot.jobs.get(&r.id).map(selection::job_key),
+                let keys = match extra.get(&r.id) {
+                    Some(card) => selection::keys_of(card),
+                    None => (snapshot.jobs.get(&r.id).map(selection::job_key))
+                        .into_iter()
+                        .collect(),
                 };
-                selection::is_active(r.status) || !key.is_some_and(|k| removed.contains(&k))
+                selection::is_active(r.status)
+                    || keys.is_empty()
+                    || !keys.iter().all(|k| removed.contains(k))
             });
         }
         // What needs a decision first, then copies not finished, then what is
         // being set up, then what has ended, the latest first.
         let rank = |r: &JobRow| match extra.get(&r.id) {
             Some(c) if c.offer.is_some() => 0,
+            Some(c) if (c.targets.iter()).any(|t| t.row.status == RowStatus::NeedsDecision) => 0,
             Some(c) if c.ended => 3,
             _ => r.status.rank(),
         };
@@ -1432,8 +1488,11 @@ impl JobsView {
         });
         self.has_jobs = !rows.is_empty();
         self.clearable = rows.iter().any(|r| clears(r.status));
-        self.filter_counts =
-            JobFilter::ALL.map(|f| rows.iter().filter(|r| f.keeps(r.status)).count());
+        let keeps = |f: JobFilter, r: &JobRow| match extra.get(&r.id) {
+            Some(c) if !c.targets.is_empty() => targets::keeps(f, &c.targets),
+            _ => f.keeps(r.status),
+        };
+        self.filter_counts = JobFilter::ALL.map(|f| rows.iter().filter(|r| keeps(f, r)).count());
         self.summary = live_summary(&snapshot);
         let all: Vec<cards::Card> = rows
             .into_iter()
@@ -1443,16 +1502,8 @@ impl JobsView {
                     ..c.clone()
                 },
                 None => cards::Card {
-                    when: ended_at(row.id).filter(|_| rank(&row) == 3),
-                    job: snapshot.jobs.get(&row.id).cloned(),
-                    pace: snapshot.pace.get(&row.id).cloned(),
-                    graph: snapshot.graphs.get(&row.id).cloned(),
                     draft: self.drafts.get(row.id).map(|d| d.values.clone()),
-                    sent: None,
-                    outbound: None,
-                    ended: false,
-                    offer: None,
-                    row,
+                    ..cards::Card::of_job(row, &snapshot)
                 },
             })
             .collect();
@@ -1466,10 +1517,11 @@ impl JobsView {
             let id = card.row.id;
             self.graph.update(cx, |g, cx| g.show(id, graph, cx));
         }
+        self.show_target(cx);
         self.deletable = all.iter().any(selection::can_delete);
         let filter = self.filter;
         let (listed, filtered_out): (Vec<_>, Vec<_>) =
-            all.into_iter().partition(|c| filter.keeps(c.row.status));
+            all.into_iter().partition(|c| keeps(filter, &c.row));
         self.cards = listed.into();
         self.filtered_out = filtered_out;
         // Only what is seen is selected.
@@ -1527,9 +1579,13 @@ impl JobsView {
             .map(str::to_owned)
             .chain(
                 self.shown
-                    .as_ref()
+                    .iter()
                     .filter(|_| self.detail_open)
-                    .and_then(|c| c.job.as_ref())
+                    .flat_map(|c| match c.targets.is_empty() {
+                        true => std::slice::from_ref(c),
+                        false => &c.targets,
+                    })
+                    .filter_map(|c| c.job.as_ref())
                     .filter(|j| is_running(j) && !crate::model::is_check(j))
                     .map(|j| j.dest.trim().to_owned()),
             )
@@ -1902,10 +1958,10 @@ impl JobsView {
         let can_pause = card.is_some_and(|c| {
             c.job.is_some() && c.row.running && !c.row.cancelling && !c.is_check()
         });
-        let folder = card
+        // Of several targets, the one shown in the pane.
+        let folder = (card.and(self.shown_target()))
             .filter(|c| c.job.is_some())
             .map(|c| std::path::PathBuf::from(&c.row.dest));
-        let pause = self.link.clone();
         let selected = JobFilter::ALL.iter().position(|f| *f == self.filter);
         h_flex()
             .id("toolbar")
@@ -1936,7 +1992,7 @@ impl JobsView {
             )
             .child(
                 tool("tool-pause", IconName::Pause, "Pause", can_pause)
-                    .on_click(move |_, _, _| pause.pause(id)),
+                    .on_click(cx.listener(move |this, _, _, _| this.pause(id))),
             )
             .child(
                 tool(
@@ -2485,6 +2541,8 @@ impl Render for JobsView {
             .on_action(cx.listener(|this, _: &SelectNext, window, cx| {
                 this.select_step(1, window, cx);
             }))
+            .on_action(cx.listener(|this, _: &PreviousTarget, _, cx| this.step_target(-1, cx)))
+            .on_action(cx.listener(|this, _: &NextTarget, _, cx| this.step_target(1, cx)))
             .on_action(cx.listener(|this, _: &DeleteSelected, window, cx| {
                 this.delete_selected(window, cx);
             }))

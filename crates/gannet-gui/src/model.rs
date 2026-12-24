@@ -405,6 +405,58 @@ impl RowStatus {
     }
 }
 
+/// The status of a transfer to several targets, of those of its targets.
+/// What still goes on comes first, then what needs the user.
+pub fn status_of_all(targets: &[RowStatus]) -> RowStatus {
+    use RowStatus::*;
+    let has = |s: RowStatus| targets.contains(&s);
+    let going = [
+        Running,
+        Cancelling,
+        Queued,
+        Waiting,
+        NeedsDecision,
+        Paused,
+        Interrupted,
+    ];
+    if let Some(s) = going.into_iter().find(|s| has(*s)) {
+        s
+    } else if targets.iter().all(|s| *s == Failed) {
+        Failed
+    } else if has(Failed) || has(DoneWithErrors) {
+        DoneWithErrors
+    } else if has(Cancelled) {
+        Cancelled
+    } else {
+        Done
+    }
+}
+
+/// Whether the user said not to wait for this target of a move.
+pub fn is_left_out(job: &JobStatus) -> bool {
+    job.move_state.as_ref().is_some_and(|m| m.left_out)
+}
+
+/// The copy that `job` is one target of; `None` for a copy to one target.
+pub fn group_of(job: &JobStatus) -> Option<&str> {
+    let group = job.request.as_ref()?.group.as_str();
+    (!group.is_empty()).then_some(group)
+}
+
+/// The jobs of each copy together, in the order they come.
+pub fn by_copy<'a>(jobs: impl IntoIterator<Item = &'a JobStatus>) -> Vec<Vec<&'a JobStatus>> {
+    let mut copies: Vec<Vec<&JobStatus>> = Vec::new();
+    for job in jobs {
+        let of_copy =
+            |c: &&mut Vec<&JobStatus>| group_of(job).is_some() && group_of(c[0]) == group_of(job);
+        match copies.iter_mut().find(of_copy) {
+            Some(copy) => copy.push(job),
+            None => copies.push(vec![job]),
+        }
+    }
+    copies
+}
+
 /// One table row, already formatted.
 #[derive(Debug, Clone, PartialEq)]
 pub struct JobRow {
@@ -531,7 +583,8 @@ impl JobRow {
             RowStatus::Running | RowStatus::Cancelling if !known => "Listing files…".to_owned(),
             RowStatus::Waiting => {
                 let mut text = format!(
-                    "The other PC can't be reached \u{b7} trying again in {}",
+                    "{} \u{b7} trying again in {}",
+                    why_waiting(job),
                     time_left_text_short(job.retry_in_ms.div_ceil(1000))
                 );
                 if job.bytes_done > 0 && known {
@@ -602,6 +655,26 @@ impl JobRow {
                     "{} of {} failed{why}",
                     thousands(bad),
                     thousands(job.files_total)
+                )
+            }
+            // One target of a move to several: the job that came last says
+            // what was moved.
+            RowStatus::Done
+                if is_move(job)
+                    && group_of(job).is_some()
+                    && job.moved == 0
+                    && job.not_moved.is_empty() =>
+            {
+                let waits = job.move_state.as_ref().is_some_and(|m| m.waits);
+                format!(
+                    "{} · {} · Verified{}",
+                    count(job.files_total, "file", "files"),
+                    human_bytes(job.bytes_total),
+                    if waits {
+                        " · the originals wait for the other targets"
+                    } else {
+                        ""
+                    }
                 )
             }
             RowStatus::Done if is_move(job) => {
@@ -695,6 +768,27 @@ pub fn time_left_text_short(secs: u64) -> String {
     }
 }
 
+/// What `job`, which is tried again by itself, waits for.
+fn why_waiting(job: &JobStatus) -> &'static str {
+    let e = job.error.to_ascii_lowercase();
+    if FULL.iter().any(|w| e.contains(w)) {
+        "The target disk is full"
+    } else if job.from == "local" || e.starts_with("destination ") {
+        "The target can't be reached"
+    } else {
+        "The other PC can't be reached"
+    }
+}
+
+/// What the system says when a disk is full.
+const FULL: &[&str] = &[
+    "no space",
+    "disk full",
+    "not enough space",
+    "os error 112)",
+    "os error 28)",
+];
+
 /// Why a copy failed, for people: the cause and what to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FailureHelp {
@@ -717,13 +811,7 @@ pub fn failure_help(error: &str, dest: &str) -> FailureHelp {
         text: text.to_owned(),
         change_target,
     };
-    if has(&[
-        "no space",
-        "disk full",
-        "not enough space",
-        "os error 112)",
-        "os error 28)",
-    ]) {
+    if has(FULL) {
         help(
             "The target disk is full. Free some space and retry, or change the target.",
             true,
@@ -879,21 +967,24 @@ pub fn live_summary(snapshot: &Snapshot) -> Option<String> {
         return None;
     }
     let pace = |j: &JobStatus| snapshot.pace.get(&j.id);
+    // What goes to several targets is read once.
+    let copies = by_copy(running.iter().copied());
     // A read back has no speed until it is measured: the average is of the
     // copy before it.
-    let speeds: Vec<u64> = running
+    let speed = |j: &JobStatus| {
+        let average = || read_back_share(j).is_none().then(|| rate(j));
+        pace(j).and_then(Pace::speed).or_else(average)
+    };
+    let speeds: Vec<u64> = copies
         .iter()
-        .filter_map(|j| {
-            let average = || read_back_share(j).is_none().then(|| rate(j));
-            pace(j).and_then(Pace::speed).or_else(average)
-        })
+        .filter_map(|targets| targets.iter().filter_map(|j| speed(j)).max())
         .collect();
     let left = running
         .iter()
         .map(|j| time_left_with(j, pace(j).and_then(Pace::speed)))
         .collect::<Option<Vec<u64>>>()
         .and_then(|v| v.into_iter().max());
-    let n = running.len();
+    let n = copies.len();
     let mut line = format!("{n} running");
     if !speeds.is_empty() {
         line = format!("{}/s · {line}", human_bytes(speeds.iter().sum()));

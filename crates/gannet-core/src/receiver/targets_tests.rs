@@ -646,6 +646,34 @@ fn a_slow_target_is_waited_for() {
     assert_eq!(b.files(), src.files);
 }
 
+/// The one that the others wait for is named, and only that one.
+#[test]
+fn a_slow_target_is_said_to_set_the_pace() {
+    let src = Source::new(&[("big.mov", 3_000_000)]);
+    let (mut a, mut b) = (Folder::new(&src, "a"), Folder::new(&src, "b"));
+    let fault = Arc::clone(&b.sink.fault);
+    fault.hang.store(true, Ordering::Relaxed);
+    let paces = [&a, &b].map(|t| Arc::clone(t.progress()));
+    std::thread::scope(|s| {
+        // It takes nothing until it is named.
+        let told = s.spawn(|| {
+            let slow = || [0, 1].map(|n: usize| paces[n].sets_pace.load(Ordering::Relaxed));
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while slow() == [false; 2] && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let told = slow();
+            fault.hang.store(false, Ordering::Relaxed);
+            told
+        });
+        for r in run(&src, &mut [&mut a, &mut b], &config()) {
+            assert_eq!(r.unwrap().verified, 1);
+        }
+        assert_eq!(told.join().unwrap(), [false, true], "which one is slow");
+    });
+    assert_eq!(b.files(), src.files);
+}
+
 /// Pausing one target: the others go on, and it ends at once, not only when
 /// they do. It continues from its last durable point.
 #[test]

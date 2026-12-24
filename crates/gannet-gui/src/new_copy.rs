@@ -144,10 +144,30 @@ impl NewCopyForm {
         cx.notify();
     }
 
-    /// Fill in sender, source, destination and options as `job` had them
-    /// (Copy again); a job from an agent that did not record its options
-    /// leaves the form's options as they are.
+    /// Fill in sender, source, destination and options as the copy had them
+    /// that `jobs` are the targets of (Copy again); a job from an agent that
+    /// did not record its options leaves the form's options as they are.
     pub fn fill_from(
+        &mut self,
+        jobs: &[gannet_api::v1::JobStatus],
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(first) = jobs.first() else { return };
+        self.fill_from_one(first, window, cx);
+        // Those of several targets are known as they were given.
+        let given = jobs.iter().filter_map(|j| j.request.as_ref());
+        let mut given: Vec<String> = given.map(|r| r.dest.clone()).collect();
+        if jobs.len() > 1
+            && given.len() == jobs.len()
+            && let Some(last) = given.pop()
+        {
+            self.values.earlier_dests = given;
+            self.set_text(Field::Dest, &last, window, cx);
+        }
+    }
+
+    fn fill_from_one(
         &mut self,
         job: &gannet_api::v1::JobStatus,
         window: &mut Window,

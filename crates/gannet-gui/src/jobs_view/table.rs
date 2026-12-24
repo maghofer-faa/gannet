@@ -18,7 +18,6 @@ use gpui_kit::{
 
 use super::JobsView;
 use super::cards::{self, Card};
-use crate::agent_link::AgentLink;
 use crate::model::{RowStatus, human_bytes, thousands, time_left_brief, time_left_with};
 
 /// The height of a row.
@@ -73,7 +72,7 @@ impl Col {
 }
 
 /// The usual width of a character in a path.
-const PATH_CHAR: f32 = 6.4;
+pub(super) const PATH_CHAR: f32 = 6.4;
 
 /// Room kept beside the columns, for the scrollbar.
 const EDGE: f32 = 14.;
@@ -108,18 +107,16 @@ pub struct Transfers {
     marked: BTreeSet<u64>,
     widths: [f32; 9],
     view: WeakEntity<JobsView>,
-    link: AgentLink,
 }
 
 impl Transfers {
-    pub fn new(view: WeakEntity<JobsView>, link: AgentLink) -> Self {
+    pub fn new(view: WeakEntity<JobsView>) -> Self {
         Self {
             rows: Rc::new([]),
             selected: None,
             marked: BTreeSet::new(),
             widths: widths(crate::prefs::DEFAULT_SIZE.0),
             view,
-            link,
         }
     }
 
@@ -241,7 +238,7 @@ impl TableDelegate for Transfers {
             Some(card) if self.marked.contains(&card.row.id) => {
                 super::pane::several_menu(menu, self.marked.len(), self.view.clone())
             }
-            Some(card) => super::pane::row_menu(menu, card, self.view.clone(), self.link.clone()),
+            Some(card) => super::pane::row_menu(menu, card, self.view.clone()),
             None => menu,
         }
     }
@@ -293,7 +290,23 @@ fn cell(card: &Card, col: Col, width: f32, selected: bool, cx: &App) -> AnyEleme
 }
 
 /// "5 min left" while it runs, then how long the whole run took.
-fn time(card: &Card) -> Option<String> {
+pub(super) fn time(card: &Card) -> Option<String> {
+    if !card.targets.is_empty() {
+        // The target that takes longest.
+        let mut now = card.targets.iter().filter(|t| t.row.running).peekable();
+        if now.peek().is_none() {
+            let jobs = card.targets.iter().filter_map(|t| t.job.as_ref());
+            return jobs
+                .max_by_key(|j| j.elapsed_ms)
+                .and_then(crate::model::took);
+        }
+        let left = now.map(|t| {
+            let speed = t.pace.as_ref().and_then(crate::model::Pace::speed);
+            t.job.as_ref().and_then(|j| time_left_with(j, speed))
+        });
+        let most = left.collect::<Option<Vec<_>>>()?.into_iter().max()?;
+        return Some(format!("{} left", time_left_brief(most)));
+    }
     let job = card.job.as_ref()?;
     let speed = card.pace.as_ref().and_then(crate::model::Pace::speed);
     time_left_with(job, speed)
@@ -326,6 +339,7 @@ pub fn mark(card: &Card, cx: &App) -> Icon {
     let dim = cx.theme().muted_foreground;
     let sem = crate::palette::semantic(cx);
     let (icon, color): (Icon, Hsla) = match card.row.status {
+        _ if card.is_left_out() => (IconName::Ban.into(), dim),
         RowStatus::Running if card.outbound.is_some() => (Asset::ArrowUp.into(), sem.outbound),
         RowStatus::Running if card.sent.is_some() => (Asset::ArrowUp.into(), sem.outbound),
         RowStatus::Running if card.row.reading_back || card.row.saving_list => {
@@ -350,7 +364,7 @@ pub fn mark(card: &Card, cx: &App) -> Icon {
 /// How far it is: a bar with the share on it where the share says something,
 /// else the state in a word. `on_accent` is the color for text in a selected
 /// row; a bar there gets an outline, as its filled part has the row's color.
-fn progress(card: &Card, on_accent: Option<Hsla>, cx: &App) -> AnyElement {
+pub(super) fn progress(card: &Card, on_accent: Option<Hsla>, cx: &App) -> AnyElement {
     let row = &card.row;
     let sem = crate::palette::semantic(cx);
     let dim = cx.theme().muted_foreground;
@@ -385,6 +399,8 @@ fn progress(card: &Card, on_accent: Option<Hsla>, cx: &App) -> AnyElement {
         }
         status => {
             let word = match status {
+                _ if !card.targets.is_empty() => &super::targets::word(&card.targets, row),
+                _ if card.is_left_out() => "Left out",
                 RowStatus::Running if card.is_check() => "Reading the list…",
                 RowStatus::Running if card.job.is_some() => "Listing files…",
                 RowStatus::NeedsDecision if card.offer.is_none() => "Needs a decision",
@@ -392,6 +408,7 @@ fn progress(card: &Card, on_accent: Option<Hsla>, cx: &App) -> AnyElement {
                 _ => row.state,
             };
             let color = match status {
+                _ if card.is_left_out() => dim,
                 RowStatus::NeedsDecision | RowStatus::Waiting => sem.attention,
                 RowStatus::Failed | RowStatus::DoneWithErrors => sem.failed,
                 _ => dim,
@@ -400,9 +417,11 @@ fn progress(card: &Card, on_accent: Option<Hsla>, cx: &App) -> AnyElement {
             h_flex()
                 .min_w_0()
                 .gap_1p5()
-                .child(div().truncate().text_color(color).child(word))
+                .child(div().truncate().text_color(color).child(word.to_owned()))
                 .children(
+                    // The pane has it for each target.
                     cards::ended_time(card, cx)
+                        .filter(|_| card.targets.is_empty() || status == RowStatus::Done)
                         .map(|time| time.when_some(on_accent, |this, c| this.text_color(c))),
                 )
                 .into_any_element()

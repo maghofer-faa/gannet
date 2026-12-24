@@ -23,7 +23,7 @@ use gpui_kit::{
 use super::JobsView;
 use crate::agent_link::TargetSpace;
 use crate::copy_form::{Field, FormValues};
-use crate::model::{JobRow, Pace, RowStatus, detail_title, human_bytes};
+use crate::model::{JobRow, Pace, RowStatus, Snapshot, detail_title, ended_unix, human_bytes};
 use crate::picker::{self, Ask, Others, Picked, Remember, There};
 use crate::source_rows::{SourceRow, source_rows};
 use crate::speed_graph::SpeedGraph;
@@ -48,6 +48,10 @@ pub struct Card {
     pub ended: bool,
     /// Something another PC wants to send to this one.
     pub offer: Option<crate::remote_view::OfferCard>,
+    /// For a transfer to several targets: the card of each. Its row and
+    /// numbers are of all together then, and its job is that of the first,
+    /// for what they have in common.
+    pub targets: Rc<[Card]>,
 }
 
 /// A device a tile can pick.
@@ -190,6 +194,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
         outbound: Some(o.clone()),
         ended,
         offer: None,
+        targets: Rc::default(),
     }
 }
 
@@ -230,6 +235,7 @@ pub fn offer_card(o: &crate::remote_view::OfferCard) -> Card {
         outbound: None,
         ended: false,
         offer: Some(o.clone()),
+        targets: Rc::default(),
     }
 }
 
@@ -303,10 +309,30 @@ pub fn sent_card(d: &SentDrop) -> Card {
         outbound: None,
         ended: false,
         offer: None,
+        targets: Rc::default(),
     }
 }
 
 impl Card {
+    /// The card of the agent's job that `row` is about.
+    pub fn of_job(row: JobRow, snapshot: &Snapshot) -> Self {
+        let job = snapshot.jobs.get(&row.id).cloned();
+        let ended = job.as_ref().and_then(ended_unix);
+        Self {
+            when: ended.filter(|_| row.status.rank() == 3),
+            pace: snapshot.pace.get(&row.id).cloned(),
+            graph: snapshot.graphs.get(&row.id).cloned(),
+            job,
+            draft: None,
+            sent: None,
+            outbound: None,
+            ended: false,
+            offer: None,
+            targets: Rc::default(),
+            row,
+        }
+    }
+
     /// Where it comes from: a path on this PC, or the other PC.
     pub fn from(&self) -> String {
         if let Some(job) = self.job.as_ref().filter(|j| j.from == "local") {
@@ -323,6 +349,13 @@ impl Card {
 
     /// Where it goes: a folder on this PC, or the other PC.
     pub fn to(&self) -> String {
+        if !self.targets.is_empty() {
+            let mut text = self.row.dest_short.clone();
+            if let Some(trouble) = super::targets::trouble(&self.targets) {
+                text += &format!(", {trouble}");
+            }
+            return text;
+        }
         match &self.draft {
             Some(v) if v.dests().len() != 1 => self.row.dest_short.clone(),
             Some(v) if v.send_to.is_some() => self.row.dest_short.clone(),
@@ -332,6 +365,15 @@ impl Card {
 
     /// Files done, and in all.
     pub fn files(&self) -> (u64, u64) {
+        if !self.targets.is_empty() {
+            // As far as those are that it is about now: the last of them.
+            let now = |t: &&Self| t.row.status == self.row.status;
+            let done = self.targets.iter().filter(now).map(|t| t.files().0).min();
+            // All ended, each in its own way.
+            let done = done.or(self.targets.iter().map(|t| t.files().0).max());
+            let total = self.targets.iter().map(|t| t.files().1).max();
+            return (done.unwrap_or(0), total.unwrap_or(0));
+        }
         match (&self.job, &self.outbound, &self.sent) {
             (Some(j), ..) => (j.files_done, j.files_total),
             (_, Some(o), _) => (o.files_sent, o.files_total),
@@ -342,6 +384,10 @@ impl Card {
 
     /// Bytes in all.
     pub fn bytes(&self) -> u64 {
+        if !self.targets.is_empty() {
+            // Of the source, not of all the copies.
+            return self.targets.iter().map(Self::bytes).max().unwrap_or(0);
+        }
         match (&self.job, &self.outbound, &self.sent) {
             (Some(j), ..) => j.bytes_total,
             (_, Some(o), _) => o.bytes_total,

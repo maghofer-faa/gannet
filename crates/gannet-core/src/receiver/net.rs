@@ -66,6 +66,8 @@ pub struct Progress {
     /// The job's ID at the sender, if that wants to hear how it ended (see
     /// [`Msg::CopyEnded`]); 0 if not.
     pub sender_job: AtomicU64,
+    /// The other targets of the job wait for this one now.
+    pub sets_pace: AtomicBool,
     cancel: AtomicBool,
     /// The file each stream is receiving now, by stream.
     current: Mutex<Vec<(u64, String)>>,
@@ -935,6 +937,7 @@ impl<'scope> Run<'_, 'scope, '_> {
             if looked.elapsed() >= cfg.target_timeout.min(Duration::from_secs(1)) {
                 looked = Instant::now();
                 drop_stalled(targets, cfg.target_timeout);
+                super::write::judge_pace(targets);
             }
             while planning.front().is_some_and(|p| {
                 let mut all = p.plans.iter().zip(targets);

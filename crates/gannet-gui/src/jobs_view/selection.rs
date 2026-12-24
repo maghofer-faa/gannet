@@ -25,31 +25,34 @@ use gannet_api::v1::JobStatus;
 /// The notice that offers to undo taking rows out of the list.
 struct RowsDeleted;
 
+/// FNV-1a.
+pub(super) fn hash(bytes: impl Iterator<Item = u8>) -> u64 {
+    bytes.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
 /// What tells job `job` apart from every other one, also after the agent
 /// restarted and counts its jobs anew.
 pub(super) fn job_key(job: &JobStatus) -> String {
-    // FNV-1a.
-    let hash = job
-        .source
-        .bytes()
-        .chain(*b"\n")
-        .chain(job.dest.bytes())
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
+    let hash = hash((job.source.bytes().chain(*b"\n")).chain(job.dest.bytes()));
     format!("j{}-{hash:016x}", job.started_unix)
 }
 
-/// The same for any row the agent lists; `None` for drafts, which are the
-/// window's, and for offers, which wait for an answer.
-pub(super) fn key_of(card: &Card) -> Option<String> {
-    if let Some(sent) = &card.sent {
+/// The same for any row the agent lists, one for each target; none for
+/// drafts, which are the window's, and for offers, which wait for an answer.
+pub(super) fn keys_of(card: &Card) -> Vec<String> {
+    if !card.targets.is_empty() {
+        return card.targets.iter().flat_map(keys_of).collect();
+    }
+    let key = if let Some(sent) = &card.sent {
         Some(format!("s{}", sent.token))
     } else if let Some(o) = &card.outbound {
         Some(format!("o{}-{}", o.started_unix, o.id))
     } else {
         card.job.as_ref().map(job_key)
-    }
+    };
+    key.into_iter().collect()
 }
 
 /// Whether something goes on for a row with this status: it stays listed
@@ -64,12 +67,15 @@ pub(super) fn is_active(status: RowStatus) -> bool {
 fn is_unfinished(card: &Card) -> bool {
     use RowStatus::*;
     let status = card.row.status;
+    if !card.targets.is_empty() {
+        return card.targets.iter().any(is_unfinished);
+    }
     !card.ended && (is_active(status) || matches!(status, Paused | Interrupted))
 }
 
 /// Whether the row can be taken out of the list.
 pub(super) fn can_delete(card: &Card) -> bool {
-    card.row.status == RowStatus::Draft || key_of(card).is_some()
+    card.row.status == RowStatus::Draft || !keys_of(card).is_empty()
 }
 
 impl JobsView {
@@ -225,16 +231,18 @@ impl JobsView {
             .cloned()
             .collect();
         let (mut keys, mut drafts) = (Vec::new(), Vec::new());
-        let mut told = None;
+        let (mut told, mut rows) = (None, 0);
         for card in &gone {
-            match key_of(card) {
-                Some(key) => {
+            let mine = keys_of(card);
+            match mine.is_empty() {
+                false => {
                     if pane::can_cancel(card) {
                         self.stop(card);
                     }
-                    keys.push(key);
+                    keys.extend(mine);
+                    rows += 1;
                 }
-                None => match self.take_draft(card.row.id, cx) {
+                true => match self.take_draft(card.row.id, cx) {
                     // Nothing was set in it: nothing to bring back.
                     Some(draft) if draft.has_content() => drafts.push(draft.values),
                     _ => continue,
@@ -247,7 +255,7 @@ impl JobsView {
         self.seen_revision = None;
         self.refresh(cx);
         self.keep_selection(window, cx);
-        let text = match (keys.len() + drafts.len(), told) {
+        let text = match (rows + drafts.len(), told) {
             (1, Some(name)) => format!("Deleted {name}"),
             (0, _) | (_, None) => return,
             (n, _) => format!("Deleted {n} transfers from the list"),
@@ -313,8 +321,11 @@ impl JobsView {
             drop(self.link.drop_command(DropCommand::Cancel(d.token.clone())));
         } else if let Some(o) = &card.outbound {
             self.link.stop_outbound(o.id);
-        } else {
+        } else if card.targets.is_empty() {
             self.link.cancel(card.row.id);
+        } else {
+            let on = card.targets.iter().filter(|t| pane::can_cancel(t));
+            on.for_each(|t| self.stop(t));
         }
     }
 

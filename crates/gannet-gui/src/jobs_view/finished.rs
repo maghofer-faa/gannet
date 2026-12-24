@@ -121,7 +121,11 @@ impl Finishes {
     /// Copies and checks on this PC.
     fn look_here(&mut self, snapshot: &Snapshot, removed: &HashSet<String>) -> Option<Notice> {
         let active: BTreeSet<u64> = (snapshot.jobs.values())
-            .filter(|j| j.from == "local" && is_running(j))
+            .filter(|j| {
+                // One target of several may be tried again by itself.
+                let waits = RowStatus::of(j, false) == RowStatus::Waiting;
+                j.from == "local" && (is_running(j) || waits)
+            })
             .map(|j| j.id)
             .collect();
         for id in self.local.difference(&active) {
@@ -137,7 +141,7 @@ impl Finishes {
         if !self.local.is_empty() || self.local_ended.is_empty() {
             return None;
         }
-        let ended = std::mem::take(&mut self.local_ended);
+        let ended = with_other_targets(std::mem::take(&mut self.local_ended), snapshot);
         let (title, text, ok) = finished_text(&ended);
         Some(Notice {
             about: "here".into(),
@@ -190,6 +194,7 @@ impl Finishes {
         }
         self.jobs = Some(now);
         for (way, ended) in take_ready(&mut self.received, &busy) {
+            let ended = with_other_targets(ended, snapshot);
             notices.push(received_notice(&way, &ended, snapshot));
         }
     }
@@ -336,7 +341,8 @@ fn title(way: &Way, many: bool, how: &str) -> String {
 }
 
 fn received_notice(way: &Way, ended: &[JobStatus], snapshot: &Snapshot) -> Notice {
-    let statuses: Vec<RowStatus> = ended.iter().map(|j| RowStatus::of(j, false)).collect();
+    let copies = crate::model::by_copy(ended);
+    let statuses: Vec<RowStatus> = copies.iter().map(|c| status_of_copy(c)).collect();
     let all = |s: RowStatus| statuses.iter().all(|x| *x == s);
     let how = if all(RowStatus::Done) {
         "finished"
@@ -357,7 +363,7 @@ fn received_notice(way: &Way, ended: &[JobStatus], snapshot: &Snapshot) -> Notic
     };
     Notice {
         about: format!("{way:?}"),
-        title: title(way, ended.len() > 1, how),
+        title: title(way, copies.len() > 1, how),
         text,
         ok: all(RowStatus::Done),
         dest: one_dest(ended),
@@ -474,21 +480,63 @@ fn checks_text(ended: &[JobStatus]) -> (String, bool) {
     (format!("{text}."), good == ended.len())
 }
 
-/// The same for copies.
+/// `ended`, and the other targets of the same copies: one may have ended long
+/// before the last, or before the window was there.
+fn with_other_targets(mut ended: Vec<JobStatus>, snapshot: &Snapshot) -> Vec<JobStatus> {
+    use crate::model::group_of;
+    let more: Vec<JobStatus> = (snapshot.jobs.values())
+        .filter(|j| {
+            let same = |e: &JobStatus| group_of(e).is_some() && group_of(e) == group_of(j);
+            ended.iter().any(same) && ended.iter().all(|e| e.id != j.id)
+        })
+        .cloned()
+        .collect();
+    ended.extend(more);
+    ended
+}
+
+/// How a copy to all of `targets` ended.
+fn status_of_copy(targets: &[&JobStatus]) -> RowStatus {
+    let statuses: Vec<RowStatus> = (targets.iter())
+        .filter(|j| !crate::model::is_left_out(j))
+        .map(|j| RowStatus::of(j, false))
+        .collect();
+    // One that failed is what counts, also while another one is paused.
+    let failed = statuses.contains(&RowStatus::Failed);
+    if failed && targets.len() > 1 && statuses.iter().any(|s| *s != RowStatus::Failed) {
+        return RowStatus::DoneWithErrors;
+    }
+    crate::model::status_of_all(&statuses)
+}
+
+/// The same for copies. One to several targets is one copy.
 fn copies_text(ended: &[JobStatus]) -> (String, bool) {
-    let rows: Vec<RowStatus> = ended.iter().map(|j| RowStatus::of(j, false)).collect();
+    let copies = crate::model::by_copy(ended);
+    let rows: Vec<RowStatus> = copies.iter().map(|c| status_of_copy(c)).collect();
     let count = |s: RowStatus| rows.iter().filter(|&&r| r == s).count();
     let done = count(RowStatus::Done);
-    let files: u64 = ended
-        .iter()
-        .filter(|j| RowStatus::of(j, false) == RowStatus::Done)
-        .map(|j| j.files_total)
-        .sum();
-    let bytes: u64 = ended
-        .iter()
-        .filter(|j| RowStatus::of(j, false) == RowStatus::Done)
-        .map(|j| j.bytes_total)
-        .sum();
+    let of_done = |amount: fn(&JobStatus) -> u64| -> u64 {
+        copies
+            .iter()
+            .filter(|c| status_of_copy(c) == RowStatus::Done)
+            .filter_map(|c| c.iter().map(|j| amount(j)).max())
+            .sum()
+    };
+    let files = of_done(|j| j.files_total);
+    let bytes = of_done(|j| j.bytes_total);
+    // Said of a single one.
+    let (mut to, mut at_each, mut reached) = (String::new(), "", String::new());
+    if let [targets] = &copies[..]
+        && targets.len() > 1
+    {
+        let good = targets
+            .iter()
+            .filter(|j| RowStatus::of(j, false) == RowStatus::Done)
+            .count();
+        to = format!(" to {} targets", targets.len());
+        at_each = " at each";
+        reached = format!(" ({good} of {} targets verified)", targets.len());
+    }
     let plural = |n: usize, one: &str, many: &str| {
         if n == 1 {
             format!("1 {one}")
@@ -498,12 +546,14 @@ fn copies_text(ended: &[JobStatus]) -> (String, bool) {
     };
     let mut parts = Vec::new();
     if done > 0 {
-        let took = match ended {
-            [one] => crate::model::took(one).map(|t| format!(" in {t}")),
+        let took = match &copies[..] {
+            [targets] => (targets.iter().max_by_key(|j| j.elapsed_ms))
+                .and_then(|j| crate::model::took(j))
+                .map(|t| format!(" in {t}")),
             _ => None,
         };
         parts.push(format!(
-            "{} done{} ({}, {} verified)",
+            "{}{to} done{} ({}, {} verified{at_each})",
             plural(done, "copy", "copies"),
             took.unwrap_or_default(),
             plural(
@@ -517,7 +567,7 @@ fn copies_text(ended: &[JobStatus]) -> (String, bool) {
     let problems = count(RowStatus::DoneWithErrors) + count(RowStatus::Failed);
     if problems > 0 {
         parts.push(format!(
-            "{} with problems",
+            "{} with problems{reached}",
             plural(problems, "copy", "copies")
         ));
     }
@@ -530,7 +580,10 @@ fn copies_text(ended: &[JobStatus]) -> (String, bool) {
     }
     let stopped = count(RowStatus::Paused) + count(RowStatus::Cancelled);
     if stopped > 0 {
-        parts.push(format!("{} stopped", plural(stopped, "copy", "copies")));
+        parts.push(format!(
+            "{} stopped{reached}",
+            plural(stopped, "copy", "copies")
+        ));
     }
     let ok = problems == 0 && decide == 0;
     (format!("{}.", parts.join(", ")), ok)
@@ -616,6 +669,59 @@ mod tests {
 
     fn says(title: &str, text: &str, ok: bool) -> Option<(String, String, bool)> {
         Some((title.into(), text.into(), ok))
+    }
+
+    /// A copy to several targets is one copy, and is told once.
+    #[test]
+    fn a_copy_to_several_targets_is_told_once() {
+        let target = |place: u32, state| {
+            let mut job = here(u64::from(place) + 1, state);
+            let r = job.request.as_mut().unwrap();
+            (r.group, r.place) = ("g".into(), place);
+            job.elapsed_ms = 2000;
+            job
+        };
+        let mut f = Finishes::default();
+        let mut s = reached(vec![
+            target(0, JobState::Running),
+            target(1, JobState::Running),
+        ]);
+        assert_eq!(look(&mut f, &s), None);
+        s.apply_list(vec![
+            target(0, JobState::Done),
+            target(1, JobState::Running),
+        ]);
+        assert_eq!(look(&mut f, &s), None);
+        // Tried again by itself: not over yet.
+        let mut lost = target(1, JobState::Failed);
+        lost.retry_in_ms = 5000;
+        s.apply_list(vec![target(0, JobState::Done), lost]);
+        assert_eq!(look(&mut f, &s), None);
+        s.apply_list(vec![target(0, JobState::Done), target(1, JobState::Done)]);
+        assert_eq!(
+            look(&mut f, &s),
+            says(
+                "Copies finished",
+                "1 copy to 2 targets done in 2.0 s (3 files, 3.0 KB verified at each).",
+                true
+            )
+        );
+        // One that failed before the window was there is part of it.
+        let mut f = Finishes::default();
+        let mut s = reached(vec![
+            target(0, JobState::Running),
+            target(1, JobState::Failed),
+        ]);
+        assert_eq!(look(&mut f, &s), None);
+        s.apply_list(vec![target(0, JobState::Done), target(1, JobState::Failed)]);
+        let text = "1 copy with problems (1 of 2 targets verified).";
+        assert_eq!(look(&mut f, &s), says("Copies finished", text, false));
+        let ended = [JobState::Done, JobState::Paused, JobState::Failed];
+        let ended: Vec<JobStatus> = (0..).zip(ended).map(|(n, s)| target(n, s)).collect();
+        let text = "1 copy with problems (1 of 3 targets verified).";
+        assert_eq!(copies_text(&ended), (text.into(), false));
+        let text = "1 copy stopped (1 of 2 targets verified).";
+        assert_eq!(copies_text(&ended[..2]), (text.into(), true));
     }
 
     #[test]
