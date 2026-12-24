@@ -368,13 +368,15 @@ async fn the_list_waits_for_a_decision() {
 
 /// A copy whose list can't be written is complete all the same. (The name
 /// of the folder is so long that the list's is too long.)
-#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_list_that_cannot_be_written_is_only_a_warning() {
     let tmp = tempfile::tempdir().unwrap();
     let reel = tmp.path().join("r".repeat(251));
     std::fs::create_dir_all(&reel).unwrap();
-    std::fs::write(reel.join("a.mov"), b"x").unwrap();
+    // One file alone would give the list its own name.
+    for name in ["a.mov", "b.mov"] {
+        std::fs::write(reel.join(name), b"x").unwrap();
+    }
     let mut c = agent(tmp.path(), 1).await;
     let s = run(
         &mut c,
@@ -386,7 +388,7 @@ async fn a_list_that_cannot_be_written_is_only_a_warning() {
         },
     )
     .await;
-    assert_eq!((s.state, s.verified), (JobState::Done as i32, 1), "{s:?}");
+    assert_eq!((s.state, s.verified), (JobState::Done as i32, 2), "{s:?}");
     assert!(s.failed.is_empty() && s.error.is_empty(), "{s:?}");
     assert!(!s.checksum_list.unwrap().error.is_empty());
     assert!(s.log.iter().any(|l| l.level == "warn"));
