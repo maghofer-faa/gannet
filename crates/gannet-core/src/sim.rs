@@ -2,10 +2,10 @@
 //! journal that can be "killed" after any operation, optionally losing every
 //! write that was not made durable (power loss).
 
-use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::SeqCst};
 
 use crate::destfs::DestFs;
 use crate::hash::{Digest, Hasher};
@@ -26,36 +26,47 @@ pub enum CrashKind {
 }
 
 /// Counts operations and fails every operation from the `n`th one on.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct CrashPlan {
-    ops: Cell<u64>,
-    crash_at: Cell<Option<u64>>,
-    fired: Cell<bool>,
+    ops: AtomicU64,
+    /// `u64::MAX`: never.
+    crash_at: AtomicU64,
+    fired: AtomicBool,
+}
+
+impl Default for CrashPlan {
+    fn default() -> Self {
+        Self {
+            ops: AtomicU64::new(0),
+            crash_at: AtomicU64::new(u64::MAX),
+            fired: AtomicBool::new(false),
+        }
+    }
 }
 
 impl CrashPlan {
     pub fn arm(&self, at: u64) {
-        self.ops.set(0);
-        self.fired.set(false);
-        self.crash_at.set(Some(at));
+        self.ops.store(0, SeqCst);
+        self.fired.store(false, SeqCst);
+        self.crash_at.store(at, SeqCst);
     }
     pub fn disarm(&self) {
-        self.crash_at.set(None);
+        self.crash_at.store(u64::MAX, SeqCst);
     }
     pub fn ops(&self) -> u64 {
-        self.ops.get()
+        self.ops.load(SeqCst)
     }
     /// Whether an operation was refused because of the crash.
     pub fn crashed(&self) -> bool {
-        self.fired.get()
+        self.fired.load(SeqCst)
     }
     /// Call before every side-effecting operation.
     fn tick(&self) -> io::Result<()> {
-        if matches!(self.crash_at.get(), Some(at) if self.ops.get() >= at) {
-            self.fired.set(true);
+        if self.ops.load(SeqCst) >= self.crash_at.load(SeqCst) {
+            self.fired.store(true, SeqCst);
             return Err(io::Error::other("simulated crash"));
         }
-        self.ops.set(self.ops.get() + 1);
+        self.ops.fetch_add(1, SeqCst);
         Ok(())
     }
 }
@@ -71,7 +82,7 @@ struct Inode {
 /// Simulated destination filesystem with inode-level durability tracking.
 #[derive(Debug)]
 pub struct SimFs {
-    plan: Rc<CrashPlan>,
+    plan: Arc<CrashPlan>,
     next_ino: u64,
     names: BTreeMap<String, u64>,
     /// Folders made on their own; those of files are not kept track of.
@@ -81,7 +92,7 @@ pub struct SimFs {
 }
 
 impl SimFs {
-    pub fn new(plan: Rc<CrashPlan>) -> Self {
+    pub fn new(plan: Arc<CrashPlan>) -> Self {
         Self {
             plan,
             next_ino: 1,
@@ -224,12 +235,12 @@ impl DestFs for SimFs {
 /// `synchronous=FULL` semantics) and adds crash injection.
 #[derive(Debug)]
 pub struct SimJournal<J = MemJournal> {
-    plan: Rc<CrashPlan>,
+    plan: Arc<CrashPlan>,
     pub inner: J,
 }
 
 impl<J> SimJournal<J> {
-    pub fn new(plan: Rc<CrashPlan>, inner: J) -> Self {
+    pub fn new(plan: Arc<CrashPlan>, inner: J) -> Self {
         Self { plan, inner }
     }
 }

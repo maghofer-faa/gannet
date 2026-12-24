@@ -3,7 +3,7 @@
 //! resume and check the job completes exactly.
 
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use proptest::prelude::*;
 
@@ -13,7 +13,7 @@ use crate::manifest::PARTIAL_SUFFIX;
 use crate::sim::{CrashKind, CrashPlan, SimFs, SimJournal, SimSource};
 
 struct World<J: Journal = MemJournal> {
-    plan: Rc<CrashPlan>,
+    plan: Arc<CrashPlan>,
     fs: SimFs,
     journal: SimJournal<J>,
     source: SimSource,
@@ -28,7 +28,7 @@ impl World {
 
 impl<J: Journal> World<J> {
     fn with_journal(sizes: &[usize], chunk: usize, journal: J) -> Self {
-        let plan = Rc::new(CrashPlan::default());
+        let plan = Arc::new(CrashPlan::default());
         let mut files = HashMap::new();
         let entries = sizes
             .iter()

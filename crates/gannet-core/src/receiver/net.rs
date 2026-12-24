@@ -1,15 +1,15 @@
-//! Receiver engine: pulls a job from a sender over N parallel TCP streams and
-//! commits every file through the journaled lifecycle.
+//! Receiver engine: pulls a job from a sender over N parallel TCP streams
+//! and hands what arrives to every target of the job.
 //!
-//! One coordinator thread owns the journal and the destination's commit
-//! operations; worker threads own one stream each and only write `.partial`
-//! files. A worker fetches a whole file, writes and fsyncs its `.partial`,
-//! and hands the result to the coordinator, which records `Written` (with
-//! the sender's hash), checks size and hash, and commits: `Verified`,
-//! `Committing`, rename, directory sync, mtime, `Committed`. So the crash
-//! guarantees proven for [`recover`] hold unchanged: a `.partial` of a
-//! `Pending` row is just discarded on resume, and nothing gets its final name
-//! before it is verified and synced.
+//! One coordinator thread reads the manifest and runs the streams. Each
+//! target has a keeper ([`keep`](super::keep)), which owns its journal and
+//! commits its files, and per stream a writer ([`write`](super::write)),
+//! which only writes `.partial` files. A stream fetches a whole file; every
+//! writer hashes, writes and fsyncs it and hands the result to its keeper.
+//! So the crash guarantees proven for [`recover`](super::recover) hold for
+//! each target by itself: a `.partial` of a `Pending` row is just discarded
+//! on resume, and nothing gets its final name before it is verified and
+//! synced. A copy to one target is the same with one of each.
 //!
 //! Resume: the journal has its own stable file IDs. The sender's manifest is
 //! matched to journal rows by path, so files added or removed at the source
@@ -24,19 +24,19 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::conflict::{self, Compare, ConflictPolicy};
+use crate::conflict::{Compare, ConflictPolicy};
 use crate::destfs::DestFs;
 use crate::filter::Filter;
 use crate::frames::{GapFinder, MissingFrames};
-use crate::hash::{Digest, Hasher};
+use crate::hash::Digest;
 use crate::issues::Issues;
 use crate::journal::Journal;
-use crate::lifecycle::FileState;
 use crate::manifest::{FileId, FileMeta, ManifestEntry};
 use crate::proto::{self, Frame, FrameReader, Msg, ProtoError, WireIssue, write_msg};
-use crate::receiver::commit::recover;
-use crate::receiver::sink::{PartialSink, PartialWriter};
+use crate::receiver::keep::{Ending, FileWork, Keeper, Kept, Part, Parts, Plan, Returning, Work};
+use crate::receiver::sink::PartialSink;
 use crate::receiver::tune::{Action, Tuner};
+use crate::receiver::write::{Block, Checkpoints, Lane, Pool, Shared, WriteCmd, write_loop};
 use crate::{Error, Result};
 
 /// Live counters of a running job, readable from any thread, plus a cancel
@@ -69,7 +69,7 @@ pub struct Progress {
     cancel: AtomicBool,
     /// The file each stream is receiving now, by stream.
     current: Mutex<Vec<(u64, String)>>,
-    next_stream: AtomicU64,
+    pub(super) next_stream: AtomicU64,
     activity: Mutex<Activity>,
     /// Apart from `activity`, whose lists can be long to copy: this one
     /// changes with every block.
@@ -135,7 +135,7 @@ impl Progress {
         self.cancel.load(Ordering::Relaxed)
     }
 
-    fn add(counter: &AtomicU64, n: u64) {
+    pub(super) fn add(counter: &AtomicU64, n: u64) {
         counter.fetch_add(n, Ordering::Relaxed);
     }
 
@@ -161,20 +161,23 @@ impl Progress {
     }
 
     /// `file` is being received; `at` bytes of it were there before.
-    fn began(&self, file: FileId, at: u64) {
+    pub(super) fn began(&self, file: FileId, at: u64) {
         lock(&self.activity).receiving.push(file);
         // One that went back to the queue takes from its first try on.
         lock(&self.starts).entry(file).or_insert_with(Instant::now);
-        self.received(file, at);
+        lock(&self.amounts).entry(file).or_default().received = at;
     }
 
     /// `bytes` of `file` arrived so far.
-    fn received(&self, file: FileId, bytes: u64) {
-        lock(&self.amounts).entry(file).or_default().received = bytes;
+    pub(super) fn received(&self, file: FileId, bytes: u64) {
+        // It may have failed meanwhile.
+        if let Some(amount) = lock(&self.amounts).get_mut(&file) {
+            amount.received = bytes;
+        }
     }
 
     /// `bytes` of `file` were read back so far.
-    fn read_back(&self, file: FileId, bytes: u64) {
+    pub(super) fn read_back(&self, file: FileId, bytes: u64) {
         let before = {
             let mut amounts = lock(&self.amounts);
             let amount = amounts.entry(file).or_default();
@@ -183,15 +186,20 @@ impl Progress {
         Self::add(&self.bytes_read_back, bytes.saturating_sub(before));
     }
 
-    fn arrived(&self, file: FileId) {
+    pub(super) fn arrived(&self, file: FileId) {
         let mut a = lock(&self.activity);
+        // It may have failed meanwhile.
+        let before = a.receiving.len();
         a.receiving.retain(|f| *f != file);
-        a.arrived.push(file);
+        if a.receiving.len() < before {
+            a.arrived.push(file);
+        }
     }
 
     /// `file` is in place, or failed; returns how long that took.
-    fn ended(&self, file: FileId) -> Duration {
+    pub(super) fn ended(&self, file: FileId) -> Duration {
         let mut a = lock(&self.activity);
+        a.receiving.retain(|f| *f != file);
         a.arrived.retain(|f| *f != file);
         a.ended.push(file);
         lock(&self.amounts).remove(&file);
@@ -201,14 +209,14 @@ impl Progress {
     }
 
     /// `file` goes back to the queue.
-    fn gave_back(&self, file: FileId) {
+    pub(super) fn gave_back(&self, file: FileId) {
         let mut a = lock(&self.activity);
         a.receiving.retain(|f| *f != file);
         a.arrived.retain(|f| *f != file);
         lock(&self.amounts).remove(&file);
     }
 
-    fn set_current(&self, stream: u64, path: Option<&str>) {
+    pub(super) fn set_current(&self, stream: u64, path: Option<&str>) {
         let mut current = self.current.lock().unwrap_or_else(|p| p.into_inner());
         current.retain(|(s, _)| *s != stream);
         if let Some(p) = path {
@@ -246,6 +254,9 @@ pub struct ReceiveConfig {
     /// (its files go back to the queue). Without it a sender that stops
     /// answering would hang the job forever.
     pub idle_timeout: Duration,
+    /// With several targets: one that gets nowhere for this long while the
+    /// others wait leaves the job.
+    pub target_timeout: Duration,
     /// Which files of the manifest to copy (all by default).
     pub filter: Filter,
     /// What to do with a file that already exists at the destination.
@@ -307,16 +318,6 @@ impl MetaOptions {
     }
 }
 
-impl ReceiveConfig {
-    /// The conflict policy for `rel_path`.
-    pub fn policy_for(&self, rel_path: &str) -> ConflictPolicy {
-        self.decisions
-            .get(rel_path)
-            .copied()
-            .unwrap_or(self.on_conflict)
-    }
-}
-
 impl Default for ReceiveConfig {
     fn default() -> Self {
         Self {
@@ -330,6 +331,7 @@ impl Default for ReceiveConfig {
             agent: format!("gannet {}", crate::VERSION),
             connect_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
+            target_timeout: Duration::from_secs(30),
             filter: Filter::default(),
             on_conflict: ConflictPolicy::default(),
             decisions: HashMap::new(),
@@ -425,48 +427,8 @@ pub struct Remote {
     pub sub_path: Option<String>,
 }
 
-/// A file to fetch: journal ID, sender ID and entry (journal numbering).
-#[derive(Debug, Clone)]
-struct Work {
-    local: FileId,
-    remote: FileId,
-    entry: ManifestEntry,
-    /// Continue the `.partial` from here (0: start over).
-    resume_at: u64,
-    /// It was not as listed, and is being fetched as it is now.
-    again: bool,
-}
-
-/// Worker → coordinator.
-enum Event {
-    /// The `.partial` is complete, and synced unless the sink flushes in
-    /// groups ([`PartialSink::flush_group`]).
-    Written {
-        work: Work,
-        expected: Digest,
-        got: Digest,
-        len: u64,
-        /// With read-back verification: the hash of the bytes read back
-        /// from disk, or why reading failed.
-        on_disk: Option<std::result::Result<Digest, String>>,
-    },
-    /// The sender refused or the source changed; the file is not committed.
-    /// `flag`: the source changed during the copy (shown as flagged, not
-    /// failed: the user decides what to do).
-    Refused {
-        work: Work,
-        reason: String,
-        flag: bool,
-    },
-    /// The source is not as listed; the stream fetches it as it is now,
-    /// with this size and time.
-    Relisted(ManifestEntry),
-    /// The stream broke while fetching; another worker should retry.
-    Retry { work: Work },
-    /// The first `offset` bytes of the file's `.partial` are durable.
-    Checkpoint { local: FileId, offset: u64 },
-    /// A worker finished (queue empty or stream lost).
-    WorkerDone { error: Option<Stop> },
+/// What the coordinator hears about.
+pub(super) enum Event {
     /// More of the manifest arrived.
     Batch(Vec<ManifestEntry>),
     /// Folders of the source with nothing in them.
@@ -483,15 +445,21 @@ enum Event {
     ManifestEnd { conn: Box<Conn>, skipped: u64 },
     /// The manifest stream failed; files already listed are still fetched.
     ManifestFailed(Stop),
+    /// What a target lacks of the next batch it was told.
+    Planned { target: usize, plans: Vec<Plan> },
+    /// A file whose stream broke, with the targets that still want it.
+    Returned(Option<Work>),
+    /// A stream ended.
+    WorkerDone { end: StreamEnd },
 }
 
 /// Why a stream stopped early.
 #[derive(Debug, Clone, Default)]
-struct Stop {
-    why: String,
+pub(super) struct Stop {
+    pub why: String,
     /// The connection could not be made, broke or went silent (rather than
     /// a refusal or a local failure).
-    lost: bool,
+    pub lost: bool,
 }
 
 impl From<String> for Stop {
@@ -517,7 +485,7 @@ impl From<Error> for Stop {
 
 impl Stop {
     /// The error of a job that ended because of this.
-    fn into_error(self, why: String) -> Error {
+    pub fn error(&self, why: String) -> Error {
         if self.lost {
             Error::ConnectionLost(why)
         } else {
@@ -534,158 +502,90 @@ const SMALL_FILE_STREAMS: usize = 8;
 /// Files are small below this average size.
 const SMALL_FILE: u64 = 1 << 20;
 
-/// Most finished files committed in one group.
-const COMMIT_GROUP: usize = 256;
-/// How long a finished file may wait for others to join its group.
-const COMMIT_WAIT: Duration = Duration::from_millis(25);
-
-/// A finished `.partial` waiting to be committed.
-struct Written {
-    work: Work,
-    expected: Digest,
-    got: Digest,
-    len: u64,
-    on_disk: Option<std::result::Result<Digest, String>>,
+/// One place a job copies to.
+#[derive(Debug)]
+pub struct Target<'a, J, F, P> {
+    /// Its own journal: the one a copy to it alone would leave.
+    pub journal: &'a mut J,
+    pub fs: &'a mut F,
+    pub sink: &'a P,
+    pub options: TargetOptions,
 }
 
-/// Commit a group of finished files: those that verified are renamed to
-/// their final names, the rest are dropped and listed as failed.
-///
-/// The order is the one [`commit`] keeps per file, done for the group at
-/// once: every state up to `Committing` is recorded in one transaction
-/// (after the `.partial` files are synced: by each writer, or by one
-/// flush of the sink for the group), then the renames, one sync
-/// per folder, the metadata, and `Committed` for all in one more
-/// transaction. A crash in between leaves files `Committing`, which
-/// recovery finishes.
-#[allow(clippy::too_many_arguments)]
-fn commit_written<J: Journal, F: DestFs, P: PartialSink>(
-    batch: Vec<Written>,
-    sink: &P,
-    journal: &mut J,
-    fs: &mut F,
-    cfg: &ReceiveConfig,
-    progress: &Progress,
-    report: &mut ReceiveReport,
-    checkpoints: &mut HashMap<FileId, u64>,
-) -> Result<()> {
-    let mut changes = Vec::with_capacity(batch.len() * 4);
-    let mut good = Vec::new();
-    for w in batch {
-        let Written {
-            work,
-            expected,
-            got,
-            len,
-            on_disk,
-        } = w;
-        checkpoints.remove(&work.local);
-        report.bytes += len - work.resume_at.min(len);
-        let read_back = match &on_disk {
-            None => Ok(()),
-            Some(Ok(d)) if *d == expected => Ok(()),
-            Some(Ok(_)) => Err("read back from disk, the file differs".to_string()),
-            Some(Err(e)) => Err(format!("cannot read the file back: {e}")),
-        };
-        if len == work.entry.size && got == expected && read_back.is_ok() {
-            if on_disk.is_some() {
-                report.read_back += 1;
-            }
-            if work.resume_at > 0 {
-                report.resumed += 1;
-            }
-            if cfg.policy_for(&work.entry.rel_path) == ConflictPolicy::Rename {
-                // Before the journal says Written: recovery may commit a
-                // Written file over whatever is there.
-                if let Some(aside) = move_aside(fs, work.entry.final_path())? {
-                    report.renamed.push((work.entry.rel_path.clone(), aside));
-                }
-            }
-            changes.push((work.local, FileState::Sending, None));
-            changes.push((work.local, FileState::Written, Some(expected)));
-            changes.push((work.local, FileState::Verified, Some(expected)));
-            changes.push((work.local, FileState::Committing, None));
-            good.push(work);
-        } else {
-            fs.remove(&work.entry.partial_path())?;
-            changes.push((work.local, FileState::Sending, None));
-            changes.push((work.local, FileState::Written, Some(expected)));
-            changes.push((work.local, FileState::Failed, None));
-            let why = if let Err(why) = read_back {
-                why
-            } else if len == work.entry.size {
-                "hash mismatch".to_string()
-            } else {
-                format!("got {len} bytes, expected {}", work.entry.size)
-            };
-            Progress::add(&progress.files_failed, 1);
-            progress.ended(work.local);
-            report.failed.push((work.entry.rel_path, why));
-        }
+/// Settings of one target.
+#[derive(Debug, Clone, Default)]
+pub struct TargetOptions {
+    /// Live progress. Cancelling it takes this target out of the job, the
+    /// others go on; the job ends once all are cancelled. A private one is
+    /// used if `None`.
+    pub progress: Option<Arc<Progress>>,
+    /// See [`ReceiveConfig::on_conflict`].
+    pub on_conflict: ConflictPolicy,
+    /// See [`ReceiveConfig::decisions`].
+    pub decisions: HashMap<String, ConflictPolicy>,
+    /// See [`ReceiveConfig::checkpoint_every`]; that one if `None`.
+    pub checkpoint_every: Option<u64>,
+    /// Told of each file once it is in place.
+    pub on_finished: Option<OnFinished>,
+}
+
+impl TargetOptions {
+    /// The conflict policy for `rel_path`.
+    pub(super) fn policy_for(&self, rel_path: &str) -> ConflictPolicy {
+        self.decisions
+            .get(rel_path)
+            .copied()
+            .unwrap_or(self.on_conflict)
     }
-    // A sink that leaves flushing to the group: the `.partial` files must
-    // be durable before the journal says Written.
-    if let Some(w) = good.last() {
-        sink.flush_group(&w.entry.partial_path())?;
-    }
-    journal.set_states(&changes)?;
-    let pairs: Vec<(String, String)> = good
-        .iter()
-        .map(|w| (w.entry.partial_path(), w.entry.final_path().to_owned()))
-        .collect();
-    fs.rename_all(&pairs)?;
-    let dirs: std::collections::BTreeSet<&str> =
-        good.iter().map(|w| w.entry.parent_dir()).collect();
-    for dir in dirs {
-        fs.sync_dir(dir)?;
-    }
-    // Sizes and names durable before the journal says Committed: flushing
-    // one file of the group flushes the file system's log up to it, and
-    // with it every change made before (NTFS and ext4 keep one ordered
-    // log; elsewhere the folder syncs above already did). One flush per
-    // group, not per file; before the metadata, which may make the file
-    // read-only.
-    if let Some(last) = good.last() {
-        fs.sync_file(last.entry.final_path())?;
-    }
-    let metas: Vec<_> = good
-        .iter()
-        .map(|w| (w.entry.final_path().to_owned(), w.entry.mtime, w.entry.meta))
-        .collect();
-    fs.set_meta_all(&metas)?;
-    let done: Vec<_> = good
-        .iter()
-        .map(|w| (w.local, FileState::Committed, None))
-        .collect();
-    journal.set_states(&done)?;
-    for w in &good {
-        let took = progress.ended(w.local);
-        if let Some(OnFinished(tell)) = &cfg.on_finished {
-            tell(&FinishedFile {
-                path: w.entry.final_path(),
-                size: w.entry.size,
-                bytes: w.entry.size.saturating_sub(w.resume_at),
-                took,
-            });
-        }
-    }
-    report.verified += good.len() as u64;
-    Progress::add(&progress.files_done, good.len() as u64);
-    Ok(())
 }
 
 /// Pull a job from `remote` into the destination, resuming from `journal`.
 ///
 /// Returns an error only if the job could not run at all (cannot connect,
-/// journal failure) or every stream was lost with files left; files left
-/// `Pending` are fetched by the next run.
-pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
+/// journal failure), the destination can take no more (full, gone), or
+/// every stream was lost with files left; files left `Pending` are fetched
+/// by the next run.
+pub fn receive<J: Journal + Send, F: DestFs + Send, P: PartialSink>(
     remote: &Remote,
     journal: &mut J,
     fs: &mut F,
     sink: &P,
     cfg: &ReceiveConfig,
 ) -> Result<ReceiveReport> {
+    let options = TargetOptions {
+        progress: cfg.progress.clone(),
+        on_conflict: cfg.on_conflict,
+        decisions: cfg.decisions.clone(),
+        checkpoint_every: None,
+        on_finished: cfg.on_finished.clone(),
+    };
+    let target = Target {
+        journal,
+        fs,
+        sink,
+        options,
+    };
+    receive_all(remote, vec![target], cfg)?
+        .pop()
+        .unwrap_or_else(|| Err(Error::Network("the job had no target".into())))
+}
+
+/// Like [`receive`], into several targets at once: what more than one of
+/// them lacks is read once. Every target keeps the rules of a copy of its
+/// own (its journal, `.partial` files, verification and resume), and how it
+/// ended is told for each by itself, in the order given. The error is one
+/// that kept the job from running at all.
+///
+/// The slowest target sets the pace. One that can take no more, or takes
+/// nothing for [`ReceiveConfig::target_timeout`], leaves the job and the others go on; so does one whose
+/// [`Progress`] is cancelled. A later run continues where it left off.
+///
+/// Of `cfg`, what is in [`TargetOptions`] is not used.
+pub fn receive_all<J: Journal + Send, F: DestFs + Send, P: PartialSink>(
+    remote: &Remote,
+    targets: Vec<Target<'_, J, F, P>>,
+    cfg: &ReceiveConfig,
+) -> Result<Vec<Result<ReceiveReport>>> {
     let mut first = Conn::connect(remote.addr, cfg)?;
     first.send(&Msg::OpenJob {
         root: remote.root.clone(),
@@ -696,18 +596,6 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         Msg::Error { msg, .. } => return Err(Error::Network(format!("sender refused job: {msg}"))),
         other => return Err(Error::Network(format!("expected JobOpened, got {other:?}"))),
     };
-    if let Some(p) = cfg.progress.as_ref()
-        && first.version >= proto::ENDED_VERSION
-    {
-        p.sender_job.store(job, Ordering::Relaxed);
-    }
-    // Older senders cannot continue a file part way.
-    let can_resume = first.version >= 5;
-    // The sender of a drop says what is missing: this side can't tell that
-    // from what the drop leaves out.
-    let mut gaps = (cfg.whole_drop || proto::drop_token(&remote.root).is_none())
-        .then(|| GapFinder::new(cfg.filter.frames, cfg.filter.several));
-    let empty_dirs_untold = first.version < proto::EMPTY_DIRS_VERSION;
     if cfg.metadata.any() && first.version < 4 {
         return Err(Error::Network(
             "the sender's agent is too old to copy creation times or attributes \
@@ -715,285 +603,424 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                 .into(),
         ));
     }
-
-    // Settle anything a crash left in flight; the manifest is matched
-    // against the journal batch by batch as it streams in.
-    recover(journal, fs)?;
-    let mut planner = Planner::new(journal)?;
-    let progress = cfg.progress.clone().unwrap_or_default();
-    let mut report = ReceiveReport {
-        empty_dirs_untold,
-        ..Default::default()
+    let shared: Vec<Shared<'_>> = targets
+        .iter()
+        .map(|t| {
+            let ckpt = Checkpoints {
+                min: cfg.resume_min,
+                every: t
+                    .options
+                    .checkpoint_every
+                    .unwrap_or(cfg.checkpoint_every)
+                    .max(1),
+                read_back: cfg.read_back,
+            };
+            let progress = t.options.progress.clone().unwrap_or_default();
+            if first.version >= proto::ENDED_VERSION {
+                progress.sender_job.store(job, Ordering::Relaxed);
+            }
+            Shared::new(t.sink, progress, ckpt)
+        })
+        .collect();
+    let shared = &shared[..];
+    let sockets = Sockets {
+        open: Mutex::default(),
+        targets: shared,
     };
-
-    let auto = cfg.streams == 0;
-    let mut tuner = Tuner::new(
-        if auto {
-            cfg.start_streams.clamp(1, cfg.max_streams.max(1))
-        } else {
-            cfg.streams
-        },
-        if auto { cfg.max_streams } else { cfg.streams }.max(1),
-    );
-    let queue = Mutex::new(VecDeque::<Work>::new());
-    // Set while manifest batches may still arrive; idle streams wait.
-    let listing = AtomicBool::new(true);
-    let mut manifest_error = None;
-    let (tx, rx) = mpsc::channel::<Event>();
-    let mut last_error = None::<Stop>;
-    // Whether any stream was lost to the connection: what the others say
-    // afterwards (such as a restarted sender not knowing the job) is only a
-    // consequence.
-    let mut lost = false;
-    // Whether a stream ended because nothing was left to fetch.
-    let mut ended_well = false;
+    sockets.register(&first.stream);
+    let dial = Dial {
+        addr: remote.addr,
+        job,
+        cfg,
+        sockets: &sockets,
+    };
+    let hashes = SourceHashes {
+        dial: &dial,
+        several: shared.len() > 1,
+        state: Mutex::default(),
+    };
+    let feed = Feed::default();
     let done = AtomicBool::new(false);
-    let pool = StreamCount::default();
-    let sockets = Mutex::new(Vec::<Arc<TcpStream>>::new());
-    // Latest durable point of files being fetched, for retries in this run.
-    let mut checkpoints = HashMap::<FileId, u64>::new();
-    let ckpt = Checkpoints {
-        min: cfg.resume_min,
-        every: cfg.checkpoint_every.max(1),
-        read_back: cfg.read_back,
-    };
-    register(&first.stream, &sockets, &progress);
 
-    std::thread::scope(|s| -> Result<()> {
-        let queue = &queue;
-        let progress = &progress;
-        let pool = &pool;
-        let sockets = &sockets;
-        let done = &done;
-        let listing = &listing;
-        // Cancel must not wait for a stalled read: shut the sockets down.
-        s.spawn(move || {
+    let results = std::thread::scope(|s| {
+        // Neither a cancel nor targets that left must wait for a stalled
+        // read: shut the sockets down.
+        s.spawn(|| {
             while !done.load(Ordering::Relaxed) {
-                if progress.is_cancelled() {
-                    for sock in lock(sockets).iter() {
-                        let _ = sock.shutdown(std::net::Shutdown::Both);
-                    }
-                    return;
+                if !any_live(shared) {
+                    return sockets.shut_down();
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
         });
-        // Stops the watcher however this closure exits (journal errors too).
-        let _stop_watcher = SetOnDrop(done);
-        // An error here (the journal, the destination) must not leave the
-        // streams waiting for a listing nobody reads any more.
+        // However this closure exits: a panic must not leave the others
+        // waiting.
+        let _stop_watcher = SetOnDrop(&done);
         let mut abandon = Abandon {
-            listing,
-            queue,
-            sockets,
+            feed: &feed,
+            sockets: &sockets,
             armed: true,
         };
-        // Read the manifest on the first stream while the others fetch.
-        {
-            let tx = tx.clone();
-            s.spawn(move || read_manifest(first, &tx));
-        }
-
-        // Asks the sender for file hashes (Compare::Hash), opened on demand.
-        let mut hash_conn: Option<Conn> = None;
-        let mut workers = 0usize;
-        let start = |conn: Conn, workers: &mut usize| {
-            register(&conn.stream, sockets, progress);
-            pool.target.fetch_add(1, Ordering::Relaxed);
-            pool.running.fetch_add(1, Ordering::Relaxed);
-            progress.streams.fetch_add(1, Ordering::Relaxed);
-            *workers += 1;
-            let tx = tx.clone();
-            s.spawn(move || {
-                worker(
-                    conn, queue, listing, sink, cfg.window, ckpt, progress, pool, &tx,
-                )
-            });
-        };
-        // The manifest stream joins as a fetcher once the listing is done;
-        // until then at least one other stream fetches.
-        for _ in 0..tuner.streams().saturating_sub(1).max(1) {
-            match Conn::attach(remote.addr, job, cfg, sockets, progress) {
-                Ok(c) => start(c, &mut workers),
-                // Fewer streams is not fatal.
-                Err(e) => {
-                    let e = Stop::from(e);
-                    lost |= e.lost;
-                    last_error = Some(e);
+        let (tx, rx) = mpsc::channel::<Event>();
+        let mut keepers = Vec::with_capacity(shared.len());
+        let mut running = Vec::with_capacity(shared.len());
+        for (index, (t, target)) in targets.into_iter().zip(shared).enumerate() {
+            let (keep, kept) = mpsc::channel();
+            keepers.push(Some(keep));
+            let (tx, hashes) = (tx.clone(), &hashes);
+            // Older senders cannot continue a file part way.
+            let can_resume = first.version >= 5;
+            running.push(s.spawn(move || {
+                let Target {
+                    journal,
+                    fs,
+                    options,
+                    ..
+                } = t;
+                Keeper {
+                    index,
+                    target,
+                    journal,
+                    fs,
+                    options: &options,
+                    cfg,
+                    hashes,
+                    can_resume,
+                    tx,
                 }
+                .run(kept)
+            }));
+        }
+        let ending = Arc::new(
+            Run {
+                scope: s,
+                dial: &dial,
+                feed: &feed,
+                targets: shared,
+                keepers: &mut keepers,
+                tx,
+                workers: 0,
+                ended_well: false,
+                trouble: None,
+                lost: false,
+            }
+            .run(first, remote, &rx),
+        );
+        abandon.armed = false;
+        for keep in keepers.into_iter().flatten() {
+            let _ = keep.send(Kept::End(Arc::clone(&ending)));
+        }
+        running
+            .into_iter()
+            .map(|k| {
+                k.join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    });
+    hashes.close();
+    Ok(results)
+}
+
+/// Whether anybody still wants files.
+fn any_live(targets: &[Shared<'_>]) -> bool {
+    targets.iter().any(Shared::live)
+}
+
+/// What the streams of a job work from.
+#[derive(Default)]
+struct Feed {
+    queue: Mutex<VecDeque<Work>>,
+    /// Set once no more manifest batches arrive; until then idle streams
+    /// wait.
+    listed: AtomicBool,
+    streams: StreamCount,
+    /// Files on their way back from a stream that broke.
+    returning: AtomicUsize,
+    /// Bytes that arrived in this run.
+    arrived: AtomicU64,
+    /// Bytes that arrived and are not written yet.
+    held: Arc<AtomicU64>,
+}
+
+/// A manifest batch, until every target said what it lacks of it.
+struct Planning {
+    entries: Arc<Vec<ManifestEntry>>,
+    plans: Vec<Option<Vec<Plan>>>,
+}
+
+impl Planning {
+    /// The files to fetch, each with the targets that want it.
+    fn into_work(self, targets: &[Shared<'_>]) -> Vec<Work> {
+        let mut plans: Vec<_> = self
+            .plans
+            .into_iter()
+            .zip(targets)
+            .enumerate()
+            .filter(|(_, (_, t))| t.live())
+            .map(|(i, (plans, _))| (i, plans.unwrap_or_default().into_iter().peekable()))
+            .collect();
+        let entries = Arc::try_unwrap(self.entries).unwrap_or_else(|e| (*e).clone());
+        let wanted = entries.into_iter().enumerate().filter_map(|(at, entry)| {
+            let parts = plans
+                .iter_mut()
+                .filter_map(|(target, plans)| {
+                    let plan = plans.next_if(|p| p.at == at)?;
+                    Some(Part {
+                        target: *target,
+                        local: plan.local,
+                        resume_at: plan.resume_at,
+                    })
+                })
+                .collect();
+            Some(Work {
+                entry,
+                parts: Parts::new(parts)?,
+                again: false,
+            })
+        });
+        wanted.collect()
+    }
+}
+
+/// The coordinator: reads the manifest, has every target say what it lacks,
+/// and runs the streams that fetch it.
+struct Run<'r, 'scope, 'env> {
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    dial: &'scope Dial<'scope>,
+    feed: &'scope Feed,
+    targets: &'scope [Shared<'scope>],
+    /// By target; `None` once it left the job.
+    keepers: &'r mut Vec<Option<mpsc::Sender<Kept>>>,
+    tx: mpsc::Sender<Event>,
+    /// Streams that fetch.
+    workers: usize,
+    /// Whether a stream ended because nothing was left to fetch.
+    ended_well: bool,
+    /// The last trouble with a stream, and whether any was lost to the
+    /// connection: what the others say afterwards (such as a restarted
+    /// sender not knowing the job) is only a consequence.
+    trouble: Option<Stop>,
+    lost: bool,
+}
+
+impl<'scope> Run<'_, 'scope, '_> {
+    /// Fetch on `conn` as well: one thread reads, one per target writes.
+    fn start(&mut self, conn: Conn) {
+        let feed = self.feed;
+        feed.streams.target.fetch_add(1, Ordering::Relaxed);
+        feed.streams.running.fetch_add(1, Ordering::Relaxed);
+        self.workers += 1;
+        let mut lanes = Vec::with_capacity(self.targets.len());
+        for (index, (target, keep)) in self.targets.iter().zip(&*self.keepers).enumerate() {
+            let Some(keep) = keep.clone() else {
+                continue;
+            };
+            let lane = target.lane();
+            lanes.push(StreamLane {
+                index,
+                target,
+                lane: Arc::clone(&lane),
+                stream: target.progress.next_stream.fetch_add(1, Ordering::Relaxed),
+                file: None,
+            });
+            target.progress.streams.fetch_add(1, Ordering::Relaxed);
+            self.scope.spawn(move || write_loop(target, &lane, &keep));
+        }
+        let (window, tx) = (self.dial.cfg.window.max(1), self.tx.clone());
+        self.scope
+            .spawn(move || worker(conn, lanes, feed, window, &tx));
+    }
+
+    /// Open one more stream; fewer than wanted is not fatal.
+    fn attach(&mut self) -> bool {
+        match self.dial.attach() {
+            Ok(c) => {
+                self.start(c);
+                true
+            }
+            Err(e) => {
+                self.failed(e.into());
+                false
             }
         }
+    }
+
+    fn failed(&mut self, why: Stop) {
+        self.lost |= why.lost;
+        self.trouble = Some(why);
+    }
+
+    fn run(mut self, first: Conn, remote: &Remote, rx: &mpsc::Receiver<Event>) -> Ending {
+        let (cfg, feed, targets) = (self.dial.cfg, self.feed, self.targets);
+        // The sender of a drop says what is missing: this side can't tell
+        // that from what the drop leaves out.
+        let mut gaps = (cfg.whole_drop || proto::drop_token(&remote.root).is_none())
+            .then(|| GapFinder::new(cfg.filter.frames, cfg.filter.several));
+        let mut ending = Ending {
+            empty_dirs_untold: first.version < proto::EMPTY_DIRS_VERSION,
+            ..Default::default()
+        };
+        let auto = cfg.streams == 0;
+        let mut tuner = Tuner::new(
+            if auto {
+                cfg.start_streams.clamp(1, cfg.max_streams.max(1))
+            } else {
+                cfg.streams
+            },
+            if auto { cfg.max_streams } else { cfg.streams }.max(1),
+        );
+        // Read the manifest on the first stream while the others fetch. It
+        // joins as a fetcher once the listing is done; until then at least
+        // one other stream fetches.
+        {
+            let tx = self.tx.clone();
+            self.scope.spawn(move || read_manifest(first, &tx));
+        }
+        for _ in 0..tuner.streams().saturating_sub(1).max(1) {
+            self.attach();
+        }
         // The manifest stream counts: it fetches too once the listing ends.
-        tuner.set_actual(workers + 1);
+        tuner.set_actual(self.workers + 1);
         // The first files to fetch, until there are enough to tell whether
         // they are small: how many, and their bytes.
         let mut sample = auto.then_some((0u64, 0u64));
         let mut window_start = Instant::now();
-        let mut window_bytes = progress.bytes_done.load(Ordering::Relaxed);
-        // An event read while gathering a commit group, handled next.
-        let mut held: Option<Event> = None;
-        // Files and bytes of the manifest that are fetched, for the sender.
+        let mut window_bytes = 0;
+        // Files and bytes that are fetched, for the sender.
         let mut wanted = (0u64, 0u64);
+        let mut planning = VecDeque::<Planning>::new();
+        // Whether the manifest ended or broke off, and its stream if it
+        // was read to its end.
+        let mut read = false;
+        // Whether every target heard of all that was read.
+        let mut listed = false;
+        let mut read_to_end: Option<(Box<Conn>, u64)> = None;
+        let mut looked = Instant::now();
 
-        while workers > 0 || listing.load(Ordering::Relaxed) {
+        loop {
+            let live = any_live(targets);
+            if live {
+                for (keep, t) in self.keepers.iter_mut().zip(targets) {
+                    if !t.live() {
+                        *keep = None;
+                    }
+                }
+            } else {
+                feed.listed.store(true, Ordering::Relaxed);
+                lock(&feed.queue).clear();
+                planning.clear();
+                read_to_end = None;
+            }
+            if looked.elapsed() >= cfg.target_timeout.min(Duration::from_secs(1)) {
+                looked = Instant::now();
+                drop_stalled(targets, cfg.target_timeout);
+            }
+            while planning.front().is_some_and(|p| {
+                let mut all = p.plans.iter().zip(targets);
+                all.all(|(plan, t)| plan.is_some() || !t.live())
+            }) && let Some(batch) = planning.pop_front()
+            {
+                let work = batch.into_work(targets);
+                let files = work.len() as u64;
+                let bytes: u64 = work.iter().map(|w| w.entry.size - w.from()).sum();
+                wanted.0 += files;
+                wanted.1 += bytes;
+                lock(&feed.queue).extend(work);
+                let Some(so_far) = &mut sample else {
+                    continue;
+                };
+                so_far.0 += files;
+                so_far.1 += bytes;
+                let (files, bytes) = *so_far;
+                if files < 2 * SMALL_FILE_STREAMS as u64 {
+                    continue;
+                }
+                sample = None;
+                let want = SMALL_FILE_STREAMS.min(cfg.max_streams.max(1));
+                if bytes / files < SMALL_FILE && tuner.streams() < want {
+                    tuner.restart_at(want);
+                    // One is the manifest stream, as above.
+                    while self.workers + 1 < want && any_live(targets) {
+                        if !self.attach() {
+                            tuner.set_actual(self.workers + 1);
+                            break;
+                        }
+                    }
+                    window_start = Instant::now();
+                    window_bytes = feed.arrived.load(Ordering::Relaxed);
+                }
+            }
+            if read && live && planning.is_empty() {
+                feed.listed.store(true, Ordering::Relaxed);
+                listed = true;
+            }
+            if planning.is_empty()
+                && let Some((mut conn, skipped)) = read_to_end.take()
+            {
+                if let Some(gaps) = gaps.take() {
+                    ending.missing_frames = gaps.finish();
+                }
+                ending.sender_skipped = if conn.version >= proto::ISSUES_VERSION {
+                    ending.issues.left_out_total
+                } else {
+                    skipped
+                };
+                if conn.version >= proto::WANTED_VERSION {
+                    let (files, bytes) = wanted;
+                    let _ = conn.send(&Msg::Wanted { files, bytes });
+                }
+                if self.workers < tuner.streams() && live {
+                    self.start(*conn);
+                    tuner.set_actual(feed.streams.running.load(Ordering::Relaxed));
+                } else {
+                    let _ = conn.send(&Msg::Bye);
+                }
+            }
+            if self.workers == 0
+                && feed.listed.load(Ordering::Relaxed)
+                && feed.returning.load(Ordering::Relaxed) == 0
+            {
+                // A stream that breaks off gives its files back. If the
+                // others ran out of work and ended just before that, one
+                // more stream fetches them.
+                let left = !lock(&feed.queue).is_empty();
+                if !(left && live && std::mem::take(&mut self.ended_well) && self.attach()) {
+                    break;
+                }
+            }
             if auto && window_start.elapsed() >= cfg.tune_window {
-                let now = progress.bytes_done.load(Ordering::Relaxed);
+                let now = feed.arrived.load(Ordering::Relaxed);
                 let rate =
                     now.saturating_sub(window_bytes) as f64 / window_start.elapsed().as_secs_f64();
-                let queued = lock(queue).len();
-                let action = if queued == 0 || progress.is_cancelled() {
+                let action = if lock(&feed.queue).is_empty() || !live {
                     Action::Hold
                 } else {
                     tuner.observe(rate)
                 };
                 match action {
                     Action::Hold => {}
-                    Action::Add => match Conn::attach(remote.addr, job, cfg, sockets, progress) {
-                        Ok(c) => start(c, &mut workers),
-                        Err(e) => {
-                            let e = Stop::from(e);
-                            lost |= e.lost;
-                            last_error = Some(e);
-                            tuner.set_actual(pool.running.load(Ordering::Relaxed));
+                    Action::Add => {
+                        if !self.attach() {
+                            tuner.set_actual(feed.streams.running.load(Ordering::Relaxed));
                         }
-                    },
+                    }
                     Action::Remove => {
                         // Never retire the last stream.
-                        let _ = pool
-                            .target
-                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
-                                (t > 1).then(|| t - 1)
-                            });
+                        let _ = feed.streams.target.try_update(
+                            Ordering::Relaxed,
+                            Ordering::Relaxed,
+                            |t| (t > 1).then(|| t - 1),
+                        );
                     }
                 }
                 window_start = Instant::now();
-                window_bytes = progress.bytes_done.load(Ordering::Relaxed);
+                window_bytes = feed.arrived.load(Ordering::Relaxed);
             }
-            let ev = match held.take() {
-                Some(ev) => ev,
-                None => match rx.recv_timeout(Duration::from_millis(100)) {
-                    Ok(ev) => ev,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                },
+            let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) else {
+                continue;
             };
             match ev {
-                Event::Written {
-                    work,
-                    expected,
-                    got,
-                    len,
-                    on_disk,
-                } => {
-                    // Files finished meanwhile are committed together: one
-                    // journal transaction and one folder sync for the
-                    // group instead of several of each per file.
-                    let mut batch = vec![Written {
-                        work,
-                        expected,
-                        got,
-                        len,
-                        on_disk,
-                    }];
-                    // Wait a moment for more: each group costs two flushes
-                    // and two journal syncs, whatever its size.
-                    let until = Instant::now() + COMMIT_WAIT;
-                    while batch.len() < COMMIT_GROUP {
-                        let left = until.saturating_duration_since(Instant::now());
-                        match rx.recv_timeout(left) {
-                            Ok(Event::Written {
-                                work,
-                                expected,
-                                got,
-                                len,
-                                on_disk,
-                            }) => batch.push(Written {
-                                work,
-                                expected,
-                                got,
-                                len,
-                                on_disk,
-                            }),
-                            Ok(other) => {
-                                held = Some(other);
-                                break;
-                            }
-                            Err(_) => break,
-                        }
-                    }
-                    commit_written(
-                        batch,
-                        sink,
-                        journal,
-                        fs,
-                        cfg,
-                        progress,
-                        &mut report,
-                        &mut checkpoints,
-                    )?;
-                }
-                Event::Refused { work, reason, flag } => {
-                    checkpoints.remove(&work.local);
-                    fs.remove(&work.entry.partial_path())?;
-                    journal.set_state(work.local, FileState::Sending, None)?;
-                    journal.set_state(work.local, FileState::Failed, None)?;
-                    Progress::add(&progress.files_failed, 1);
-                    progress.ended(work.local);
-                    if flag {
-                        report.flagged.push((work.entry.rel_path, reason));
-                    } else {
-                        report.failed.push((work.entry.rel_path, reason));
-                    }
-                }
-                Event::Relisted(entry) => {
-                    checkpoints.remove(&entry.id);
-                    journal.reset_entry(&entry)?;
-                }
-                Event::Retry { mut work } => {
-                    progress.gave_back(work.local);
-                    // Keep what is durable; the next attempt continues there.
-                    let at = checkpoints.remove(&work.local).unwrap_or(0);
-                    work.resume_at = work.resume_at.max(at);
-                    if work.resume_at == 0 {
-                        fs.remove(&work.entry.partial_path())?;
-                    }
-                    queue
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push_front(work);
-                }
-                Event::Checkpoint { local, offset } => {
-                    journal.set_checkpoint(local, offset)?;
-                    checkpoints.insert(local, offset);
-                }
-                Event::WorkerDone { error } => {
-                    workers -= 1;
-                    ended_well |= error.is_none();
-                    if let Some(e) = error {
-                        lost |= e.lost;
-                        last_error = Some(e);
-                        tuner.set_actual(pool.running.load(Ordering::Relaxed));
-                    }
-                    // A stream that breaks off gives its files back. If the
-                    // others ran out of work and ended just before that, one
-                    // more stream fetches them.
-                    if workers == 0
-                        && ended_well
-                        && !listing.load(Ordering::Relaxed)
-                        && !progress.is_cancelled()
-                        && !lock(queue).is_empty()
-                    {
-                        ended_well = false;
-                        match Conn::attach(remote.addr, job, cfg, sockets, progress) {
-                            Ok(c) => start(c, &mut workers),
-                            Err(e) => {
-                                let e = Stop::from(e);
-                                lost |= e.lost;
-                                last_error = Some(e);
-                            }
-                        }
-                    }
-                }
                 Event::Batch(mut entries) => {
                     for e in &mut entries {
                         cfg.metadata.strip(&mut e.meta);
@@ -1006,152 +1033,91 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                         }
                         keep
                     });
-                    report.filtered += (before - entries.len()) as u64;
-                    let (work, mut skipped, clashes) = planner.batch(journal, &entries)?;
-                    Progress::add(&progress.files_failed, clashes.len() as u64);
-                    report.failed.extend(clashes);
-                    let held_before = report.kept.len() + report.conflicts.len();
-                    let mut source_hash = |w: &Work| -> Result<Option<Digest>> {
-                        let c = match &mut hash_conn {
-                            Some(c) => c,
-                            None => hash_conn.insert(Conn::attach(
-                                remote.addr,
-                                job,
-                                cfg,
-                                sockets,
-                                progress,
-                            )?),
-                        };
-                        c.hash_of(w.remote)
-                    };
-                    let work =
-                        existing_files(fs, cfg, work, &mut skipped, &mut report, &mut source_hash)?;
-                    let kept = (report.kept.len() + report.conflicts.len() - held_before) as u64;
-                    let mut work = work;
-                    if !can_resume {
-                        work.iter_mut().for_each(|w| w.resume_at = 0);
-                    }
-                    let total: u64 = entries.iter().map(|e| e.size).sum();
-                    let pending: u64 = work.iter().map(|w| w.entry.size - w.resume_at).sum();
-                    wanted.0 += work.len() as u64;
-                    wanted.1 += pending;
-                    Progress::add(&progress.files_total, entries.len() as u64);
-                    Progress::add(&progress.bytes_total, total);
-                    Progress::add(&progress.files_done, skipped + kept);
-                    Progress::add(&progress.bytes_done, total - pending);
-                    Progress::add(&progress.bytes_skipped, total - pending);
-                    report.skipped += skipped;
-                    if let Some((files, bytes)) = &mut sample {
-                        *files += work.len() as u64;
-                        *bytes += pending;
-                    }
-                    lock(queue).extend(work);
-                    if let Some((files, bytes)) = sample
-                        && files >= 2 * SMALL_FILE_STREAMS as u64
-                    {
-                        sample = None;
-                        let want = SMALL_FILE_STREAMS.min(cfg.max_streams.max(1));
-                        if bytes / files < SMALL_FILE && tuner.streams() < want {
-                            tuner.restart_at(want);
-                            // One is the manifest stream, as above.
-                            while workers + 1 < want && !progress.is_cancelled() {
-                                match Conn::attach(remote.addr, job, cfg, sockets, progress) {
-                                    Ok(c) => start(c, &mut workers),
-                                    Err(e) => {
-                                        let e = Stop::from(e);
-                                        lost |= e.lost;
-                                        last_error = Some(e);
-                                        tuner.set_actual(workers + 1);
-                                        break;
-                                    }
-                                }
-                            }
-                            window_start = Instant::now();
-                            window_bytes = progress.bytes_done.load(Ordering::Relaxed);
-                        }
+                    ending.filtered += (before - entries.len()) as u64;
+                    let entries = Arc::new(entries);
+                    self.tell_all(|| Kept::Batch(Arc::clone(&entries)));
+                    planning.push_back(Planning {
+                        entries,
+                        plans: targets.iter().map(|_| None).collect(),
+                    });
+                }
+                Event::Planned { target, plans } => {
+                    // Each target answers batch by batch, in order.
+                    if let Some(batch) = planning.iter_mut().find(|b| b.plans[target].is_none()) {
+                        batch.plans[target] = Some(plans);
                     }
                 }
-                Event::EmptyDirs(paths) => {
-                    for path in paths {
-                        if !cfg.filter.keeps_empty_dir(&path) {
-                            continue;
-                        }
-                        match fs.create_dir(&path) {
-                            Ok(()) => report.empty_dirs.push(path),
-                            Err(e) => {
-                                Progress::add(&progress.files_failed, 1);
-                                report
-                                    .failed
-                                    .push((path, format!("cannot create the folder: {e}")));
-                            }
-                        }
-                    }
-                }
+                Event::EmptyDirs(paths) => self.tell_all(|| Kept::EmptyDirs(paths.clone())),
                 Event::Issues {
                     named,
                     left_out,
                     warnings,
                 } => {
-                    report.issues =
+                    ending.issues =
                         Issues::told(named, left_out, warnings, |path| cfg.filter.wants(path));
                 }
-                Event::MissingFrames(told) => report.missing_frames = told,
-                Event::ManifestEnd { mut conn, skipped } => {
-                    if let Some(gaps) = gaps.take() {
-                        report.missing_frames = gaps.finish();
-                    }
-                    report.sender_skipped = if conn.version >= proto::ISSUES_VERSION {
-                        report.issues.left_out_total
-                    } else {
-                        skipped
-                    };
-                    listing.store(false, Ordering::Relaxed);
-                    if conn.version >= proto::WANTED_VERSION {
-                        let (files, bytes) = wanted;
-                        let _ = conn.send(&Msg::Wanted { files, bytes });
-                    }
-                    if workers < tuner.streams() && !progress.is_cancelled() {
-                        start(*conn, &mut workers);
-                        tuner.set_actual(pool.running.load(Ordering::Relaxed));
-                    } else {
-                        let _ = conn.send(&Msg::Bye);
-                    }
+                Event::MissingFrames(told) => ending.missing_frames = told,
+                Event::ManifestEnd { conn, skipped } => {
+                    read = true;
+                    read_to_end = Some((conn, skipped));
                 }
                 Event::ManifestFailed(e) => {
-                    listing.store(false, Ordering::Relaxed);
-                    manifest_error = Some(e);
+                    read = true;
+                    ending.broke_off = Some(e);
+                }
+                Event::Returned(work) => {
+                    if let Some(work) = work {
+                        lock(&feed.queue).push_front(work);
+                    }
+                    feed.returning.fetch_sub(1, Ordering::Relaxed);
+                }
+                Event::WorkerDone { end } => {
+                    self.workers -= 1;
+                    match end {
+                        StreamEnd::Idle => self.ended_well = true,
+                        StreamEnd::Unwanted => {
+                            if live {
+                                self.attach();
+                            }
+                        }
+                        StreamEnd::Stopped(e) => {
+                            self.failed(e);
+                            tuner.set_actual(feed.streams.running.load(Ordering::Relaxed));
+                        }
+                    }
                 }
             }
         }
-        if let Some(mut c) = hash_conn {
-            let _ = c.send(&Msg::Bye);
+        if !listed {
+            // Everybody left before: there may be more to copy.
+            ending
+                .broke_off
+                .get_or_insert_with(|| "nobody wanted the rest".into());
         }
-        abandon.armed = false;
-        Ok(())
-    })?;
+        ending.trouble = self.trouble.unwrap_or_default();
+        ending.trouble.lost |= self.lost;
+        ending
+    }
 
-    let left = queue.lock().unwrap_or_else(|p| p.into_inner()).len();
-    if (left > 0 || manifest_error.is_some()) && progress.is_cancelled() {
-        return Err(Error::Cancelled);
+    fn tell_all(&self, what: impl Fn() -> Kept) {
+        for keep in self.keepers.iter().flatten() {
+            let _ = keep.send(what());
+        }
     }
-    if let Some(e) = manifest_error {
-        let why = format!(
-            "the file list from the sender broke off; files listed so far were \
-             copied, resume to continue: {}",
-            e.why
-        );
-        return Err(e.into_error(why));
+}
+
+/// Take a target out that got nowhere for `limit` while its writers were at
+/// work: the others would wait for it. The last one stays: the system will
+/// say sooner or later what is wrong.
+fn drop_stalled(targets: &[Shared<'_>], limit: Duration) {
+    for t in targets {
+        if t.live() && t.stalled(limit) && targets.iter().filter(|t| t.live()).count() > 1 {
+            t.leave(Error::TargetLost(format!(
+                "it took no data for {} s while the others waited",
+                limit.as_secs()
+            )));
+        }
     }
-    if left > 0 {
-        let mut last = last_error.unwrap_or_default();
-        last.lost |= lost;
-        let why = format!(
-            "all streams lost with {left} files left (resume to continue): {}",
-            last.why
-        );
-        return Err(last.into_error(why));
-    }
-    Ok(report)
 }
 
 /// Read manifest batches from the job's first stream and pass them on.
@@ -1237,7 +1203,7 @@ fn read_manifest(mut conn: Conn, tx: &mpsc::Sender<Event>) {
     }
 }
 
-fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+pub(super) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -1268,39 +1234,109 @@ impl StreamCount {
     }
 }
 
-/// Lets a cancel shut `stream` down while a read waits on it.
+/// The connections of a job, so that a cancel can shut them down while
+/// reads wait on them.
 ///
-/// The list shares the socket instead of holding a duplicate (`try_clone`):
-/// Windows can refuse to shut a duplicate down that was made right after
-/// connecting ("not connected"), for as long as it exists, and the read then
-/// waited until it timed out.
-fn register(stream: &Arc<TcpStream>, sockets: &Mutex<Vec<Arc<TcpStream>>>, progress: &Progress) {
-    // Looked at with the list locked: a cancel is either seen here or finds
-    // the stream in the list.
-    let mut sockets = lock(sockets);
-    if progress.is_cancelled() {
-        let _ = stream.shutdown(std::net::Shutdown::Both);
+/// They are shared instead of held as duplicates (`try_clone`): Windows can
+/// refuse to shut a duplicate down that was made right after connecting
+/// ("not connected"), for as long as it exists, and the read then waited
+/// until it timed out.
+struct Sockets<'a> {
+    open: Mutex<Vec<Arc<TcpStream>>>,
+    targets: &'a [Shared<'a>],
+}
+
+impl Sockets<'_> {
+    fn register(&self, stream: &Arc<TcpStream>) {
+        // Looked at with the list locked: a cancel is either seen here or
+        // finds the stream in the list.
+        let mut open = lock(&self.open);
+        if !any_live(self.targets) {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        open.push(Arc::clone(stream));
     }
-    sockets.push(Arc::clone(stream));
+
+    fn shut_down(&self) {
+        for sock in lock(&self.open).iter() {
+            let _ = sock.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+/// How to open one more connection for a job.
+struct Dial<'a> {
+    addr: SocketAddr,
+    job: u64,
+    cfg: &'a ReceiveConfig,
+    sockets: &'a Sockets<'a>,
+}
+
+impl Dial<'_> {
+    /// Join the job on a new stream. The socket is registered before the
+    /// handshake, so a cancel can interrupt a sender that stalls.
+    fn attach(&self) -> Result<Conn> {
+        let stream = Conn::dial(self.addr, self.cfg)?;
+        self.sockets.register(&stream);
+        let mut c = Conn::handshake(stream, self.cfg)?;
+        c.send(&Msg::AttachJob { job: self.job })?;
+        match c.recv_msg()? {
+            Msg::JobOpened { .. } => Ok(c),
+            other => Err(Error::Network(format!("attach failed: {other:?}"))),
+        }
+    }
+}
+
+/// Asks the sender for file hashes ([`Compare::Hash`]), on a connection
+/// opened on demand.
+pub(super) struct SourceHashes<'a> {
+    dial: &'a Dial<'a>,
+    /// Several targets may ask for the same file; the sender reads it once.
+    several: bool,
+    #[allow(clippy::type_complexity)]
+    state: Mutex<(Option<Conn>, HashMap<FileId, Option<Digest>>)>,
+}
+
+impl SourceHashes<'_> {
+    /// The hash of a file, by its ID at the sender; `None` if it changed or
+    /// cannot be read there.
+    pub fn of(&self, file: FileId) -> Result<Option<Digest>> {
+        let (conn, known) = &mut *lock(&self.state);
+        if let Some(hash) = known.get(&file) {
+            return Ok(*hash);
+        }
+        let conn = match conn {
+            Some(c) => c,
+            None => conn.insert(self.dial.attach()?),
+        };
+        let hash = conn.hash_of(file)?;
+        if self.several {
+            known.insert(file, hash);
+        }
+        Ok(hash)
+    }
+
+    fn close(&self) {
+        if let Some(mut c) = lock(&self.state).0.take() {
+            let _ = c.send(&Msg::Bye);
+        }
+    }
 }
 
 /// Stops the streams when dropped while armed: nothing more is listed or
 /// queued, and reads in progress end.
 struct Abandon<'a> {
-    listing: &'a AtomicBool,
-    queue: &'a Mutex<VecDeque<Work>>,
-    sockets: &'a Mutex<Vec<Arc<TcpStream>>>,
+    feed: &'a Feed,
+    sockets: &'a Sockets<'a>,
     armed: bool,
 }
 
 impl Drop for Abandon<'_> {
     fn drop(&mut self) {
         if self.armed {
-            self.listing.store(false, Ordering::Relaxed);
-            lock(self.queue).clear();
-            for sock in lock(self.sockets).iter() {
-                let _ = sock.shutdown(std::net::Shutdown::Both);
-            }
+            self.feed.listed.store(true, Ordering::Relaxed);
+            lock(&self.feed.queue).clear();
+            self.sockets.shut_down();
         }
     }
 }
@@ -1314,226 +1350,8 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
-/// Match the sender's manifest to journal rows by path. Returns the files to
-/// fetch (in manifest order) and how many are already committed.
-struct Planner {
-    rows: Vec<crate::journal::FileRecord>,
-    by_path: HashMap<String, usize>,
-    next_id: FileId,
-    /// Every path of this run's manifest, by how the destination compares
-    /// names (case-insensitively on Windows and macOS), with the path as
-    /// listed: a second file under the same name would share the first
-    /// one's `.partial`.
-    seen: HashMap<String, String>,
-}
-
-/// How the destination tells names apart.
-fn name_key(path: &str) -> String {
-    if cfg!(any(windows, target_os = "macos")) {
-        path.to_lowercase()
-    } else {
-        path.to_owned()
-    }
-}
-
-impl Planner {
-    /// Load the journal once; [`batch`](Self::batch) then matches the
-    /// manifest piece by piece as it streams in.
-    fn new<J: Journal>(journal: &mut J) -> Result<Self> {
-        let rows = journal.records()?;
-        let next_id = rows.iter().map(|r| r.entry.id + 1).max().unwrap_or(0);
-        let by_path = rows
-            .iter()
-            .enumerate()
-            .map(|(i, r)| (r.entry.rel_path.clone(), i))
-            .collect();
-        Ok(Self {
-            rows,
-            by_path,
-            next_id,
-            seen: HashMap::new(),
-        })
-    }
-
-    /// Plan a manifest batch. Returns the work, the files already done,
-    /// and the files left out because their name differs from an earlier
-    /// one only in case, which this destination cannot keep apart (with
-    /// why). A path listed twice is a protocol error.
-    #[allow(clippy::type_complexity)]
-    fn batch<J: Journal>(
-        &mut self,
-        journal: &mut J,
-        manifest: &[ManifestEntry],
-    ) -> Result<(Vec<Work>, u64, Vec<(String, String)>)> {
-        let mut clashes = Vec::new();
-        let mut keep = Vec::with_capacity(manifest.len());
-        for m in manifest {
-            match self.seen.entry(name_key(&m.rel_path)) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(m.rel_path.clone());
-                    keep.push(m.clone());
-                }
-                std::collections::hash_map::Entry::Occupied(o) if *o.get() == m.rel_path => {
-                    return Err(Error::Network(format!(
-                        "the sender listed {:?} twice",
-                        m.rel_path
-                    )));
-                }
-                std::collections::hash_map::Entry::Occupied(o) => clashes.push((
-                    m.rel_path.clone(),
-                    format!(
-                        "its name differs from {:?} only in case, which this destination \
-                         cannot keep apart",
-                        o.get()
-                    ),
-                )),
-            }
-        }
-        let (work, skipped) =
-            plan_batch(journal, &keep, &self.rows, &self.by_path, &mut self.next_id)?;
-        Ok((work, skipped, clashes))
-    }
-}
-
-/// Apply the conflict policy to files about to be fetched whose final path
-/// already exists. Identical files (and, with [`ConflictPolicy::Skip`],
-/// every existing one) are dropped from `work`; identical ones are counted
-/// in `skipped`, kept ones in [`ReceiveReport::kept`] or, under [`ConflictPolicy::Ask`],
-/// [`ReceiveReport::conflicts`]. All of them stay `Pending` in the journal, which only ever commits files this
-/// job wrote and verified.
-fn existing_files<F: DestFs>(
-    fs: &mut F,
-    cfg: &ReceiveConfig,
-    work: Vec<Work>,
-    skipped: &mut u64,
-    report: &mut ReceiveReport,
-    source_hash: &mut dyn FnMut(&Work) -> Result<Option<Digest>>,
-) -> Result<Vec<Work>> {
-    if cfg.on_conflict == ConflictPolicy::Overwrite && cfg.decisions.is_empty() {
-        return Ok(work);
-    }
-    let mut keep = Vec::with_capacity(work.len());
-    for w in work {
-        let policy = cfg.policy_for(&w.entry.rel_path);
-        if policy == ConflictPolicy::Overwrite {
-            keep.push(w);
-            continue;
-        }
-        let Some(found) = fs.stat(w.entry.final_path())? else {
-            keep.push(w);
-            continue;
-        };
-        let same = match cfg.compare {
-            Compare::Metadata => conflict::same_version(found, (w.entry.size, w.entry.mtime)),
-            Compare::Hash if found.0 != w.entry.size => false,
-            Compare::Hash => {
-                report.compared_by_hash += 1;
-                let (_, here) = fs.hash_file(w.entry.final_path())?;
-                source_hash(&w)? == Some(here)
-            }
-        };
-        if same {
-            *skipped += 1;
-            report.identical += 1;
-        } else if policy == ConflictPolicy::Skip {
-            report.kept.push(w.entry.rel_path);
-        } else if policy == ConflictPolicy::Ask {
-            report.conflict_details.push(ConflictDetail {
-                path: w.entry.rel_path.clone(),
-                source_size: w.entry.size,
-                source_mtime: w.entry.mtime,
-                dest_size: found.0,
-                dest_mtime: found.1,
-            });
-            report.conflicts.push(w.entry.rel_path);
-        } else {
-            keep.push(w);
-        }
-    }
-    Ok(keep)
-}
-
-/// Move an existing file at `path` to the first free
-/// [`aside_name`](conflict::aside_name); returns that name.
-fn move_aside<F: DestFs>(fs: &mut F, path: &str) -> Result<Option<String>> {
-    if !fs.exists(path)? {
-        return Ok(None);
-    }
-    for n in 1.. {
-        let aside = conflict::aside_name(path, n);
-        if !fs.exists(&aside)? {
-            fs.rename(path, &aside)?;
-            fs.sync_dir(path.rsplit_once('/').map_or("", |(d, _)| d))?;
-            return Ok(Some(aside));
-        }
-    }
-    unreachable!("u32 names run out")
-}
-
-fn plan_batch<J: Journal>(
-    journal: &mut J,
-    manifest: &[ManifestEntry],
-    rows: &[crate::journal::FileRecord],
-    by_path: &HashMap<String, usize>,
-    next_id: &mut FileId,
-) -> Result<(Vec<Work>, u64)> {
-    let mut work = Vec::new();
-    let mut fresh = Vec::new();
-    let mut skipped = 0;
-    for m in manifest {
-        let (local, state, resume_at) = match by_path.get(m.rel_path.as_str()) {
-            Some(&i) => {
-                let row = &rows[i];
-                let local = row.entry.id;
-                let same = row.entry.size == m.size && row.entry.mtime == m.mtime;
-                if same && row.state != FileState::Failed {
-                    (local, row.state, row.resume_at.min(m.size))
-                } else {
-                    // Changed at the source, or failed before: fetch again.
-                    journal.reset_entry(&ManifestEntry {
-                        id: local,
-                        ..m.clone()
-                    })?;
-                    (local, FileState::Pending, 0)
-                }
-            }
-            None => {
-                let local = *next_id;
-                *next_id += 1;
-                fresh.push(ManifestEntry {
-                    id: local,
-                    ..m.clone()
-                });
-                (local, FileState::Pending, 0)
-            }
-        };
-        match state {
-            FileState::Committed => skipped += 1,
-            FileState::Pending => work.push(Work {
-                local,
-                remote: m.id,
-                entry: ManifestEntry {
-                    id: local,
-                    ..m.clone()
-                },
-                resume_at,
-                again: false,
-            }),
-            // recover() leaves only Pending, Committed or Failed.
-            other => {
-                return Err(Error::Journal(format!(
-                    "file {local} is {other:?} after recovery"
-                )));
-            }
-        }
-    }
-    // New rows become durable together before any of them is fetched.
-    journal.add_entries(&fresh)?;
-    Ok((work, skipped))
-}
-
 /// One protocol stream to the sender.
-struct Conn {
+pub(super) struct Conn {
     stream: Arc<TcpStream>,
     fr: FrameReader,
     idle: Duration,
@@ -1609,25 +1427,6 @@ impl Conn {
             )));
         }
         Ok(c)
-    }
-
-    /// Join `job` on a new stream. The socket is registered in `sockets`
-    /// before the handshake, so a cancel can interrupt a sender that stalls.
-    fn attach(
-        addr: SocketAddr,
-        job: u64,
-        cfg: &ReceiveConfig,
-        sockets: &Mutex<Vec<Arc<TcpStream>>>,
-        progress: &Progress,
-    ) -> Result<Self> {
-        let stream = Self::dial(addr, cfg)?;
-        register(&stream, sockets, progress);
-        let mut c = Self::handshake(stream, cfg)?;
-        c.send(&Msg::AttachJob { job })?;
-        match c.recv_msg()? {
-            Msg::JobOpened { .. } => Ok(c),
-            other => Err(Error::Network(format!("attach failed: {other:?}"))),
-        }
     }
 
     fn send(&mut self, m: &Msg) -> Result<()> {
@@ -1751,110 +1550,170 @@ fn is_lost(kind: std::io::ErrorKind) -> bool {
 /// one file to the next instead of waiting for the receiver.
 const PREFETCH: usize = 2;
 
-/// Data frames queued between a stream's network and writer threads.
-const WRITE_QUEUE: usize = 8;
+/// Most bytes that arrived and wait to be written, for the whole job: the
+/// streams stop reading above that.
+const MOST_HELD: u64 = 512 << 20;
 
-/// Network thread → writer thread of one stream.
-enum WriteCmd {
-    /// Start the `.partial` for this file.
-    Open(Work),
-    /// Next bytes of the open file.
-    Data(Vec<u8>),
-    /// The sender finished the file with this hash.
-    End(Digest),
-    /// The sender refused the file; `true` if the source changed.
-    Refuse(String, bool),
-    /// The open file starts over later: drop it, without a report.
-    Drop,
-    /// The stream broke: give the file back to the queue.
-    Retry,
+/// Why a stream ended.
+#[derive(Debug)]
+pub(super) enum StreamEnd {
+    /// Nothing was left to fetch.
+    Idle,
+    /// No target wanted the rest of a large file (it can't be written
+    /// there, say): another stream takes over instead of reading that.
+    Unwanted,
+    Stopped(Stop),
 }
 
-/// One stream: a network thread that requests files and receives data, and
-/// a writer thread that hashes and writes it, so network and disk overlap.
-#[allow(clippy::too_many_arguments)]
-fn worker<P: PartialSink>(
+/// One stream: this thread requests files and receives data; the writers of
+/// the targets hash and write it, so network and disks overlap.
+fn worker(
     mut conn: Conn,
-    queue: &Mutex<VecDeque<Work>>,
-    listing: &AtomicBool,
-    sink: &P,
+    lanes: Vec<StreamLane<'_>>,
+    feed: &Feed,
     window: u64,
-    ckpt: Checkpoints,
-    progress: &Progress,
-    count: &StreamCount,
     tx: &mpsc::Sender<Event>,
 ) {
-    let broken = Mutex::new(None::<String>);
-    let (wtx, wrx) = mpsc::sync_channel::<WriteCmd>(WRITE_QUEUE);
-    let (pool_tx, pool_rx) = mpsc::channel::<Vec<u8>>();
-    let error = std::thread::scope(|s| {
-        let broken = &broken;
-        s.spawn(move || write_loop(sink, ckpt, wrx, &pool_tx, tx, broken, progress));
-        let mut net = NetLoop {
-            conn: &mut conn,
-            window: window.max(1),
-            progress,
-            tx,
-            wtx: &wtx,
-            pool: &pool_rx,
-            broken,
-            inflight: VecDeque::new(),
-            active: false,
-            count,
-            retiring: false,
-            listing,
-            stream: progress.next_stream.fetch_add(1, Ordering::Relaxed),
-            read_back: ckpt.read_back,
-        };
-        let error = net.run(queue);
-        let retired = net.retiring;
-        drop(wtx);
-        (error, retired)
-    });
-    let (error, retired) = error;
-    if !retired {
+    let mut net = NetLoop {
+        conn: &mut conn,
+        window,
+        feed,
+        tx,
+        pool: Pool::new(Arc::clone(&feed.held)),
+        lanes,
+        inflight: VecDeque::new(),
+        active: false,
+        retiring: false,
+    };
+    let end = net.run();
+    if !net.retiring {
         // Gone for another reason: it no longer counts either way.
-        count.running.fetch_sub(1, Ordering::Relaxed);
-        count.target.fetch_sub(1, Ordering::Relaxed);
+        feed.streams.running.fetch_sub(1, Ordering::Relaxed);
+        feed.streams.target.fetch_sub(1, Ordering::Relaxed);
     }
-    progress.streams.fetch_sub(1, Ordering::Relaxed);
-    // The writer may have failed after the network side finished.
-    let error = error.or_else(|| {
-        let broken = broken.into_inner().unwrap_or_else(|p| p.into_inner());
-        broken.map(Stop::from)
-    });
-    let _ = tx.send(Event::WorkerDone { error });
+    for l in &net.lanes {
+        l.target.progress.streams.fetch_sub(1, Ordering::Relaxed);
+        l.lane.close();
+    }
+    let _ = tx.send(Event::WorkerDone { end });
+}
+
+/// A stream's way to one target.
+struct StreamLane<'a> {
+    index: usize,
+    target: &'a Shared<'a>,
+    lane: Arc<Lane>,
+    /// This stream, for [`Progress::current_files`].
+    stream: u64,
+    /// The target gets the file being received: its ID in the target's
+    /// journal and where it continues.
+    file: Option<(FileId, u64)>,
+}
+
+impl StreamLane<'_> {
+    /// The target gets no more of the open file.
+    fn let_go(&mut self) -> Option<(FileId, u64)> {
+        self.target.progress.set_current(self.stream, None);
+        self.file.take()
+    }
+
+    /// Start `work` there, if the target wants it.
+    fn open(&mut self, work: &Work) {
+        let mut parts = work.parts.as_slice().iter();
+        let Some(part) = parts.find(|p| p.target == self.index) else {
+            return;
+        };
+        let file = FileWork {
+            entry: ManifestEntry {
+                id: part.local,
+                ..work.entry.clone()
+            },
+            resume_at: part.resume_at,
+        };
+        // Before the writer can say anything about it.
+        let progress = &self.target.progress;
+        progress.set_current(self.stream, Some(&work.entry.rel_path));
+        progress.began(part.local, part.resume_at);
+        self.file = Some((part.local, part.resume_at));
+        if !self
+            .lane
+            .push(self.target, part.local, WriteCmd::Open(file))
+        {
+            progress.gave_back(part.local);
+            self.let_go();
+        }
+    }
+
+    /// Hand over the bytes from `at` on, of which the target may have some.
+    fn data(&mut self, block: &Arc<Block>, at: u64, len: u64) {
+        let Some((local, from)) = self.file else {
+            self.leave_if_out();
+            return;
+        };
+        let end = at + len;
+        if end <= from && self.target.live() {
+            return;
+        }
+        let skip = from.saturating_sub(at).min(len);
+        let cmd = WriteCmd::Data(Arc::clone(block), skip as usize);
+        if self.lane.push(self.target, local, cmd) {
+            self.target.progress.received(local, end);
+            Progress::add(&self.target.progress.bytes_done, len - skip);
+        } else {
+            // It failed there, or the target leaves: then the writer keeps
+            // what is durable.
+            self.lane.push_now(WriteCmd::GiveBack(None));
+            self.let_go();
+            self.leave_if_out();
+        }
+    }
+
+    /// Let the writer end once the target takes no more part, so that its
+    /// keeper can end too while the others go on.
+    fn leave_if_out(&self) {
+        if !self.target.live() {
+            self.lane.close();
+        }
+    }
 }
 
 struct NetLoop<'a> {
     conn: &'a mut Conn,
     window: u64,
-    progress: &'a Progress,
+    feed: &'a Feed,
     tx: &'a mpsc::Sender<Event>,
-    wtx: &'a mpsc::SyncSender<WriteCmd>,
-    /// Emptied buffers coming back from the writer.
-    pool: &'a mpsc::Receiver<Vec<u8>>,
-    /// Set by the writer when a local write fails.
-    broken: &'a Mutex<Option<String>>,
+    pool: Arc<Pool>,
+    lanes: Vec<StreamLane<'a>>,
     /// Requested files in the order the sender serves them.
     inflight: VecDeque<(u64, Work)>,
-    /// Whether the front of `inflight` was opened at the writer.
+    /// Whether the front of `inflight` was opened at the writers.
     active: bool,
-    /// Shared stream count, for retiring when the tuner wants fewer.
-    count: &'a StreamCount,
     /// Requests no new files; ends once the requested ones are done.
     retiring: bool,
-    /// More files may still be listed: wait instead of ending when idle.
-    listing: &'a AtomicBool,
-    /// This stream, for [`Progress::current_files`].
-    stream: u64,
-    /// Finished files are read back from disk.
-    read_back: bool,
 }
 
 impl NetLoop<'_> {
-    /// Returns the reason the stream stopped early, if it did.
-    fn run(&mut self, queue: &Mutex<VecDeque<Work>>) -> Option<Stop> {
+    fn any_live(&self) -> bool {
+        self.lanes.iter().any(|l| l.target.live())
+    }
+
+    /// The next file that somebody still wants.
+    fn next(&self) -> Option<Work> {
+        let mut queue = lock(&self.feed.queue);
+        loop {
+            let work = queue.pop_front()?;
+            let live = |p: &&Part| {
+                let mut lanes = self.lanes.iter();
+                lanes.any(|l| l.index == p.target && l.target.live())
+            };
+            let parts = work.parts.as_slice().iter().filter(live).copied().collect();
+            if let Some(parts) = Parts::new(parts) {
+                return Some(Work { parts, ..work });
+            }
+        }
+    }
+
+    fn run(&mut self) -> StreamEnd {
         let mut req = 0u64;
         // Credit the sender holds and has not used. Data arrives in order,
         // so this is exact even when a file is refused halfway.
@@ -1864,28 +1723,26 @@ impl NetLoop<'_> {
         }
         let mut got = 0u64;
         loop {
-            if !self.retiring && self.count.try_retire() {
+            if !self.retiring && self.feed.streams.try_retire() {
                 self.retiring = true;
             }
-            while !self.retiring && self.inflight.len() < PREFETCH && !self.progress.is_cancelled()
-            {
-                let Some(work) = queue.lock().unwrap_or_else(|p| p.into_inner()).pop_front() else {
+            while !self.retiring && self.inflight.len() < PREFETCH {
+                let Some(work) = self.next() else {
                     break;
                 };
                 req += 1;
-                let read = if work.resume_at > 0 {
-                    Msg::ReadResume {
+                let read = match work.from() {
+                    0 => Msg::Read {
                         req,
-                        file: work.remote,
-                        offset: work.resume_at,
-                    }
-                } else {
-                    Msg::Read {
-                        req,
-                        file: work.remote,
+                        file: work.entry.id,
                         offset: 0,
                         len: work.entry.size,
-                    }
+                    },
+                    offset => Msg::ReadResume {
+                        req,
+                        file: work.entry.id,
+                        offset,
+                    },
                 };
                 self.inflight.push_back((req, work));
                 if let Err(e) = self.conn.send(&read) {
@@ -1893,28 +1750,28 @@ impl NetLoop<'_> {
                 }
             }
             let Some((front_req, front)) = self.inflight.front() else {
-                if !self.retiring
-                    && self.listing.load(Ordering::Relaxed)
-                    && !self.progress.is_cancelled()
-                {
+                self.lanes.iter().for_each(StreamLane::leave_if_out);
+                if !self.retiring && !self.feed.listed.load(Ordering::Relaxed) && self.any_live() {
                     // The sender is still scanning; more files may come.
                     std::thread::sleep(Duration::from_millis(5));
                     continue;
                 }
                 let _ = self.conn.send(&Msg::Bye);
-                return None;
+                return StreamEnd::Idle;
             };
-            let (front_req, remote, local, size) =
-                (*front_req, front.remote, front.local, front.entry.size);
+            let (front_req, remote, size) = (*front_req, front.entry.id, front.entry.size);
             if !self.active {
-                if self.wtx.send(WriteCmd::Open(front.clone())).is_err() {
-                    return self.abort("writer stopped");
-                }
-                self.progress
-                    .set_current(self.stream, Some(&front.entry.rel_path));
-                self.progress.began(front.local, front.resume_at);
+                got = front.from();
+                self.lanes.iter_mut().for_each(|l| l.open(front));
                 self.active = true;
-                got = front.resume_at;
+            }
+            if self.lanes.iter().all(|l| l.file.is_none()) && size - got > self.window {
+                // Not worth reading only to throw it away.
+                self.give_back();
+                return StreamEnd::Unwanted;
+            }
+            while self.feed.held.load(Ordering::Relaxed) > MOST_HELD && self.any_live() {
+                std::thread::sleep(Duration::from_millis(1));
             }
             match self.conn.fr.read(&mut &*self.conn.stream) {
                 Ok(Frame::Data(h, d)) => {
@@ -1930,24 +1787,17 @@ impl NetLoop<'_> {
                         // A sender must never exceed the file size or its credit.
                         return self.abort("sender exceeded size or credit");
                     }
-                    // Hand the payload buffer itself to the writer.
-                    let buf = self
-                        .conn
-                        .fr
-                        .take_buf(self.pool.try_recv().unwrap_or_default());
-                    if self.wtx.send(WriteCmd::Data(buf)).is_err() {
-                        return self.abort("writer stopped");
-                    }
+                    // Hand the payload buffer itself to the writers.
+                    let buf = self.conn.fr.take_buf(self.pool.buffer());
+                    let block = self.pool.block(buf);
+                    self.lanes.iter_mut().for_each(|l| l.data(&block, got, n));
+                    drop(block);
                     got += n;
-                    self.progress.received(local, got);
                     outstanding -= n;
                     self.conn.got_data = true;
-                    Progress::add(&self.progress.bytes_done, n);
-                    if self.progress.is_cancelled() {
+                    Progress::add(&self.feed.arrived, n);
+                    if !self.any_live() {
                         return self.abort("cancelled");
-                    }
-                    if let Some(why) = self.broken() {
-                        return self.abort(why);
                     }
                     // Top up once half the window is used.
                     if outstanding < self.window / 2 {
@@ -1964,10 +1814,7 @@ impl NetLoop<'_> {
                     let Some(hash) = hash else {
                         return self.abort("whole-file read ended without hash");
                     };
-                    if self.read_back {
-                        Progress::add(&self.progress.bytes_to_read_back, size);
-                    }
-                    self.finish_front(WriteCmd::End(Digest(hash)));
+                    self.finish_front(|| WriteCmd::End(Digest(hash)));
                 }
                 // It changed since it was listed, or the listing was out of
                 // date (Windows does not update a hard link's folder entry
@@ -1979,28 +1826,41 @@ impl NetLoop<'_> {
                     size: s,
                     mtime,
                 })) if r == front_req && !front.again => {
-                    let (at, _) = (front.resume_at, self.wtx.send(WriteCmd::Drop));
                     let Some((_, mut work)) = self.inflight.pop_front() else {
                         unreachable!("it has a front")
                     };
                     self.active = false;
-                    self.progress.set_current(self.stream, None);
-                    self.progress.gave_back(work.local);
-                    // What was there or arrived of it no longer counts.
-                    let less = |n: &AtomicU64, by| n.fetch_sub(by, Ordering::Relaxed);
-                    less(&self.progress.bytes_done, got);
-                    less(&self.progress.bytes_skipped, at);
-                    Progress::add(&self.progress.bytes_total, s);
-                    less(&self.progress.bytes_total, size);
                     work.entry.size = s;
                     work.entry.mtime = mtime;
-                    work.resume_at = 0;
                     work.again = true;
-                    let _ = self.tx.send(Event::Relisted(work.entry.clone()));
+                    let mut parts = Vec::new();
+                    for l in &mut self.lanes {
+                        let Some((local, at)) = l.let_go() else {
+                            continue;
+                        };
+                        l.lane.push_now(WriteCmd::Relist(work.entry.clone()));
+                        // What was there or arrived of it no longer counts.
+                        let progress = &l.target.progress;
+                        let less = |n: &AtomicU64, by| n.fetch_sub(by, Ordering::Relaxed);
+                        progress.gave_back(local);
+                        less(&progress.bytes_done, got.max(at));
+                        less(&progress.bytes_skipped, at);
+                        Progress::add(&progress.bytes_total, s);
+                        less(&progress.bytes_total, size);
+                        parts.push(Part {
+                            target: l.index,
+                            local,
+                            resume_at: 0,
+                        });
+                    }
+                    let Some(parts) = Parts::new(parts) else {
+                        continue;
+                    };
+                    work.parts = parts;
                     req += 1;
                     let read = Msg::Read {
                         req,
-                        file: work.remote,
+                        file: remote,
                         offset: 0,
                         len: s,
                     };
@@ -2013,12 +1873,12 @@ impl NetLoop<'_> {
                     req: r, size: s, ..
                 })) if r == front_req => {
                     let why = format!("changed at source during copy (now {s} bytes)");
-                    self.finish_front(WriteCmd::Refuse(why, true));
+                    self.finish_front(|| WriteCmd::Refuse(why.clone(), true));
                 }
                 Ok(Frame::Control(Msg::Error {
                     req: Some(r), msg, ..
                 })) if r == front_req => {
-                    self.finish_front(WriteCmd::Refuse(format!("sender error: {msg}"), false));
+                    self.finish_front(|| WriteCmd::Refuse(format!("sender error: {msg}"), false));
                 }
                 Ok(Frame::Control(other)) => {
                     return self.abort(format!("unexpected message {other:?}"));
@@ -2030,225 +1890,49 @@ impl NetLoop<'_> {
         }
     }
 
-    fn broken(&self) -> Option<String> {
-        self.broken
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
-    }
-
-    /// Hand the front file's outcome to the writer and move on.
-    fn finish_front(&mut self, cmd: WriteCmd) {
-        if let Some((_, work)) = self.inflight.pop_front() {
-            self.progress.arrived(work.local);
-        }
+    /// Hand the front file's outcome to the writers and move on.
+    fn finish_front(&mut self, cmd: impl Fn() -> WriteCmd) {
+        self.inflight.pop_front();
         self.active = false;
-        self.progress.set_current(self.stream, None);
-        // If the writer is gone, the next Open notices.
-        let _ = self.wtx.send(cmd);
-    }
-
-    /// Give every requested file back to the queue and stop the stream.
-    fn abort(&mut self, why: impl Into<Stop>) -> Option<Stop> {
-        let mut first = true;
-        for (_, work) in self.inflight.drain(..) {
-            if first && self.active {
-                // Opened at the writer: it reports the file once closed.
-                let _ = self.wtx.send(WriteCmd::Retry);
-            } else {
-                let _ = self.tx.send(Event::Retry { work });
-            }
-            first = false;
-        }
-        self.active = false;
-        self.progress.set_current(self.stream, None);
-        Some(self.broken().map_or_else(|| why.into(), Stop::from))
-    }
-}
-
-/// How the file open at the writer is doing.
-enum FileErr {
-    None,
-    /// Writing it failed; it is reported refused.
-    Failed(String),
-    /// Opened after an earlier failure; it is given back to the queue.
-    Skip,
-}
-
-/// The file open at the writer: work, writer (if created), hash so far.
-type OpenFile = (Work, Option<Box<dyn PartialWriter>>, Hasher, FileErr);
-
-/// When the writer makes a large file's `.partial` durable, and whether it
-/// reads finished files back.
-#[derive(Debug, Clone, Copy)]
-struct Checkpoints {
-    /// Only for files at least this large.
-    min: u64,
-    /// Every this many bytes.
-    every: u64,
-    /// Read each finished file back from disk (see [`ReceiveConfig::read_back`]).
-    read_back: bool,
-}
-
-/// Writer thread: one `.partial` at a time, in the order the network thread
-/// opens them. Reports each file to the coordinator once it is closed.
-fn write_loop<P: PartialSink>(
-    sink: &P,
-    ckpt: Checkpoints,
-    cmds: mpsc::Receiver<WriteCmd>,
-    pool: &mpsc::Sender<Vec<u8>>,
-    tx: &mpsc::Sender<Event>,
-    broken: &Mutex<Option<String>>,
-    progress: &Progress,
-) {
-    let fail = |why: String| {
-        let mut b = broken.lock().unwrap_or_else(|p| p.into_inner());
-        b.get_or_insert(why.clone());
-        FileErr::Failed(why)
-    };
-    let mut cur: Option<OpenFile> = None;
-    // Bytes of the open file written, and where the next checkpoint is.
-    let (mut written, mut next_ckpt) = (0u64, u64::MAX);
-    for cmd in cmds {
-        match cmd {
-            WriteCmd::Open(work) => {
-                let is_broken = broken.lock().unwrap_or_else(|p| p.into_inner()).is_some();
-                let mut hasher = Hasher::default();
-                let partial = work.entry.partial_path();
-                let (writer, err) = if is_broken {
-                    (None, FileErr::Skip)
-                } else if work.resume_at > 0 {
-                    match sink.resume(&partial, work.entry.size, work.resume_at, &mut hasher) {
-                        Ok(w) => (Some(w), FileErr::None),
-                        Err(e) => (None, fail(format!("cannot continue partial: {e}"))),
-                    }
-                } else {
-                    match sink.create(&partial, work.entry.size) {
-                        Ok(w) => (Some(w), FileErr::None),
-                        Err(e) => (None, fail(format!("cannot create partial: {e}"))),
-                    }
-                };
-                written = work.resume_at;
-                next_ckpt = if work.entry.size >= ckpt.min {
-                    (written / ckpt.every + 1).saturating_mul(ckpt.every)
-                } else {
-                    u64::MAX
-                };
-                cur = Some((work, writer, hasher, err));
-            }
-            WriteCmd::Data(buf) => {
-                if let Some((work, writer, hasher, err)) = cur.as_mut()
-                    && let (Some(w), FileErr::None) = (writer.as_mut(), &*err)
-                {
-                    hasher.update(&buf);
-                    written += buf.len() as u64;
-                    if let Err(e) = w.write(&buf) {
-                        *err = fail(format!("write failed: {e}"));
-                    } else if written >= next_ckpt && written < work.entry.size {
-                        next_ckpt = (written / ckpt.every + 1).saturating_mul(ckpt.every);
-                        match w.checkpoint() {
-                            Ok(offset) if offset > work.resume_at => {
-                                let _ = tx.send(Event::Checkpoint {
-                                    local: work.local,
-                                    offset,
-                                });
-                            }
-                            Ok(_) => {}
-                            Err(e) => *err = fail(format!("sync failed: {e}")),
-                        }
-                    }
-                }
-                let _ = pool.send(buf);
-            }
-            WriteCmd::End(expected) => {
-                let Some((work, writer, hasher, err)) = cur.take() else {
-                    continue;
-                };
-                let (local, size) = (work.local, work.entry.size);
-                let ev = match (err, writer) {
-                    (FileErr::None, Some(w)) => match w.finish() {
-                        Ok(len) => {
-                            let got = hasher.finish();
-                            // Only worth reading back what arrived intact.
-                            let on_disk = (ckpt.read_back && got == expected).then(|| {
-                                let mut read = |n| progress.read_back(work.local, n);
-                                sink.read_back(&work.entry.partial_path(), &mut read)
-                                    .map(|(_, d)| d)
-                                    .map_err(|e| e.to_string())
-                            });
-                            Event::Written {
-                                work,
-                                expected,
-                                got,
-                                len,
-                                on_disk,
-                            }
-                        }
-                        Err(e) => {
-                            let FileErr::Failed(reason) = fail(format!("sync failed: {e}")) else {
-                                unreachable!()
-                            };
-                            Event::Refused {
-                                work,
-                                reason,
-                                flag: false,
-                            }
-                        }
-                    },
-                    (FileErr::Failed(reason), _) => Event::Refused {
-                        work,
-                        reason,
-                        flag: false,
-                    },
-                    _ => Event::Retry { work },
-                };
-                // Also when it was not worth reading or could not be read:
-                // nothing of it is left to read back.
-                if ckpt.read_back {
-                    progress.read_back(local, size);
-                }
-                let _ = tx.send(ev);
-            }
-            WriteCmd::Refuse(why, flag) => {
-                let Some((work, writer, _, err)) = cur.take() else {
-                    continue;
-                };
-                drop(writer);
-                let ev = match err {
-                    FileErr::None => Event::Refused {
-                        work,
-                        reason: why,
-                        flag,
-                    },
-                    FileErr::Failed(reason) => Event::Refused {
-                        work,
-                        reason,
-                        flag: false,
-                    },
-                    FileErr::Skip => Event::Retry { work },
-                };
-                let _ = tx.send(ev);
-            }
-            WriteCmd::Drop => cur = None,
-            WriteCmd::Retry => {
-                let Some((work, writer, _, err)) = cur.take() else {
-                    continue;
-                };
-                drop(writer);
-                let ev = match err {
-                    FileErr::Failed(reason) => Event::Refused {
-                        work,
-                        reason,
-                        flag: false,
-                    },
-                    FileErr::None | FileErr::Skip => Event::Retry { work },
-                };
-                let _ = tx.send(ev);
+        for l in &mut self.lanes {
+            if let Some((local, _)) = l.let_go() {
+                l.target.progress.arrived(local);
+                l.lane.push_now(cmd());
             }
         }
+    }
+
+    /// Give every requested file back to the queue.
+    fn give_back(&mut self) {
+        if std::mem::take(&mut self.active)
+            && let Some((_, work)) = self.inflight.pop_front()
+        {
+            // Opened at the writers: they say where it can continue.
+            self.feed.returning.fetch_add(1, Ordering::Relaxed);
+            let back = Returning::new(work, self.tx.clone());
+            for l in &mut self.lanes {
+                if l.let_go().is_some() {
+                    l.lane.push_now(WriteCmd::GiveBack(Some(Arc::clone(&back))));
+                }
+            }
+        }
+        let mut queue = lock(&self.feed.queue);
+        for (_, work) in self.inflight.drain(..).rev() {
+            queue.push_front(work);
+        }
+    }
+
+    /// Give every requested file back and stop the stream.
+    fn abort(&mut self, why: impl Into<Stop>) -> StreamEnd {
+        self.give_back();
+        StreamEnd::Stopped(why.into())
     }
 }
 
 #[cfg(test)]
 #[path = "net_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "targets_tests.rs"]
+mod targets_tests;

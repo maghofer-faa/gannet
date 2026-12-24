@@ -10,6 +10,10 @@ pub enum Error {
     /// Destination filesystem error.
     #[error("destination I/O error: {0}")]
     Io(#[from] io::Error),
+    /// The destination is out of reach or stuck: unplugged, a share whose
+    /// server went away. Trying again later can help.
+    #[error("destination I/O error: {0}")]
+    TargetLost(String),
     /// Journal backend error.
     #[error("journal error: {0}")]
     Journal(String),

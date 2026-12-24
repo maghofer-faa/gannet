@@ -14,9 +14,14 @@ use gannet_core::hash::{Digest, Hasher};
 use gannet_core::journal::{Journal, SqliteJournal};
 use gannet_core::lifecycle::FileState;
 use gannet_core::manifest::{ManifestEntry, PARTIAL_SUFFIX};
-use gannet_core::receiver::{Source, run_job};
+use gannet_core::receiver::{
+    DirectSink, ReceiveConfig, Remote, Source, Target, TargetOptions, receive_all, run_job,
+};
+use gannet_core::sender::{Sender, SenderConfig};
 
 const CHILD_ENV: &str = "GANNET_KILL_TEST_DIR";
+/// The child copies to two targets with the network engine instead.
+const TWO_ENV: &str = "GANNET_KILL_TEST_TWO";
 const FILES: u64 = 120;
 
 fn content(id: u64, size: u64) -> Vec<u8> {
@@ -62,11 +67,77 @@ fn run(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The targets of a run (folder and journal).
+fn targets(two: bool) -> &'static [(&'static str, &'static str)] {
+    let all = &[("dest", "job.db"), ("dest2", "job2.db")];
+    if two { all } else { &all[..1] }
+}
+
+/// The files of [`entries`] as real ones, for a sender to read.
+fn write_source(dir: &Path) {
+    for e in entries() {
+        let path = dir.join("src").join(&e.rel_path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content(e.id, e.size)).unwrap();
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        let time = std::time::UNIX_EPOCH + Duration::from_nanos(e.mtime as u64);
+        file.set_modified(time).unwrap();
+    }
+}
+
+/// The same files over loopback to two targets at once, with the engine
+/// that real jobs use.
+fn run_two(dir: &Path) -> Result<()> {
+    let mut cfg = SenderConfig {
+        chunk: 4096,
+        manifest_batch: 10,
+        // About as slow as [`GenSource`].
+        scan_delay: Duration::from_millis(2),
+        ..Default::default()
+    };
+    cfg.exports.insert("src".into(), dir.join("src"));
+    let sender = Sender::new(cfg);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let remote = Remote {
+        addr: listener.local_addr()?,
+        root: "src".into(),
+        sub_path: None,
+    };
+    std::thread::spawn(move || sender.listen(listener));
+    let mut parts = Vec::new();
+    for (dest, db) in targets(true) {
+        let dest = dir.join(dest);
+        std::fs::create_dir_all(&dest)?;
+        parts.push((
+            SqliteJournal::open(dir.join(db))?,
+            StdFs::new(&dest),
+            DirectSink::new(&dest, 8192),
+        ));
+    }
+    let targets = parts
+        .iter_mut()
+        .map(|(journal, fs, sink)| Target {
+            journal,
+            fs,
+            sink: &*sink,
+            options: TargetOptions::default(),
+        })
+        .collect();
+    for report in receive_all(&remote, targets, &ReceiveConfig::default())? {
+        assert!(report?.failed.is_empty());
+    }
+    Ok(())
+}
+
+fn run_any(dir: &Path, two: bool) -> Result<()> {
+    if two { run_two(dir) } else { run(dir) }
+}
+
 /// Entry point for the child process; a no-op in a normal test run.
 #[test]
 fn kill_child_entry() {
     if let Ok(dir) = std::env::var(CHILD_ENV) {
-        run(Path::new(&dir)).expect("child run");
+        run_any(Path::new(&dir), std::env::var_os(TWO_ENV).is_some()).expect("child run");
     }
 }
 
@@ -127,7 +198,17 @@ impl Rng {
 
 #[test]
 fn kill_at_random_moments_then_resume() {
+    kill_then_resume(false);
+}
+
+#[test]
+fn kill_at_random_moments_then_resume_two_targets() {
+    kill_then_resume(true);
+}
+
+fn kill_then_resume(two: bool) {
     let dir = tempfile::tempdir().unwrap();
+    write_source(dir.path());
     let seed = std::env::var("GANNET_KILL_SEED")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -142,7 +223,11 @@ fn kill_at_random_moments_then_resume() {
     let mut rng = Rng(seed);
     let exe = std::env::current_exe().unwrap();
     let spawn_child = |dir: &Path| {
-        Command::new(&exe)
+        let mut child = Command::new(&exe);
+        if two {
+            child.env(TWO_ENV, "1");
+        }
+        child
             .args([
                 "--exact",
                 "kill_child_entry",
@@ -160,6 +245,7 @@ fn kill_at_random_moments_then_resume() {
     // the child does real work, which matters on Windows where process start
     // alone can take tens of milliseconds.
     let calib = tempfile::tempdir().unwrap();
+    write_source(calib.path());
     let timed = |dir: &Path| {
         let t = Instant::now();
         assert!(spawn_child(dir).wait().unwrap().success());
@@ -169,8 +255,14 @@ fn kill_at_random_moments_then_resume() {
     let idle = timed(calib.path());
     // Each round gets at most a tenth of the work window, so a job takes
     // many killed rounds to finish and kills land at all stages.
-    let work_ms = (full.saturating_sub(idle).as_millis() as u64 / 10).max(2);
-    let idle_ms = idle.as_millis() as u64;
+    let (idle_ms, work_ms) = if two {
+        // Here also a run with nothing left waits for the slow listing, and
+        // files are copied from its start: any moment will do.
+        (10, (full.as_millis() as u64 * 9 / 10).max(2))
+    } else {
+        let work = full.saturating_sub(idle).as_millis() as u64 / 10;
+        (idle.as_millis() as u64, work.max(2))
+    };
     eprintln!("calibration: full run {full:?}, idle run {idle:?}");
     let mut killed = 0;
 
@@ -191,7 +283,9 @@ fn kill_at_random_moments_then_resume() {
             killed += 1;
         }
         child.wait().unwrap();
-        assert_final_names_complete(&dir.path().join("dest"), &format!("round {round}"));
+        for (dest, _) in targets(two) {
+            assert_final_names_complete(&dir.path().join(dest), &format!("{dest}, round {round}"));
+        }
         if finished {
             break;
         }
@@ -201,21 +295,30 @@ fn kill_at_random_moments_then_resume() {
         "the child was never killed; test is not exercising anything"
     );
 
-    let committed_before = SqliteJournal::open(dir.path().join("job.db"))
-        .and_then(|mut j| j.records())
-        .map(|r| r.iter().filter(|r| r.state == FileState::Committed).count())
-        .unwrap_or(0);
-    eprintln!("killed {killed} times; {committed_before}/{FILES} committed before final resume");
+    for (dest, db) in targets(two) {
+        let committed = SqliteJournal::open(dir.path().join(db))
+            .and_then(|mut j| j.records())
+            .map(|r| r.iter().filter(|r| r.state == FileState::Committed).count())
+            .unwrap_or(0);
+        eprintln!("killed {killed} times; {committed}/{FILES} at {dest} before the final resume");
+    }
 
-    run(dir.path()).unwrap();
-    assert_final_names_complete(&dir.path().join("dest"), "final");
+    run_any(dir.path(), two).unwrap();
+    for (dest, db) in targets(two) {
+        assert_done(&dir.path().join(dest), &dir.path().join(db));
+    }
+}
+
+/// Every file is there, as the journal says, and nothing else.
+fn assert_done(dest: &Path, journal: &Path) {
+    assert_final_names_complete(dest, "final");
     let mut files = vec![];
-    walk(&dir.path().join("dest"), &mut files);
+    walk(dest, &mut files);
     assert_eq!(files.len() as u64, FILES, "leftover or missing files");
-    let mut journal = SqliteJournal::open(dir.path().join("job.db")).unwrap();
+    let mut journal = SqliteJournal::open(journal).unwrap();
     for rec in journal.records().unwrap() {
         assert_eq!(rec.state, FileState::Committed, "{:?}", rec.entry);
-        let meta = std::fs::metadata(dir.path().join("dest").join(&rec.entry.rel_path)).unwrap();
+        let meta = std::fs::metadata(dest.join(&rec.entry.rel_path)).unwrap();
         let mtime = meta
             .modified()
             .unwrap()

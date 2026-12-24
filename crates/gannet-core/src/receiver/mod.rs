@@ -4,14 +4,16 @@
 
 pub mod browse;
 mod commit;
+mod keep;
 mod net;
 mod several;
 mod sink;
 mod tune;
+mod write;
 
 pub use commit::{FileOutcome, JobReport, Source, recover, run_job, transfer_file};
 pub use net::{
     Activity, Amount, ConflictDetail, FinishedFile, MetaOptions, OnFinished, Progress,
-    ReceiveConfig, ReceiveReport, Remote, receive,
+    ReceiveConfig, ReceiveReport, Remote, Target, TargetOptions, receive, receive_all,
 };
 pub use sink::{DirectSink, PartialSink, PartialWriter};
