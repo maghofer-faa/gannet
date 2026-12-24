@@ -8,7 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
-use gannet_api::v1::{FailedFile, JobState, JobStatus, RenamedFile};
+use gannet_api::v1::{FailedFile, JobState, JobStatus, RenamedFile, SubmitJobRequest};
 use serde::{Deserialize, Serialize};
 
 use crate::check::{CheckNote, CheckSpec, RESULTS_SUFFIX};
@@ -57,6 +57,20 @@ impl JobStart {
         } else {
             format!("{}/{}", self.root, self.sub_path)
         }
+    }
+
+    /// The request it was started with, if it was recorded.
+    pub fn request(&self) -> Option<SubmitJobRequest> {
+        let bytes = (0..self.request.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(self.request.get(i..i + 2)?, 16).ok())
+            .collect::<Option<Vec<u8>>>()?;
+        if bytes.is_empty() {
+            return None;
+        }
+        let mut r: SubmitJobRequest = prost::Message::decode(bytes.as_slice()).ok()?;
+        r.r#move |= std::mem::take(&mut r.move_from_all);
+        Some(r)
     }
 
     /// Write next to the journal (temporary file, then rename).
@@ -130,17 +144,21 @@ pub struct PastJob {
 impl PastJob {
     /// The request of the last run, to run the copy again (Resume,
     /// Resolve); `None` for runs of agents that did not record it.
-    pub fn request(&self) -> Option<gannet_api::v1::SubmitJobRequest> {
-        let start = self.start.as_ref().filter(|s| s.check.is_none())?;
-        let bytes = (0..start.request.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(start.request.get(i..i + 2)?, 16).ok())
-            .collect::<Option<Vec<u8>>>()?;
-        if bytes.is_empty() {
-            return None;
-        }
-        prost::Message::decode(bytes.as_slice()).ok()
+    pub fn request(&self) -> Option<SubmitJobRequest> {
+        self.start.as_ref().filter(|s| s.check.is_none())?.request()
     }
+}
+
+/// `r` as it is kept on disk. One target of a move to several is told apart
+/// from a plain move, so that an older agent that finds it only copies.
+pub fn stored(r: &SubmitJobRequest) -> String {
+    let mut r = r.clone();
+    if r.r#move && !r.group.is_empty() {
+        r.r#move = false;
+        r.move_from_all = true;
+    }
+    let bytes = prost::Message::encode_to_vec(&r);
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Read the jobs of earlier runs from `jobs_dir`, oldest first, keeping the
@@ -332,6 +350,35 @@ mod tests {
             serde_json::to_vec(&json).unwrap(),
         )
         .unwrap();
+    }
+
+    /// An older agent, which looks at `move` only, copies when it continues
+    /// one target of a move to several.
+    #[test]
+    fn a_stored_move_to_several_is_no_plain_move() {
+        let read = |r: &SubmitJobRequest| {
+            let mut s = start(1);
+            s.request = stored(r);
+            let bytes: Vec<u8> = (0..s.request.len() / 2)
+                .map(|i| u8::from_str_radix(&s.request[2 * i..2 * i + 2], 16).unwrap())
+                .collect();
+            let raw: SubmitJobRequest = prost::Message::decode(&bytes[..]).unwrap();
+            let past = PastJob {
+                resume: None,
+                key: String::new(),
+                status: JobStatus::default(),
+                report: None,
+                start: Some(s),
+            };
+            (raw.r#move, past.request().unwrap())
+        };
+        let mut r = SubmitJobRequest {
+            r#move: true,
+            ..Default::default()
+        };
+        assert_eq!(read(&r), (true, r.clone()));
+        r.group = "g".into();
+        assert_eq!(read(&r), (false, r.clone()));
     }
 
     #[test]

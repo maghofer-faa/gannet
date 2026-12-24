@@ -60,7 +60,8 @@ pub struct CopyArgs {
     pub no_auto_resume: bool,
     /// Move instead of copy (files on this PC only): once the copy is
     /// done, delete each original whose copy was verified, then the folders
-    /// left empty. Files not copied (skipped, kept, filtered) stay.
+    /// left empty. Files not copied (skipped, kept, filtered) stay. With
+    /// several targets, all originals stay until every target has its copies.
     #[arg(long = "move")]
     pub r#move: bool,
     /// Once every file is in place, save a checksum list of them in the folder

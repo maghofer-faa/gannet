@@ -175,6 +175,13 @@ enum Cmd {
         #[arg(long)]
         detach: bool,
     },
+    /// A move to several targets: do not wait for the target of this job any
+    /// longer. Once all others have their copies, the originals are deleted,
+    /// also those this target never got.
+    LeaveOut {
+        /// Job ID of the target that failed or was stopped.
+        id: u64,
+    },
     /// Decide the conflicts a finished job listed (--on-conflict ask), then
     /// run the same copy again with those decisions.
     Resolve {
@@ -484,7 +491,10 @@ fn report(s: &JobStatus) -> ExitCode {
             for c in &s.conflicts {
                 println!("CONFLICT {c}: exists at the destination and differs");
             }
-            if s.request.as_ref().is_some_and(|r| r.r#move) {
+            let waits = s.move_state.is_some_and(|m| m.waits);
+            if s.request.as_ref().is_some_and(|r| !r.group.is_empty()) && waits {
+                println!("the originals stay until all targets have their copies");
+            } else if s.request.as_ref().is_some_and(|r| r.r#move) {
                 println!(
                     "moved: {} originals deleted, {} left in place",
                     s.moved,
@@ -1610,6 +1620,22 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         Cmd::Cancel { id } => {
             client.cancel_job(JobRef { id }).await?;
             println!("cancel requested for job {id}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::LeaveOut { id } => {
+            let left = client.leave_out_target(JobRef { id }).await?.into_inner();
+            if left.waits {
+                println!("left out; the originals stay until the other targets have their copies");
+            } else {
+                println!(
+                    "moved: {} originals deleted, {} left in place",
+                    left.moved,
+                    left.not_moved.len()
+                );
+            }
+            for f in &left.not_moved {
+                println!("NOT MOVED {}: {}", f.path, f.reason);
+            }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Pause { id } => {

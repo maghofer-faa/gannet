@@ -1,5 +1,5 @@
-//! Move: after a local copy, delete the originals whose copies are known
-//! good, then the folders that are left empty, and those that were empty
+//! Move: after a local copy, delete the originals whose copies (at every
+//! target) are known good, then the folders that are left empty, and those that were empty
 //! before and are at the destination too.
 //!
 //! An original is deleted only if its journal record is committed (its
@@ -8,6 +8,7 @@
 //! original has not changed since it was listed (same size and
 //! modification time). Anything else stays where it is, with the reason.
 
+use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -39,37 +40,67 @@ impl Moved {
     }
 }
 
-/// Delete the originals of a finished local copy of `source` into `dest`
-/// (the folder the files landed in: for a single folder, `dest` already
-/// ends in its name), going by the copy's journal at `journal`.
-/// `empty_dirs` are the folders that were empty at the source and that the
-/// copy has at `dest`.
-pub fn delete_originals(
-    source: &Source,
-    dest: &Path,
-    journal: &Path,
-    empty_dirs: &[String],
-) -> Moved {
-    if onto_itself(source, dest) {
+/// A finished local copy of a source.
+#[derive(Debug, Clone, Copy)]
+pub struct Copied<'a> {
+    /// The folder the files landed in: for a single folder, it already ends
+    /// in its name.
+    pub dest: &'a Path,
+    /// Its journal.
+    pub journal: &'a Path,
+    /// The folders that were empty at the source and that it has.
+    pub empty_dirs: &'a [String],
+}
+
+/// Delete the originals of `source` that every one of `copies` has, going by
+/// their journals.
+pub fn delete_originals(source: &Source, copies: &[Copied<'_>]) -> Moved {
+    if copies.is_empty() {
+        return Moved::kept_all(source, "there is no copy");
+    }
+    if copies.iter().any(|c| onto_itself(source, c.dest)) {
         return Moved::kept_all(source, "the target is the same place");
     }
-    let records = match SqliteJournal::open(journal).and_then(|mut j| j.records()) {
-        Ok(r) => r,
-        Err(e) => {
-            return Moved::kept_all(source, &format!("cannot read the copy's journal: {e}"));
+    // What each has of a file: its size and time when it was copied.
+    let mut has = Vec::with_capacity(copies.len());
+    let mut files = Vec::new();
+    let mut listed = std::collections::HashSet::new();
+    for c in copies {
+        let records = match SqliteJournal::open(c.journal).and_then(|mut j| j.records()) {
+            Ok(r) => r,
+            Err(e) => {
+                return Moved::kept_all(source, &format!("cannot read the copy's journal: {e}"));
+            }
+        };
+        let mut committed = HashMap::new();
+        for r in records {
+            if r.state == FileState::Committed {
+                committed.insert(r.entry.rel_path.clone(), (r.entry.size, r.entry.mtime));
+            }
+            if listed.insert(r.entry.rel_path.clone()) {
+                files.push(r.entry.rel_path);
+            }
         }
+        has.push(committed);
+    }
+    // Which copy is meant, if there are several.
+    let at = |c: &Copied<'_>| match copies {
+        [_] => String::new(),
+        _ => format!(" ({})", c.dest.display()),
     };
     let mut moved = Moved::default();
     let mut keep = |rel: &str, why: String| moved.left.push((rel.to_owned(), why));
     let mut deleted = 0;
     // Folders that held a deleted original: removed if that left them empty.
     let mut emptied = std::collections::BTreeSet::new();
-    for r in &records {
-        let rel = r.entry.rel_path.as_str();
-        if r.state != FileState::Committed {
+    for rel in files.iter().map(String::as_str) {
+        if let Some((c, _)) = copies.iter().zip(&has).find(|(_, h)| !h.contains_key(rel)) {
             keep(
                 rel,
-                "not copied by this job (skipped, kept or waiting for a decision)".into(),
+                format!(
+                    "not copied by this job (skipped, kept or waiting for a decision){}",
+                    at(c)
+                ),
             );
             continue;
         }
@@ -77,7 +108,6 @@ pub fn delete_originals(
             keep(rel, "it is in none of the sources".into());
             continue;
         };
-        let copy = join_rel(dest, rel);
         let Ok(meta) = std::fs::symlink_metadata(&original) else {
             // Gone already (an earlier move, or removed meanwhile).
             continue;
@@ -86,17 +116,20 @@ pub fn delete_originals(
             keep(rel, "no longer a file".into());
             continue;
         }
-        let mtime = meta.modified().map(unix_nanos).unwrap_or(i64::MIN);
-        if meta.len() != r.entry.size || mtime != r.entry.mtime {
+        let now = (
+            meta.len(),
+            meta.modified().map(unix_nanos).unwrap_or(i64::MIN),
+        );
+        if has.iter().any(|h| h.get(rel) != Some(&now)) {
             keep(rel, "changed since it was copied".into());
             continue;
         }
-        match std::fs::metadata(&copy) {
-            Ok(c) if c.len() == r.entry.size => {}
-            _ => {
-                keep(rel, "its copy is missing or differs".into());
-                continue;
-            }
+        let there = |c: &&Copied<'_>| {
+            std::fs::metadata(join_rel(c.dest, rel)).is_ok_and(|m| m.len() == meta.len())
+        };
+        if let Some(c) = copies.iter().find(|c| !there(c)) {
+            keep(rel, format!("its copy is missing or differs{}", at(c)));
+            continue;
         }
         match remove_file(&original) {
             Ok(()) => {
@@ -108,12 +141,17 @@ pub fn delete_originals(
             Err(e) => keep(rel, format!("cannot delete: {e}")),
         }
     }
+    // Also those that only one of them knows as empty: a move that was
+    // interrupted while it deleted leaves folders that were not before.
+    let empty_dirs: std::collections::BTreeSet<&String> =
+        copies.iter().flat_map(|c| c.empty_dirs).collect();
     for rel in empty_dirs {
         let Some(original) = source.file(rel).filter(|p| is_folder(p)) else {
             continue;
         };
-        if !join_rel(dest, rel).is_dir() {
-            keep(rel, "its copy is missing".into());
+        let there = |c: &&Copied<'_>| join_rel(c.dest, rel).is_dir();
+        if let Some(c) = copies.iter().find(|c| !there(c)) {
+            keep(rel, format!("its copy is missing{}", at(c)));
             continue;
         }
         // Fails if something was put into it meanwhile.
@@ -132,7 +170,7 @@ pub fn delete_originals(
     // A folder that has nothing in it at all is in neither list.
     if let Source::One(folder) = source
         && is_folder(folder)
-        && dest.is_dir()
+        && copies.iter().all(|c| c.dest.is_dir())
     {
         emptied.insert(folder.clone());
     }
@@ -234,6 +272,15 @@ mod tests {
         }
     }
 
+    fn delete(source: &Source, dest: &Path, journal: &Path, empty_dirs: &[String]) -> Moved {
+        let copy = Copied {
+            dest,
+            journal,
+            empty_dirs,
+        };
+        delete_originals(source, &[copy])
+    }
+
     fn mtime(p: &Path) -> i64 {
         unix_nanos(std::fs::metadata(p).unwrap().modified().unwrap())
     }
@@ -269,7 +316,7 @@ mod tests {
             .set_modified(later)
             .unwrap();
 
-        let moved = delete_originals(&src.clone().into(), &dest, &journal, &[]);
+        let moved = delete(&src.clone().into(), &dest, &journal, &[]);
         assert_eq!(moved.deleted, 1);
         let reasons: Vec<(&str, &str)> = moved
             .left
@@ -301,7 +348,7 @@ mod tests {
         std::fs::create_dir_all(join_rel(&dest, "a/b/c")).unwrap();
         std::fs::create_dir_all(dest.join("e")).unwrap();
         std::fs::write(src.join("e/new.txt"), b"new").unwrap();
-        let moved = delete_originals(&src.clone().into(), &dest, &journal, &empty);
+        let moved = delete(&src.clone().into(), &dest, &journal, &empty);
         assert_eq!(
             moved.left,
             [
@@ -314,13 +361,13 @@ mod tests {
 
         std::fs::create_dir_all(dest.join("d")).unwrap();
         std::fs::remove_file(src.join("e/new.txt")).unwrap();
-        let moved = delete_originals(&src.clone().into(), &dest, &journal, &empty);
+        let moved = delete(&src.clone().into(), &dest, &journal, &empty);
         assert_eq!(moved, Moved::default());
         assert!(!src.exists() && src.parent().unwrap().exists());
 
         // One that has nothing in it at all, picked by itself.
         std::fs::create_dir_all(&src).unwrap();
-        delete_originals(&src.clone().into(), &dest, &journal, &[]);
+        delete(&src.clone().into(), &dest, &journal, &[]);
         assert!(!src.exists() && dest.exists());
     }
 
@@ -335,7 +382,7 @@ mod tests {
         let journal = tmp.path().join("j.db");
         committed(&journal, &[("1.dpx", 4, mtime(&file))]);
         let empty = ["later".to_owned()];
-        let moved = delete_originals(&src.clone().into(), &src, &journal, &empty);
+        let moved = delete(&src.clone().into(), &src, &journal, &empty);
         assert_eq!((moved.deleted, moved.left.len()), (0, 1), "{moved:?}");
         assert!(file.exists() && src.join("later").exists());
         // Also as one of several.
@@ -343,8 +390,62 @@ mod tests {
             gannet_core::sources::Several::new([("reel".to_owned(), src.clone())]).unwrap(),
         );
         let empty = ["reel/later".to_owned()];
-        let moved = delete_originals(&several, tmp.path(), &journal, &empty);
+        let moved = delete(&several, tmp.path(), &journal, &empty);
         assert_eq!((moved.deleted, moved.left.len()), (0, 1), "{moved:?}");
         assert!(file.exists() && src.join("later").exists());
+    }
+
+    /// With two targets, an original goes only if both have it.
+    #[test]
+    fn an_original_goes_only_if_every_target_has_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("reel");
+        let dests = [tmp.path().join("a"), tmp.path().join("b")];
+        for d in [&src, &dests[0], &dests[1]] {
+            std::fs::create_dir_all(d.join("empty")).unwrap();
+        }
+        let names = ["1", "2", "3", "4", "5"];
+        for name in names {
+            for dir in [&src, &dests[0], &dests[1]] {
+                std::fs::write(dir.join(name), b"data").unwrap();
+            }
+        }
+        let time = |name: &str| mtime(&src.join(name));
+        let journals = [tmp.path().join("a.db"), tmp.path().join("b.db")];
+        // The second target did not copy 2, copied another 3, and lost its 4.
+        committed(&journals[0], &names.map(|n| (n, 4, time(n))));
+        committed(
+            &journals[1],
+            &[
+                ("1", 4, time("1")),
+                ("3", 4, 7),
+                ("4", 4, time("4")),
+                ("5", 4, time("5")),
+            ],
+        );
+        std::fs::remove_file(dests[1].join("4")).unwrap();
+        std::fs::remove_dir(dests[1].join("empty")).unwrap();
+        let empty = ["empty".to_owned()];
+        let copies = [0, 1].map(|i| Copied {
+            dest: &dests[i],
+            journal: &journals[i],
+            empty_dirs: &empty,
+        });
+        let moved = delete_originals(&src.clone().into(), &copies);
+        assert_eq!(moved.deleted, 2);
+        let left: Vec<&str> = moved.left.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(left, ["2", "3", "4", "empty"]);
+        assert!(moved.left[2].1.contains(&dests[1].display().to_string()));
+        assert!(!src.join("1").exists() && !src.join("5").exists());
+        assert!(
+            ["2", "3", "4", "empty"]
+                .iter()
+                .all(|n| src.join(n).exists())
+        );
+
+        // A journal that can't be read says nothing about its files.
+        std::fs::write(&journals[1], b"no journal, but long enough to look").unwrap();
+        assert_eq!(delete_originals(&src.clone().into(), &copies).deleted, 0);
+        assert_eq!(delete_originals(&src.into(), &[]).deleted, 0);
     }
 }
