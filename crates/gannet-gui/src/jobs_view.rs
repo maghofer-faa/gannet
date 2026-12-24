@@ -72,7 +72,7 @@ actions!(
         SelectNext,
         /// Open the pane on the selected row.
         OpenSelected,
-        /// Paste a path as the target of the draft in hand.
+        /// Paste a path as a target of the draft in hand.
         PastePath,
         /// Start the draft in hand.
         StartDraft,
@@ -1523,12 +1523,8 @@ impl JobsView {
             .list()
             .iter()
             .filter(|d| d.values.send_to.is_none())
-            .map(|d| {
-                d.values
-                    .get(crate::copy_form::Field::Dest)
-                    .trim()
-                    .to_owned()
-            })
+            .flat_map(|d| d.values.dests())
+            .map(str::to_owned)
             .chain(
                 self.shown
                     .as_ref()
@@ -2496,7 +2492,7 @@ impl Render for JobsView {
                 this.select_all(window, cx);
             }))
             .on_action(cx.listener(|this, _: &PastePath, window, cx| {
-                // A path copied from Explorer or Finder: the target of the
+                // A path copied from Explorer or Finder: a target of the
                 // draft in hand.
                 let text = cx
                     .read_from_clipboard()
@@ -2508,7 +2504,7 @@ impl Render for JobsView {
                 if let (Some(id), Some(path)) = (draft, text)
                     && std::path::Path::new(&path).is_absolute()
                 {
-                    this.set_target_folder(id, path, window, cx);
+                    this.add_targets(id, &[path], window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &StartDraft, window, cx| {

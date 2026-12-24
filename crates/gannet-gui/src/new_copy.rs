@@ -160,6 +160,7 @@ impl NewCopyForm {
                 self.set_text(f, &text, window, cx);
             }
         }
+        self.values.earlier_dests.clear();
         if job.from == "local" {
             // A local copy: the source path again; its dest held the
             // folder's own name, which a new copy adds again.
@@ -213,6 +214,7 @@ impl NewCopyForm {
         cx: &mut Context<'_, Self>,
     ) -> bool {
         self.open_local(paths, cx);
+        self.values.earlier_dests.clear();
         self.set_text(Field::Dest, dest, window, cx);
         // A move always shows the form first: originals are deleted.
         if self.values.move_sources {
@@ -246,12 +248,26 @@ impl NewCopyForm {
     /// Check the form and, if it is complete, ask the agent to start the
     /// copy. On success the sheet closes and the job shows in the list.
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.submit_waiting(Vec::new(), window, cx);
+    }
+
+    /// As [`Self::submit`]; `wait_for_free` are the bytes that must be free
+    /// at each target before the copy to it starts.
+    pub fn submit_waiting(
+        &mut self,
+        wait_for_free: Vec<u64>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         if self.submitting {
             return;
         }
         self.submit_error = None;
         let spec = match self.values.spec() {
-            Ok(spec) => spec,
+            Ok(spec) => gannet_api::copy::CopySpec {
+                wait_for_free,
+                ..spec
+            },
             Err(errors) => {
                 self.errors = errors;
                 cx.notify();
