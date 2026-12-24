@@ -44,10 +44,13 @@ use crate::scan::{PathProblem, validate_rel_dir, validate_rel_path};
 /// adds [`Msg::ListFiles`] (every file of a folder, for Files & Filters);
 /// version 10 adds [`Msg::Wanted`] (how much of the manifest the receiver
 /// fetches) and [`Msg::EmptyDirs`]; version 11 adds [`Msg::Issues`] (what
-/// the scan left out, by name); version 12 adds [`Msg::MissingFrames`].
-/// Everything else is unchanged, so protocol 2 to 11 peers still work except
+/// the scan left out, by name); version 12 adds [`Msg::MissingFrames`];
+/// version 13 adds [`Msg::CopyEnded`] (how a copy ended, for the sender).
+/// Everything else is unchanged, so protocol 2 to 12 peers still work except
 /// for those features.
-pub const PROTO_VERSION: u32 = 12;
+pub const PROTO_VERSION: u32 = 13;
+/// First protocol version whose receivers say how a copy ended.
+pub const ENDED_VERSION: u32 = 13;
 /// First protocol version whose senders name what they leave out.
 pub const ISSUES_VERSION: u32 = 11;
 /// First protocol version whose senders tell the frames a drop lacks.
@@ -557,6 +560,28 @@ pub enum Msg {
         sequences: u64,
         frames: u64,
     },
+    /// Receiver → sender (protocol 13), on a connection of its own once the
+    /// copy has ended: how. The sender only sees that nothing is asked for
+    /// any more, not whether what it sent was written and verified.
+    /// Answered with [`Msg::Ack`].
+    CopyEnded {
+        /// The job, from [`Msg::JobOpened`].
+        job: u64,
+        end: CopyEnd,
+    },
+}
+
+/// How a copy ended, as its receiver tells the sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyEnd {
+    /// Everything is in place and verified.
+    Done,
+    /// It came to its end, but this many files failed or changed.
+    Problems(u64),
+    /// It broke off.
+    Failed,
+    /// Stopped by the receiving PC's user, or waiting for a decision there.
+    Unfinished,
 }
 
 /// One entry of [`Msg::Issues`].
@@ -913,6 +938,10 @@ mod tests {
                 }],
                 left_out: 3,
                 warnings: 0,
+            },
+            Msg::CopyEnded {
+                job: 7,
+                end: CopyEnd::Problems(2),
             },
             Msg::MissingFrames {
                 named: vec![Issue {

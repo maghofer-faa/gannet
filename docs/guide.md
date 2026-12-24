@@ -126,6 +126,15 @@ target, and so does the row's own once everything has arrived. The buttons above
 folder**) are about the selected row. Escape closes the lower part; Enter, a
 double click or Ctrl+\ opens it again.
 
+The window says when a copy has ended, and the system does too while the window is not
+in front. That goes for copies on this PC, for those from another PC and for what
+another PC copied from this one, and it names that PC. Copies of one kind that run at the
+same time give one notice, once the last of them has ended. There is none for a copy that
+was cancelled or paused, on either PC, and none while gannet still tries to get a lost
+connection back. Whether everything is in place is for the PC that receives to say, so
+this one tells of a copy to an older gannet (0.7 or before) only when all was sent, not
+when it failed there.
+
 **Save checksums…**, in the menu of a finished transfer and in the lower part,
 saves the same list as `gannet checksums`. It says first where the list goes
 (**Change folder…** picks another place), and afterwards how many files are in it

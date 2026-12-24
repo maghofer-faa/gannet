@@ -64,6 +64,12 @@ pub struct Snapshot {
     pub pairings: Option<PairingList>,
     /// The PCs this one trusts; `None` from an agent before pairing.
     pub trusted: Option<TrustedList>,
+    /// Counts the times an agent was reached: after each, its jobs may be
+    /// numbered anew.
+    pub session: u64,
+    /// `outbound` and `drops` are from this session.
+    pub outbound_heard: bool,
+    pub drops_heard: bool,
     /// Bumped on every change, so the window redraws only when needed.
     pub revision: u64,
 }
@@ -83,6 +89,9 @@ impl Default for Snapshot {
             outbound: Vec::new(),
             pairings: None,
             trusted: None,
+            session: 0,
+            outbound_heard: false,
+            drops_heard: false,
             revision: 0,
         }
     }
@@ -124,16 +133,18 @@ impl Snapshot {
 
     /// Record what other PCs copy from this one.
     pub fn set_outbound(&mut self, outbound: Vec<gannet_api::v1::Outbound>) {
-        if self.outbound != outbound {
+        if self.outbound != outbound || !self.outbound_heard {
             self.outbound = outbound;
+            self.outbound_heard = true;
             self.revision += 1;
         }
     }
 
     /// Record the agent's drops and offers.
     pub fn set_drops(&mut self, drops: DropList) {
-        if self.drops.as_ref() != Some(&drops) {
+        if self.drops.as_ref() != Some(&drops) || !self.drops_heard {
             self.drops = Some(drops);
+            self.drops_heard = true;
             self.revision += 1;
         }
     }

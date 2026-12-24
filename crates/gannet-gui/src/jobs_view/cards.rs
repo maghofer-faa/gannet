@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use gannet_api::v1::{DropState, JobStatus, Outbound, SentDrop};
+use gannet_api::v1::{CopyEnd, DropState, JobStatus, Outbound, SentDrop};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -92,14 +92,45 @@ pub fn has_no_detail(id: u64) -> bool {
     (OFFER_BASE..crate::drafts::DRAFT_BASE).contains(&id)
 }
 
+/// Whether everything the other PC fetches was sent to it.
+pub fn sent_all(o: &Outbound) -> bool {
+    // Without `wanted_known`, no bytes may mean that nothing is counted yet.
+    (o.wanted_known || o.bytes_total > 0)
+        && o.bytes_sent >= o.bytes_total
+        && o.files_sent >= o.files_total
+}
+
+/// The PC that copies `o`, by name if it has one.
+pub fn receiver_of(o: &Outbound) -> String {
+    if o.device_name.is_empty() {
+        o.address.clone()
+    } else {
+        o.device_name.clone()
+    }
+}
+
+/// The name of what it copies.
+pub fn item_of(o: &Outbound) -> String {
+    if o.path.is_empty() {
+        o.export.clone()
+    } else {
+        o.path.rsplit('/').next().unwrap_or(&o.path).to_owned()
+    }
+}
+
 /// A card for another PC copying from this one; `ended` once it is no
 /// longer listed.
 pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
-    // Without `wanted_known`, no bytes may mean that nothing is counted yet.
-    let done = (o.wanted_known || o.bytes_total > 0)
-        && o.bytes_sent >= o.bytes_total
-        && o.files_sent >= o.files_total;
+    let done = sent_all(o);
+    let end = CopyEnd::try_from(o.end).unwrap_or(CopyEnd::Unspecified);
     let (status, word) = match (ended, o.stopped, done) {
+        (true, false, _) if end == CopyEnd::CopyDone => (RowStatus::Done, "Sent"),
+        // Nothing this PC's user can do about it here, so not among what
+        // needs them.
+        (true, false, _) if end == CopyEnd::CopyProblems => {
+            (RowStatus::Interrupted, "With problems")
+        }
+        (true, false, _) if end == CopyEnd::CopyFailed => (RowStatus::Interrupted, "Failed there"),
         (false, true, _) => (RowStatus::Cancelling, "Stopping"),
         (false, false, _) => (RowStatus::Running, "Sending"),
         (true, _, true) => (RowStatus::Done, "Sent"),
@@ -111,11 +142,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
     } else {
         (o.bytes_sent as f64 * 100.0 / o.bytes_total as f64).min(100.0) as f32
     };
-    let who = if o.device_name.is_empty() {
-        o.address.clone()
-    } else {
-        o.device_name.clone()
-    };
+    let who = receiver_of(o);
     let what = format!(
         "{} of {} files · {} of {}",
         crate::model::thousands(o.files_sent),
@@ -123,11 +150,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
         human_bytes(o.bytes_sent),
         human_bytes(o.bytes_total)
     );
-    let item = if o.path.is_empty() {
-        o.export.clone()
-    } else {
-        o.path.rsplit('/').next().unwrap_or(&o.path).to_owned()
-    };
+    let item = item_of(o);
     let row = JobRow {
         reading_back: false,
         id: outbound_id(o.id),
@@ -144,7 +167,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
         files: what.clone(),
         bytes: String::new(),
         percent,
-        show_bar: true,
+        show_bar: !matches!(end, CopyEnd::CopyProblems | CopyEnd::CopyFailed),
         progress: what,
         progress_detail: if o.path.is_empty() {
             o.export.clone()
@@ -2430,6 +2453,13 @@ mod tests {
         // The other PC had it all already.
         assert_eq!(card(true, (0, 0), (0, 0)), ("Sent", 100.0));
         assert_eq!(card(true, (4, 400), (1, 100)), ("Ended", 25.0));
+        // All was sent, but the other PC could not use it.
+        let failed = Outbound {
+            wanted_known: true,
+            end: CopyEnd::CopyFailed as i32,
+            ..Default::default()
+        };
+        assert_eq!(outbound_card(&failed, true).row.state, "Failed there");
         // Gone before anything was counted.
         assert_eq!(card(false, (0, 0), (0, 0)), ("Ended", 0.0));
     }

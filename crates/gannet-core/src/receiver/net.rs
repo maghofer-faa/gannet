@@ -63,6 +63,9 @@ pub struct Progress {
     pub bytes_to_read_back: AtomicU64,
     /// See [`bytes_to_read_back`](Self::bytes_to_read_back).
     pub bytes_read_back: AtomicU64,
+    /// The job's ID at the sender, if that wants to hear how it ended (see
+    /// [`Msg::CopyEnded`]); 0 if not.
+    pub sender_job: AtomicU64,
     cancel: AtomicBool,
     /// The file each stream is receiving now, by stream.
     current: Mutex<Vec<(u64, String)>>,
@@ -693,6 +696,11 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
         Msg::Error { msg, .. } => return Err(Error::Network(format!("sender refused job: {msg}"))),
         other => return Err(Error::Network(format!("expected JobOpened, got {other:?}"))),
     };
+    if let Some(p) = cfg.progress.as_ref()
+        && first.version >= proto::ENDED_VERSION
+    {
+        p.sender_job.store(job, Ordering::Relaxed);
+    }
     // Older senders cannot continue a file part way.
     let can_resume = first.version >= 5;
     // The sender of a drop says what is missing: this side can't tell that

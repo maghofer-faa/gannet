@@ -241,7 +241,7 @@ async fn waits_and_tries_again(tmp: &tempfile::TempDir, state: &std::path::Path,
     let discovery = Discovery::without_mdns(&"c".repeat(64), state);
     let svc = AgentService::builder(state).discovery(discovery).build();
     let mut client = serve(svc, &endpoint(tmp.path())).await;
-    client
+    let job = client
         .submit_job(gannet_api::v1::SubmitJobRequest {
             from: addr,
             root: "scans".into(),
@@ -249,7 +249,15 @@ async fn waits_and_tries_again(tmp: &tempfile::TempDir, state: &std::path::Path,
             ..Default::default()
         })
         .await
-        .unwrap();
+        .unwrap()
+        .into_inner();
+    // It says so as soon as it has failed, so nobody takes it for the end.
+    let mut watch = client.watch_job(job).await.unwrap().into_inner();
+    let mut last = None;
+    while let Some(s) = watch.message().await.unwrap() {
+        last = Some(s);
+    }
+    assert!(last.as_ref().unwrap().retry_in_ms > 0, "{last:?}");
     let mut waiting = None;
     for _ in 0..200 {
         let jobs = client

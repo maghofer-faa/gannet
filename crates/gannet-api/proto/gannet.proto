@@ -317,6 +317,26 @@ message Outbound {
   // already, did not pick or filters out (both need protocol 10). Otherwise
   // they are all that is in the folder.
   bool wanted_known = 15;
+  // The other PC says how the copy ended (needs protocol 13): in `end`, a
+  // little after `ended`. It says nothing if it lost the connection, which
+  // it then tries again.
+  bool tells_end = 16;
+  CopyEnd end = 17;
+  // With COPY_PROBLEMS: how many files failed or changed.
+  uint64 files_bad = 18;
+}
+
+enum CopyEnd {
+  // Not told (yet).
+  COPY_END_UNSPECIFIED = 0;
+  // Everything arrived and is verified.
+  COPY_DONE = 1;
+  // It came to its end, but some files failed.
+  COPY_PROBLEMS = 2;
+  // It broke off.
+  COPY_FAILED = 3;
+  // Stopped on the other PC, or waiting for a decision there.
+  COPY_UNFINISHED = 4;
 }
 
 message OutboundList {
@@ -833,7 +853,8 @@ message JobStatus {
   string source = 4;
   string dest = 5;
   // The other PC went away: the agent tries again in this many
-  // milliseconds (0: not waiting), for the `retries`th time.
+  // milliseconds (0: not waiting), for the `retries`th time. A failed copy
+  // that is not waiting but has `retries` was given up after so many.
   uint64 retry_in_ms = 34;
   uint32 retries = 35;
   uint64 files_total = 6;
