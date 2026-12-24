@@ -18,13 +18,15 @@ pub trait PartialSink: Sync {
     /// parent directories as needed.
     fn create(&self, rel: &str, size: u64) -> io::Result<Box<dyn PartialWriter>>;
     /// Reopen the file at `rel` to continue writing at `at` (a multiple of
-    /// [`ALIGN`]), feeding the bytes before it to `hasher`.
+    /// [`ALIGN`]), feeding the bytes before it to `hasher`. `read` hears
+    /// how many of those were read so far, now and then.
     fn resume(
         &self,
         rel: &str,
         size: u64,
         at: u64,
         hasher: &mut Hasher,
+        read: &mut dyn FnMut(u64),
     ) -> io::Result<Box<dyn PartialWriter>>;
     /// Read the finished file at `rel` back from the disk (bypassing the
     /// cache where the platform allows) and return its length and hash.
@@ -35,6 +37,11 @@ pub trait PartialSink: Sync {
     /// to the group: the default does nothing.
     fn flush_group(&self, last: &str) -> io::Result<()> {
         let _ = last;
+        Ok(())
+    }
+    /// Whether the place it writes to is still there, asked after a write
+    /// failed: a disk may have been unplugged. The default believes so.
+    fn reachable(&self) -> io::Result<()> {
         Ok(())
     }
 }
@@ -225,6 +232,7 @@ impl PartialSink for DirectSink {
         size: u64,
         at: u64,
         hasher: &mut Hasher,
+        hashed: &mut dyn FnMut(u64),
     ) -> io::Result<Box<dyn PartialWriter>> {
         use std::io::Read;
         if !at.is_multiple_of(ALIGN as u64) || at > size {
@@ -245,6 +253,7 @@ impl PartialSink for DirectSink {
             }
             hasher.update(&buf[..n]);
             read += n as u64;
+            hashed(read);
         }
         if read != at {
             return Err(io::Error::new(
@@ -287,6 +296,10 @@ impl PartialSink for DirectSink {
             }
             None => Ok(()),
         }
+    }
+
+    fn reachable(&self) -> io::Result<()> {
+        std::fs::metadata(&self.root).map(drop)
     }
 
     fn read_back(&self, rel: &str, read: &mut dyn FnMut(u64)) -> io::Result<(u64, Digest)> {
@@ -520,7 +533,7 @@ mod tests {
         drop(w);
         let mut h = Hasher::default();
         let mut w = sink
-            .resume("f.partial", data.len() as u64, at, &mut h)
+            .resume("f.partial", data.len() as u64, at, &mut h, &mut |_| ())
             .unwrap();
         w.write(&data[at as usize..]).unwrap();
         assert_eq!(w.finish().unwrap(), data.len() as u64);
@@ -557,7 +570,7 @@ mod tests {
         drop(w);
         let mut h = Hasher::default();
         let mut w = sink
-            .resume("f.partial", data.len() as u64, at, &mut h)
+            .resume("f.partial", data.len() as u64, at, &mut h, &mut |_| ())
             .unwrap();
         w.write(&data[at as usize..]).unwrap();
         h.update(&data[at as usize..]);
@@ -574,8 +587,14 @@ mod tests {
         assert_eq!(seen.last(), Some(&(data.len() as u64)));
         // Unaligned points and missing bytes are refused.
         let mut h = Hasher::default();
-        assert!(sink.resume("f.partial", 50_000, 100, &mut h).is_err());
+        assert!(
+            sink.resume("f.partial", 50_000, 100, &mut h, &mut |_| ())
+                .is_err()
+        );
         std::fs::write(join_rel(tmp.path(), "short.partial"), [0u8; 4096]).unwrap();
-        assert!(sink.resume("short.partial", 50_000, 8192, &mut h).is_err());
+        assert!(
+            sink.resume("short.partial", 50_000, 8192, &mut h, &mut |_| ())
+                .is_err()
+        );
     }
 }

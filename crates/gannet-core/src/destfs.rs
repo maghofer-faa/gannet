@@ -55,6 +55,62 @@ pub trait DestFs {
     }
 }
 
+/// Whether `e` says that the disk (or the user's share of it) is full.
+pub fn is_full(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded
+    )
+}
+
+/// Whether `e` says that the disk or share itself went away, not that one
+/// file is in trouble.
+pub fn is_gone(e: &io::Error) -> bool {
+    use io::ErrorKind as K;
+    let kind = matches!(
+        e.kind(),
+        K::ConnectionReset
+            | K::ConnectionAborted
+            | K::NotConnected
+            | K::HostUnreachable
+            | K::NetworkUnreachable
+            | K::NetworkDown
+            | K::TimedOut
+            | K::StaleNetworkFileHandle
+            | K::ReadOnlyFilesystem
+    );
+    let Some(code) = e.raw_os_error() else {
+        return kind;
+    };
+    kind || if cfg!(windows) {
+        // Write protected; no such unit, not ready; the network path, name
+        // or session is gone (51 to 67); the semaphore timed out, which is
+        // how a server that stopped answering shows; no such device, not
+        // connected; the network cannot be reached; removed.
+        matches!(
+            code,
+            19 | 20
+                | 21
+                | 51
+                | 53
+                | 55
+                | 59
+                | 64
+                | 67
+                | 121
+                | 433
+                | 1167
+                | 1231
+                | 1232
+                | 1236
+                | 1617
+        )
+    } else {
+        // EIO, ENXIO, ENODEV; EHOSTDOWN is 112 on Linux and 64 on macOS.
+        matches!(code, 5 | 6 | 19) || code == if cfg!(target_os = "macos") { 64 } else { 112 }
+    }
+}
+
 /// Run `f` on every item, spread over a few threads: renames and
 /// metadata changes of small files spend their time waiting (an
 /// on-access scanner, the file system's locks), not working.

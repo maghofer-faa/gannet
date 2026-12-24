@@ -10,10 +10,12 @@ use std::sync::Arc;
 use super::*;
 use crate::conflict::ConflictPolicy;
 use crate::destfs::StdFs;
+use crate::hash::Hasher;
 use crate::journal::{MemJournal, SqliteJournal};
+use crate::lifecycle::FileState;
 use crate::manifest::FileMeta;
 use crate::proto::{ErrorCode, WireEntry};
-use crate::receiver::sink::DirectSink;
+use crate::receiver::sink::{DirectSink, PartialWriter};
 use crate::scan::join_rel;
 use crate::sender::{Sender, SenderConfig};
 
@@ -86,7 +88,7 @@ impl Env {
         }
     }
 
-    fn run<J: Journal>(&self, journal: &mut J, streams: usize) -> Result<ReceiveReport> {
+    fn run<J: Journal + Send>(&self, journal: &mut J, streams: usize) -> Result<ReceiveReport> {
         let cfg = ReceiveConfig {
             streams,
             window: 20_000, // small, to exercise credit top-ups
@@ -551,8 +553,9 @@ impl PartialSink for FlakySink {
         size: u64,
         at: u64,
         hasher: &mut Hasher,
+        read: &mut dyn FnMut(u64),
     ) -> std::io::Result<Box<dyn PartialWriter>> {
-        self.inner.resume(rel, size, at, hasher)
+        self.inner.resume(rel, size, at, hasher, read)
     }
     fn read_back(&self, rel: &str, read: &mut dyn FnMut(u64)) -> std::io::Result<(u64, Digest)> {
         self.inner.read_back(rel, read)
@@ -1038,7 +1041,11 @@ fn put_dst(e: &Env, rel: &str, data: &[u8], same_time: bool) {
         .unwrap();
 }
 
-fn run_policy<J: Journal>(e: &Env, journal: &mut J, on_conflict: ConflictPolicy) -> ReceiveReport {
+fn run_policy<J: Journal + Send>(
+    e: &Env,
+    journal: &mut J,
+    on_conflict: ConflictPolicy,
+) -> ReceiveReport {
     let cfg = ReceiveConfig {
         streams: 2,
         on_conflict,
@@ -1351,7 +1358,7 @@ fn metadata_options_need_a_protocol_4_sender() {
 }
 
 /// Copy with checkpoints every 64 KiB for every file.
-fn run_resumable<J: Journal>(e: &Env, journal: &mut J) -> Result<ReceiveReport> {
+fn run_resumable<J: Journal + Send>(e: &Env, journal: &mut J) -> Result<ReceiveReport> {
     let cfg = ReceiveConfig {
         streams: 1,
         window: 20_000,
@@ -1617,8 +1624,9 @@ impl PartialSink for RottingSink {
         size: u64,
         at: u64,
         hasher: &mut Hasher,
+        read: &mut dyn FnMut(u64),
     ) -> std::io::Result<Box<dyn PartialWriter>> {
-        self.inner.resume(rel, size, at, hasher)
+        self.inner.resume(rel, size, at, hasher, read)
     }
     fn read_back(&self, rel: &str, read: &mut dyn FnMut(u64)) -> std::io::Result<(u64, Digest)> {
         self.inner.read_back(rel, read)
@@ -1822,7 +1830,7 @@ fn a_name_listed_twice_or_differing_only_in_case_is_not_fetched_twice() {
         meta: FileMeta::default(),
     };
     let mut journal = MemJournal::default();
-    let mut planner = Planner::new(&mut journal).unwrap();
+    let mut planner = crate::receiver::keep::Planner::new(&mut journal).unwrap();
     let (work, _, clashes) = planner
         .batch(&mut journal, &[entry(0, "r/A.dpx"), entry(1, "r/a.dpx")])
         .unwrap();
@@ -1917,11 +1925,11 @@ fn the_sender_lists_its_outbound_job_and_stopping_it_fails_the_rest() {
         std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                if let Some(job) = sender.outbound().first().cloned() {
+                // Let a file go first.
+                let job = sender.outbound().first().cloned();
+                if let Some(job) = job.filter(|j| j.files_sent > 0) {
                     assert_eq!(job.root, "src");
                     assert!(job.from.is_some());
-                    // Let a few files go first.
-                    std::thread::sleep(std::time::Duration::from_millis(150));
                     assert!(sender.stop_job(job.id));
                     return sender.outbound().first().cloned().unwrap();
                 }
