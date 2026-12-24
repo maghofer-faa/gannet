@@ -136,6 +136,8 @@ impl CopyArgs {
                 .map(std::path::absolute)
                 .collect::<std::io::Result<_>>()?,
             from: self.from.clone().unwrap_or_default(),
+            // A typed address is used as it is.
+            device: String::new(),
             src: self.src.clone().unwrap_or_default(),
             dest: std::path::absolute(&self.dest)?,
             streams: self.streams,

@@ -27,11 +27,26 @@ pub enum Source {
     Local(Vec<String>),
     /// A folder of another PC's export.
     Remote {
-        addr: std::net::SocketAddr,
+        /// The PC as it was asked for, to tell it apart.
+        peer: String,
+        /// Where to connect to; may ask the PC, so not on the caller's time.
+        reach: Reach,
         cfg: BrowseConfig,
         root: String,
         path: Option<String>,
     },
+}
+
+/// Finds the address to list another PC's files at.
+#[derive(Clone)]
+pub struct Reach(pub Arc<ReachFn>);
+
+type ReachFn = dyn Fn() -> Result<std::net::SocketAddr, String> + Send + Sync;
+
+impl std::fmt::Debug for Reach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Reach")
+    }
 }
 
 impl Source {
@@ -40,9 +55,9 @@ impl Source {
         match self {
             Self::Local(paths) => paths.clone(),
             Self::Remote {
-                addr, root, path, ..
+                peer, root, path, ..
             } => vec![
-                format!("peer:{addr}"),
+                format!("peer:{peer}"),
                 root.clone(),
                 path.clone().unwrap_or_default(),
             ],
@@ -234,10 +249,11 @@ impl Listing {
         let paths = match &self.source {
             Source::Local(paths) => paths.clone(),
             Source::Remote {
-                addr,
+                reach,
                 cfg,
                 root,
                 path,
+                ..
             } => {
                 let folder = path.as_deref().unwrap_or_default().trim_end_matches('/');
                 lock(&self.roots).push(Root {
@@ -248,8 +264,16 @@ impl Listing {
                     },
                     dir: true,
                 });
+                let addr = match (reach.0)() {
+                    Ok(addr) => addr,
+                    Err(why) => {
+                        *lock(&self.error) = Some(why);
+                        self.done.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                };
                 let result = gannet_core::receiver::browse::list_files(
-                    *addr,
+                    addr,
                     cfg,
                     root,
                     path.as_deref(),

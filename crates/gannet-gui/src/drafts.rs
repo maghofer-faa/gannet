@@ -41,6 +41,7 @@ impl Draft {
 #[serde(default)]
 struct Saved {
     text: Vec<String>,
+    peer_device: String,
     on_conflict: String,
     compare_hash: bool,
     keep_created: bool,
@@ -64,6 +65,7 @@ impl Saved {
     fn of(v: &FormValues) -> Self {
         Self {
             text: v.text.to_vec(),
+            peer_device: v.peer_device.clone(),
             on_conflict: v.on_conflict.name().to_owned(),
             compare_hash: v.compare_hash,
             keep_created: v.keep_created,
@@ -91,6 +93,7 @@ impl Saved {
 
     fn values(&self) -> FormValues {
         let mut v = FormValues {
+            peer_device: self.peer_device.clone(),
             on_conflict: gannet_api::copy::parse_conflict(&self.on_conflict)
                 .unwrap_or(ConflictPolicy::SkipIdentical),
             compare_hash: self.compare_hash,

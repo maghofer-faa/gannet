@@ -16,6 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
 
+use crate::route::{Links, links_text, parse_links};
+
 /// The DNS-SD service type gannet agents announce.
 pub const SERVICE_TYPE: &str = "_gannet._tcp.local.";
 /// File of devices added by address, in the state directory.
@@ -34,6 +36,8 @@ pub struct Announcement {
     pub os: String,
     /// Its peer protocol version.
     pub protocol: u32,
+    /// How fast its addresses are (empty from gannet 0.7 and older).
+    pub links: Links,
 }
 
 impl Announcement {
@@ -46,6 +50,7 @@ impl Announcement {
             ("n", self.name.clone()),
             ("os", self.os.clone()),
             ("p", self.protocol.to_string()),
+            ("l", links_text(&self.links)),
         ]
     }
 
@@ -62,6 +67,7 @@ impl Announcement {
             words,
             os: get("os").unwrap_or_default().to_owned(),
             protocol: get("p").and_then(|p| p.parse().ok()).unwrap_or(0),
+            links: get("l").map(parse_links).unwrap_or_default(),
             fingerprint,
         })
     }
@@ -437,6 +443,7 @@ mod tests {
             name: name.into(),
             os: "linux".into(),
             protocol: 6,
+            links: [("10.0.0.5".parse().unwrap(), 2500)].into(),
         }
     }
 

@@ -13,6 +13,7 @@ pub mod identity;
 pub mod moving;
 pub mod preview;
 pub mod report;
+pub mod route;
 pub mod service;
 pub mod settings;
 pub mod trust;

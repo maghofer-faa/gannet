@@ -179,6 +179,9 @@ pub struct SendTarget {
 pub struct FormValues {
     /// Text of each field, indexed by [`Field::index`].
     pub text: [String; Field::ALL.len()],
+    /// The fingerprint of the PC in [`Field::Peer`], when it was picked
+    /// from a list: any of its addresses will do then, the fastest best.
+    pub peer_device: String,
     /// What to do with files that already exist.
     pub on_conflict: ConflictPolicy,
     /// Compare existing files by contents.
@@ -349,7 +352,18 @@ impl FormValues {
 
     /// Set the text of `field`.
     pub fn set(&mut self, field: Field, text: impl Into<String>) {
-        self.text[field.index()] = text.into();
+        let text = text.into();
+        if field == Field::Peer && text != self.text[field.index()] {
+            self.peer_device.clear();
+        }
+        self.text[field.index()] = text;
+    }
+
+    /// Copy from the PC at `address`; `fingerprint` when it was picked from
+    /// a list.
+    pub fn set_peer(&mut self, address: impl Into<String>, fingerprint: impl Into<String>) {
+        self.set(Field::Peer, address);
+        self.peer_device = fingerprint.into();
     }
 
     /// How many filter fields are filled in.
@@ -417,7 +431,7 @@ impl FormValues {
         self.local = false;
         self.send_to = None;
         self.move_sources = false;
-        self.set(Field::Peer, there.address.clone());
+        self.set_peer(there.address.clone(), there.fingerprint.clone());
         self.set(Field::Export, there.root.clone());
         self.set(Field::SubPath, there.path.clone());
         self.choose(match taken {
@@ -644,6 +658,7 @@ impl FormValues {
                         .map(std::path::PathBuf::from)
                         .collect(),
                     from: String::new(),
+                    device: String::new(),
                     src: String::new(),
                     move_sources: self.move_sources,
                     source_picks: self.source_picks(),
@@ -705,6 +720,7 @@ impl FormValues {
             (Some(from), Some(src), Some(dest), Some(streams), Some(filter)) => Ok(CopySpec {
                 local_sources: Vec::new(),
                 from,
+                device: self.peer_device.clone(),
                 src,
                 dest,
                 streams,
@@ -1024,6 +1040,7 @@ mod tests {
     fn what_is_picked_on_a_device_is_copied_and_no_filter() {
         let there = There {
             address: "10.0.0.5:7700".into(),
+            fingerprint: "ab".repeat(32),
             device: "Scanner room".into(),
             root: "scans".into(),
             path: "2026".into(),
@@ -1039,6 +1056,12 @@ mod tests {
         assert_eq!((v.remote_items(), v.filters_set()), (None, 0));
         assert_eq!(v.spec().unwrap().request().sub_path, "2026");
         assert_eq!(dest(&v), "2026");
+        // The PC itself was picked, not just an address; another address
+        // is another PC.
+        assert_eq!(v.spec().unwrap().request().device, there.fingerprint);
+        let mut typed = v.clone();
+        typed.set(Field::Peer, "10.0.0.6:7700");
+        assert_eq!(typed.spec().unwrap().request().device, "");
         // Copied again, the name isn't added once more.
         let to = v.spec().unwrap().dest;
         v.keep_name = false;

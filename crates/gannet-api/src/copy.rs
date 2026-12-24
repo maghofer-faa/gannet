@@ -23,6 +23,10 @@ pub struct CopySpec {
     pub local_sources: Vec<PathBuf>,
     /// Sender agent, `host:port`.
     pub from: String,
+    /// The sender's fingerprint when it was picked from the device list:
+    /// the agent then uses the fastest of its addresses. Empty: `from` as
+    /// it is.
+    pub device: String,
     /// Export name on the sender, optionally followed by a path inside it:
     /// `scans` or `scans/reel1`.
     pub src: String,
@@ -106,6 +110,7 @@ impl CopySpec {
         let local = |picks: &Picks| SubmitJobRequest {
             filter: self.filter.with_picks(picks).to_api(),
             from: String::new(),
+            device: String::new(),
             root: String::new(),
             sub_path: String::new(),
             r#move: self.move_sources,
@@ -156,6 +161,7 @@ impl CopySpec {
             sent_item: String::new(),
             sent_by: String::new(),
             save_checksums: self.save_checksums,
+            device: self.device.clone(),
         }
     }
 }

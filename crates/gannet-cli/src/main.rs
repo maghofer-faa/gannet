@@ -1548,7 +1548,10 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             match path {
                 None => {
                     let names = client
-                        .list_peer_exports(PeerRef { from })
+                        .list_peer_exports(PeerRef {
+                            from,
+                            ..Default::default()
+                        })
                         .await
                         .map_err(|s| anyhow::anyhow!(gannet_api::status_text(&s)))?
                         .into_inner()
@@ -1563,7 +1566,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 Some(path) => {
                     let (root, path) = gannet_api::copy::split_src(&path);
                     let dir = client
-                        .list_peer_dir(PeerDirRequest { from, root, path })
+                        .list_peer_dir(PeerDirRequest {
+                            from,
+                            root,
+                            path,
+                            ..Default::default()
+                        })
                         .await
                         .map_err(|s| anyhow::anyhow!(gannet_api::status_text(&s)))?
                         .into_inner();

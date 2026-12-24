@@ -1107,7 +1107,7 @@ impl JobsView {
             v.local = false;
             v.send_to = None;
             v.move_sources = false;
-            v.set(Field::Peer, d.address);
+            v.set_peer(d.address, d.fingerprint);
             v.set(Field::Export, "");
             v.set(Field::SubPath, "");
         });
@@ -2189,6 +2189,10 @@ impl JobsView {
             root.clone_from(one);
         }
         let there = There {
+            fingerprint: match &known {
+                Some(d) => d.fingerprint.clone(),
+                None => v.peer_device.clone(),
+            },
             device: known.map_or_else(|| address.clone(), |d| d.name),
             address,
             root,

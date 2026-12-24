@@ -65,7 +65,10 @@ async fn agent(dir: &Path) -> (AgentClient<Channel>, String) {
 
 async fn peer_exports(client: &mut AgentClient<Channel>, from: &str) -> Vec<String> {
     client
-        .list_peer_exports(PeerRef { from: from.into() })
+        .list_peer_exports(PeerRef {
+            from: from.into(),
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner()

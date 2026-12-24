@@ -577,6 +577,7 @@ impl FilePicker {
         } else if let Some(others) = &self.others {
             let answer = others.link.peer_dir(
                 there.address.clone(),
+                there.fingerprint.clone(),
                 there.root.clone(),
                 there.path.clone(),
             );
