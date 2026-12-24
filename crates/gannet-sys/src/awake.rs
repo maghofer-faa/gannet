@@ -154,7 +154,7 @@ mod sys {
 mod tests {
     use super::*;
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn a_request_is_taken_and_let_go() {
         let held = StayAwake::new("gannet's test").unwrap();
