@@ -64,7 +64,12 @@ it is resumed by the same rules.
 - The same folder twice, or a target inside a folder that is copied, is refused.
   Two folders on the same disk are possible, but the disk then writes everything
   twice.
-- `--move` works with one target only.
+- With `--move`, all originals stay until every target is done and has no file
+  that failed, changed or waits for a decision. Then each original goes that every
+  target has a verified copy of. While a target failed, is paused or has no room,
+  nothing is deleted, also after a restart of the agent. Resume that target, or
+  give it up with `gannet leave-out <id>`: then the originals are deleted without a
+  copy there.
 
 ### Empty folders
 

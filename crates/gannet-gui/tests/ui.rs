@@ -9,8 +9,8 @@ use gannet_api::v1::agent_server::Agent;
 use gannet_api::v1::{
     AgentInfo, AgentSettings, CancelJobResponse, ConflictPolicy, Export, FailedFile,
     GetAgentInfoRequest, GetSettingsRequest, JobRef, JobRefs, JobReport, JobState, JobStatus,
-    ListJobsRequest, ListJobsResponse, PeerDir, PeerDirEntry, PeerDirRequest, PeerExports, PeerRef,
-    ResolveConflictsRequest, StartedJobs, SubmitJobRequest, UpdateSettingsResponse,
+    LeftOut, ListJobsRequest, ListJobsResponse, PeerDir, PeerDirEntry, PeerDirRequest, PeerExports,
+    PeerRef, ResolveConflictsRequest, StartedJobs, SubmitJobRequest, UpdateSettingsResponse,
 };
 use gannet_api::{Endpoint, SettingField};
 use gannet_gui::agent_link::AgentLink;
@@ -418,6 +418,10 @@ impl Agent for FakeAgent {
     async fn resume_job(&self, r: Request<JobRef>) -> Result<Response<JobRef>, Status> {
         self.resumed.lock().unwrap().push(r.into_inner().id);
         Ok(Response::new(JobRef { id: 7 }))
+    }
+
+    async fn leave_out_target(&self, _: Request<JobRef>) -> Result<Response<LeftOut>, Status> {
+        Ok(Response::new(LeftOut::default()))
     }
 
     async fn resume_jobs(&self, r: Request<JobRefs>) -> Result<Response<JobRefs>, Status> {

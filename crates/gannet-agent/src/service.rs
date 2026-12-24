@@ -20,7 +20,7 @@ use gannet_api::v1::{
     AgentInfo, AgentSettings, CancelJobResponse, ConflictPolicy as ApiConflict,
     Device as ApiDevice, DeviceAddress, DeviceList, DeviceRef, Export, ExportAudience, FailedFile,
     GetAgentInfoRequest, GetSettingsRequest, JobRef, JobRefs, JobReport as ApiJobReport, JobState,
-    JobStatus, ListDevicesRequest, ListJobsRequest, ListJobsResponse, ListPairingsRequest,
+    JobStatus, LeftOut, ListDevicesRequest, ListJobsRequest, ListJobsResponse, ListPairingsRequest,
     ListTrustedRequest, PairTarget, Pairing as ApiPairing, PairingAnswer, PairingList,
     PairingState, PauseJobResponse, RenamedFile, ResolveConflictsRequest, StartedJobs,
     SubmitJobRequest, TrustedDevice as ApiTrusted, TrustedList, UpdateSettingsResponse, Visibility,
@@ -58,6 +58,7 @@ use crate::route;
 use crate::settings::{self, AudienceGroup, AudienceSetting, Settings};
 use crate::trust::{PairState, Trust};
 
+mod moves;
 mod queue;
 mod run;
 
@@ -255,6 +256,8 @@ struct Inner {
     jobs: Mutex<BTreeMap<u64, Arc<Job>>>,
     /// The jobs that wait for their disk. Locked before `jobs`.
     queue: Mutex<queue::Queue>,
+    /// Which targets a move to several waits for.
+    moves: moves::Moves,
     /// Jobs of earlier runs, read from the state directory at start.
     history: Mutex<BTreeMap<u64, PastJob>>,
     next_id: AtomicU64,
@@ -458,6 +461,7 @@ impl AgentBuilder {
                 state_dir: self.state_dir,
                 jobs: Mutex::new(BTreeMap::new()),
                 queue: Mutex::default(),
+                moves: moves::Moves::load(&jobs_dir),
                 exports_index: Mutex::new(HashMap::new()),
                 previews: Default::default(),
                 retries: Mutex::new(HashMap::new()),
@@ -748,11 +752,7 @@ impl Job {
                 if let Some(m) = moved {
                     self.note(
                         if m.left.is_empty() { "info" } else { "warn" },
-                        format!(
-                            "{} originals deleted, {} left in place",
-                            thousands(m.deleted),
-                            thousands(m.left.len() as u64)
-                        ),
+                        moves::told(&m),
                     );
                 }
                 let mut end = format!(
@@ -984,10 +984,6 @@ impl Job {
                 };
                 s.failed = files(r.failed);
                 s.flagged = files(r.flagged);
-                if let Some(m) = lock(&self.moved).clone() {
-                    s.moved = m.deleted;
-                    s.not_moved = files(m.left);
-                }
             }
             Some(Outcome::Failed { why, .. }) => {
                 s.state = JobState::Failed as i32;
@@ -995,6 +991,10 @@ impl Job {
             }
             Some(Outcome::Cancelled) => s.state = JobState::Cancelled as i32,
             Some(Outcome::Paused) => s.state = JobState::Paused as i32,
+        }
+        if let Some(m) = &*lock(&self.moved) {
+            s.moved = m.deleted;
+            s.not_moved = moves::named(m);
         }
         s
     }
@@ -1073,6 +1073,10 @@ impl Job {
             log: lock(&self.log).clone(),
             check: self.check.as_ref().map(Checking::note),
         };
+        if let Some(m) = &*lock(&self.moved) {
+            r.moved = Some(m.deleted);
+            r.not_moved = notes(&m.left);
+        }
         match outcome {
             Outcome::Checked => {
                 r.failed = lock(&self.check_failed)
@@ -1106,10 +1110,6 @@ impl Job {
                 r.conflicts = d.conflicts.clone();
                 r.conflict_files = d.conflict_details.iter().map(Into::into).collect();
                 r.compared_by_hash = d.compared_by_hash;
-                if let Some(m) = lock(&self.moved).clone() {
-                    r.moved = Some(m.deleted);
-                    r.not_moved = notes(&m.left);
-                }
                 r.resumed = d.resumed;
                 r.read_back = d.read_back;
                 r.kept = d.kept.clone();
@@ -2038,7 +2038,7 @@ impl AgentService {
 
     /// Start the copy `r` asks for, to one target. Returns its job.
     fn start_one(&self, r: SubmitJobRequest) -> Result<u64, Status> {
-        let ids = self.start_copies(vec![r])?;
+        let ids = self.start_copies(vec![r], false)?;
         ids.first()
             .copied()
             .ok_or_else(|| Status::internal("no job was started"))
@@ -2051,11 +2051,6 @@ impl AgentService {
         r.group = String::new();
         r.place = 0;
         if !more.is_empty() {
-            if r.r#move {
-                return Err(Status::invalid_argument(
-                    "a move to several targets is not possible; copy instead",
-                ));
-            }
             let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH);
             r.group = format!(
                 "{:x}-{:x}",
@@ -2074,12 +2069,17 @@ impl AgentService {
                     ..r.clone()
                 }),
         );
-        self.start_copies(targets)
+        self.start_copies(targets, true)
     }
 
     /// Validate `requests`, which differ in their targets only, register a
-    /// job for each and start them together.
-    fn start_copies(&self, requests: Vec<SubmitJobRequest>) -> Result<Vec<u64>, Status> {
+    /// job for each and start them together. `fresh`: they are all targets of
+    /// a new copy, not some of an earlier one.
+    fn start_copies(
+        &self,
+        requests: Vec<SubmitJobRequest>,
+        fresh: bool,
+    ) -> Result<Vec<u64>, Status> {
         let first = requests
             .first()
             .ok_or_else(|| Status::invalid_argument("no copy to start"))?;
@@ -2110,6 +2110,15 @@ impl AgentService {
             known.extend(jobs.iter().map(|j| (j.0.id, Arc::clone(&j.0))));
         }
         self.prune();
+        let unregister = || {
+            let mut known = lock(&self.inner.jobs);
+            jobs.iter().for_each(|j| drop(known.remove(&j.0.id)));
+        };
+        let all: Vec<Arc<Job>> = jobs.iter().map(|j| Arc::clone(&j.0)).collect();
+        if let Err(why) = self.inner.move_starts(&all, fresh) {
+            unregister();
+            return Err(Status::failed_precondition(why));
+        }
         let (mut root, mut from) = (jobs[0].0.request.root.clone(), jobs[0].0.from.clone());
         let mut key = self.signing_key();
         let mut expect = None;
@@ -2123,8 +2132,7 @@ impl AgentService {
                         key = Some(local_key);
                     }
                     Err(e) => {
-                        let mut known = lock(&self.inner.jobs);
-                        jobs.iter().for_each(|j| drop(known.remove(&j.0.id)));
+                        unregister();
                         return Err(e);
                     }
                 }
@@ -2540,6 +2548,7 @@ impl AgentService {
     /// time: it has not failed for good.
     fn status_of(&self, job: &Job) -> JobStatus {
         let mut status = job.status();
+        self.inner.tell_move(&job.key, &mut status);
         if job.was_lost().is_some() {
             match lock(&self.inner.given_up).get(&job.id) {
                 Some(tries) => status.retries = *tries,
@@ -2579,7 +2588,7 @@ impl AgentService {
                 "only the targets of one copy can be resumed together",
             ));
         }
-        let new = self.start_copies(requests)?;
+        let new = self.start_copies(requests, false)?;
         self.forget(ids);
         Ok(new)
     }
@@ -3163,7 +3172,7 @@ impl AgentService {
         }
         for mut copy in copies {
             copy.sort_by_key(|(.., r)| r.place);
-            match self.start_copies(copy.iter().map(|(.., r)| r.clone()).collect()) {
+            match self.start_copies(copy.iter().map(|(.., r)| r.clone()).collect(), false) {
                 Ok(ids) => {
                     for ((old_id, start, _), id) in copy.iter().zip(ids) {
                         eprintln!(
@@ -3360,7 +3369,11 @@ impl Agent for AgentService {
     ) -> Result<Response<ListJobsResponse>, Status> {
         let mut jobs: Vec<JobStatus> = lock(&self.inner.history)
             .values()
-            .map(|p| p.status.clone())
+            .map(|p| {
+                let mut status = p.status.clone();
+                self.inner.tell_move(&p.key, &mut status);
+                status
+            })
             .collect();
         jobs.extend(lock(&self.inner.jobs).values().map(|j| self.status_of(j)));
         let now = Instant::now();
@@ -3565,6 +3578,15 @@ impl Agent for AgentService {
     async fn resume_job(&self, req: Request<JobRef>) -> Result<Response<JobRef>, Status> {
         let id = self.resume_job(req.into_inner().id)?;
         Ok(Response::new(JobRef { id }))
+    }
+
+    async fn leave_out_target(&self, req: Request<JobRef>) -> Result<Response<LeftOut>, Status> {
+        let id = req.into_inner().id;
+        let agent = self.clone();
+        let left = tokio::task::spawn_blocking(move || agent.leave_out(id))
+            .await
+            .map_err(|e| Status::internal(e.to_string()))??;
+        Ok(Response::new(left))
     }
 
     async fn resume_jobs(&self, req: Request<JobRefs>) -> Result<Response<JobRefs>, Status> {

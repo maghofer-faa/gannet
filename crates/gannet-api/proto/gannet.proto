@@ -27,6 +27,10 @@ service Agent {
   // The same with several targets of one copy, together: what more than one
   // of them lacks is read once.
   rpc ResumeJobs(JobRefs) returns (JobRefs);
+  // A move to several targets: do not wait for this ended job's target any
+  // longer. Once all others have their copies, the originals are deleted,
+  // also those this target never got. Resuming the job takes it in again.
+  rpc LeaveOutTarget(JobRef) returns (LeftOut);
   // A job's files and their state, from its journal (a page at a time).
   rpc ListJobFiles(JobFilesRequest) returns (JobFiles);
   // Where SaveChecksums would write a job's checksum list.
@@ -762,8 +766,8 @@ message SubmitJobRequest {
   // under its own name in `dest`. No two may have the same name. The
   // filter's ticks start with that name; its patterns do not.
   repeated string local_sources = 18;
-  // With a local copy: once it is done with no failed or changed
-  // file, delete each original whose copy was verified and committed (and
+  // With a local copy: once it is done (at every target) with no failed or
+  // changed file, delete each original whose copy was verified and committed (and
   // that has not changed since), then the folders left empty. Originals
   // not copied by this job (skipped, kept, filtered) stay.
   bool move = 15;
@@ -989,6 +993,25 @@ message JobStatus {
   uint64 missing_frames_total = 45;
   // With save_checksums: the checksum list, once it is being saved.
   ChecksumList checksum_list = 46;
+  // Set for a move to several targets.
+  MoveState move_state = 47;
+}
+
+// A move to several targets deletes an original once all targets have it.
+// What it did (`moved`, `not_moved`) is told by the job that came last.
+message MoveState {
+  // This target has its copy, and the originals wait for others.
+  bool waits = 1;
+  // The user said not to wait for this target (LeaveOutTarget).
+  bool left_out = 2;
+}
+
+message LeftOut {
+  // Other targets still lack their copies, so nothing was deleted yet.
+  bool waits = 1;
+  // Else: how many originals were deleted, and those left with why.
+  uint64 moved = 2;
+  repeated FailedFile not_moved = 3;
 }
 
 // The checksum list a job saves by itself at its end.

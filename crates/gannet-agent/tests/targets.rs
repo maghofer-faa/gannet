@@ -436,3 +436,193 @@ async fn all_targets_try_again_together_once_the_sender_is_back() {
 fn complete_if_there(dir: &Path) -> bool {
     dir.exists() && complete(dir)
 }
+
+fn moving(dests: &[PathBuf], source: &Path) -> SubmitJobRequest {
+    SubmitJobRequest {
+        r#move: true,
+        ..to(dests, local(source))
+    }
+}
+
+/// How the job says its move stands: it waits for others, it was left out.
+fn stands(s: &JobStatus) -> (bool, bool) {
+    let m = s.move_state.expect("it is a move to several targets");
+    (m.waits, m.left_out)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_to_two_targets_deletes_the_originals_once() {
+    let tmp = temp();
+    let reel = reel(tmp.path());
+    let dests = [tmp.path().join("a"), tmp.path().join("b")];
+    let svc = AgentService::new(tmp.path().join("state"));
+    let mut moved = 0;
+    for id in submit(&svc, moving(&dests, &reel)).await {
+        let s = ended(&svc, id).await;
+        assert_eq!((s.state, s.verified), (JobState::Done as i32, 20), "{s:?}");
+        assert!(s.not_moved.is_empty(), "{s:?}");
+        moved += s.moved;
+    }
+    assert_eq!(moved, 20);
+    assert!(!reel.exists());
+    assert!(dests.iter().all(|d| complete(&d.join("reel"))));
+}
+
+/// While one target failed, all originals stay, also after a restart; they
+/// go once it has its copies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_waits_for_a_failed_target_also_after_a_restart() {
+    let tmp = temp();
+    let reel = reel(tmp.path());
+    std::fs::write(tmp.path().join("b"), b"in the way").unwrap();
+    let dests = [tmp.path().join("a"), tmp.path().join("b")];
+    let state = tmp.path().join("state");
+    let svc = AgentService::new(&state);
+    let ids = submit(&svc, moving(&dests, &reel)).await;
+    let a = ended(&svc, ids[0]).await;
+    assert_eq!((a.state, a.moved), (JobState::Done as i32, 0), "{a:?}");
+    assert!(stands(&a).0, "{a:?}");
+    let b = ended(&svc, ids[1]).await;
+    assert_eq!((b.state, stands(&b).0), (JobState::Failed as i32, false));
+    assert!(complete(&reel));
+    // Trying again without a change changes nothing.
+    let resume = |id| Request::new(JobRef { id });
+    let again = svc.resume_job(resume(b.id)).await.unwrap().into_inner().id;
+    ended(&svc, again).await;
+    assert!(complete(&reel));
+    stop(svc).await;
+
+    let svc = AgentService::new(&state);
+    let list = jobs(&svc).await;
+    let find = |d: &Path| list.iter().find(|j| Path::new(&j.dest).starts_with(d));
+    assert!(stands(find(&dests[0]).unwrap()).0);
+    let b = find(&dests[1]).unwrap().id;
+    std::fs::remove_file(&dests[1]).unwrap();
+    let b = svc.resume_job(resume(b)).await.unwrap().into_inner().id;
+    let b = ended(&svc, b).await;
+    assert_eq!((b.state, b.moved), (JobState::Done as i32, 20), "{b:?}");
+    assert!(!reel.exists());
+    assert!(dests.iter().all(|d| complete(&d.join("reel"))));
+    assert!(jobs(&svc).await.iter().all(|j| !stands(j).0));
+}
+
+/// A target that was paused, or that lacks room, keeps the originals until
+/// the user leaves it out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_goes_on_without_a_target_only_when_told() {
+    let tmp = temp();
+    let reel = reel(tmp.path());
+    let dests = ["a", "b", "c"].map(|d| tmp.path().join(d));
+    let svc = AgentService::new(tmp.path().join("state"));
+    let mut r = moving(&dests, &reel);
+    r.more_targets[0].wait_for_free = u64::MAX / 2;
+    r.more_targets[1].wait_for_free = u64::MAX / 2;
+    let ids = submit(&svc, r).await;
+    let a = ended(&svc, ids[0]).await;
+    assert!(stands(&a).0 && complete(&reel), "{a:?}");
+    let leave = |id| svc.leave_out_target(Request::new(JobRef { id }));
+    // The one that has its copy can't be left out, nor can an unknown job.
+    leave(ids[0]).await.unwrap_err();
+    leave(999).await.unwrap_err();
+    let first = leave(ids[1]).await.unwrap().into_inner();
+    assert_eq!((first.waits, first.moved), (true, 0));
+    assert!(complete(&reel), "one is still missing");
+    let b = when(&svc, ids[1], |_| true).await;
+    assert_eq!((stands(&b).1, b.retry_in_ms), (true, 0), "{b:?}");
+    let second = leave(ids[2]).await.unwrap().into_inner();
+    assert_eq!((second.waits, second.moved), (false, 20), "{second:?}");
+    assert!(!reel.exists() && complete(&dests[0].join("reel")));
+    let c = when(&svc, ids[2], |_| true).await;
+    assert_eq!(c.moved, 20, "{c:?}");
+    leave(ids[2]).await.unwrap_err();
+}
+
+/// A paused target keeps the originals. Resumed after it was left out, it
+/// counts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_target_that_is_resumed_counts_again() {
+    let tmp = temp();
+    let reel = reel(tmp.path());
+    // Keeps the disk busy, so that the move waits in the queue.
+    let big = tmp.path().join("big.bin");
+    let file = std::fs::File::create(&big).unwrap();
+    file.set_len(512 << 20).unwrap();
+    drop(file);
+    let dests = ["a", "b"].map(|d| tmp.path().join(d));
+    let svc = AgentService::new(tmp.path().join("state"));
+    let first = submit(&svc, to(&[tmp.path().join("x")], local(&big))).await[0];
+    let ids = submit(&svc, moving(&dests, &reel)).await;
+    let job = |id| Request::new(JobRef { id });
+    svc.leave_out_target(job(ids[1])).await.unwrap_err();
+    svc.pause_job(job(ids[1])).await.unwrap();
+    // Left out before the other one is done, and then taken in again.
+    let left = svc.leave_out_target(job(ids[1])).await.unwrap();
+    assert!(left.into_inner().waits);
+    // Nobody is left who would have a copy.
+    svc.pause_job(job(ids[0])).await.unwrap();
+    svc.leave_out_target(job(ids[0])).await.unwrap_err();
+    let b = svc.resume_job(job(ids[1])).await.unwrap().into_inner().id;
+    svc.cancel_job(job(first)).await.unwrap();
+    let b = ended(&svc, b).await;
+    assert_eq!((b.verified, stands(&b)), (20, (true, false)), "{b:?}");
+    assert!(complete(&reel));
+    let a = svc.resume_job(job(ids[0])).await.unwrap().into_inner().id;
+    assert_eq!(ended(&svc, a).await.moved, 20);
+    assert!(!reel.exists());
+    assert!(dests.iter().all(|d| complete(&d.join("reel"))));
+}
+
+/// A file that waits for a decision at one target keeps all originals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_waits_for_a_decision() {
+    let tmp = temp();
+    let reel = reel(tmp.path());
+    let dests = [tmp.path().join("a"), tmp.path().join("b")];
+    std::fs::create_dir_all(dests[1].join("reel")).unwrap();
+    std::fs::write(dests[1].join("reel/f_004.dpx"), b"mine").unwrap();
+    let svc = AgentService::new(tmp.path().join("state"));
+    let r = SubmitJobRequest {
+        on_conflict: ConflictPolicy::Ask as i32,
+        ..moving(&dests, &reel)
+    };
+    let ids = submit(&svc, r).await;
+    assert!(stands(&ended(&svc, ids[0]).await).0);
+    assert_eq!(ended(&svc, ids[1]).await.conflicts, ["f_004.dpx"]);
+    assert!(complete(&reel));
+    let decide = ResolveConflictsRequest {
+        job: ids[1],
+        decision: ConflictPolicy::Overwrite as i32,
+        paths: Vec::new(),
+    };
+    let id = svc.resolve_conflicts(Request::new(decide)).await.unwrap();
+    assert_eq!(ended(&svc, id.into_inner().id).await.moved, 20);
+    assert!(!reel.exists() && complete(&dests[1].join("reel")));
+}
+
+/// If it is not known any more which targets there are, nothing is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_without_its_list_of_targets_is_not_continued() {
+    let tmp = temp();
+    let reel = reel(tmp.path());
+    std::fs::write(tmp.path().join("b"), b"in the way").unwrap();
+    let dests = [tmp.path().join("a"), tmp.path().join("b")];
+    let state = tmp.path().join("state");
+    let svc = AgentService::new(&state);
+    let ids = submit(&svc, moving(&dests, &reel)).await;
+    for id in &ids {
+        ended(&svc, *id).await;
+    }
+    stop(svc).await;
+    std::fs::remove_file(&dests[1]).unwrap();
+    let lists = std::fs::read_dir(state.join("jobs")).unwrap();
+    let lists = lists.map(|e| e.unwrap().path());
+    let lists: Vec<_> = lists.filter(|p| text(p).ends_with(".move.json")).collect();
+    assert_eq!(lists.len(), 1);
+    std::fs::remove_file(&lists[0]).unwrap();
+    let svc = AgentService::new(&state);
+    for id in [1, 2] {
+        let e = svc.resume_job(Request::new(JobRef { id })).await;
+        assert_eq!(e.unwrap_err().code(), Code::FailedPrecondition);
+    }
+    assert!(complete(&reel));
+}

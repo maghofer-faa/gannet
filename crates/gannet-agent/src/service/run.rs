@@ -145,7 +145,14 @@ impl Copying {
         // A target that can't be opened fails by itself.
         let mut open = Vec::with_capacity(jobs.len());
         for (i, job) in jobs.iter().enumerate() {
+            // Two ways to one folder, such as a path and a share.
+            let twin = |(_, other, _): &(usize, &Arc<Job>, Opened)| {
+                same_file::is_same_file(&job.folder, &other.folder).unwrap_or(false)
+            };
             match self.open(job) {
+                Ok(_) if open.iter().any(twin) => {
+                    fail(i, "it is the same folder as another target".into());
+                }
                 Ok(target) => open.push((i, job, target)),
                 Err(why) => fail(i, why),
             }
@@ -213,7 +220,11 @@ impl Copying {
                         on_ended: several.then(|| {
                             let (i, job, tx) = (*i, Arc::clone(job), tx.clone());
                             OnEnded(Arc::new(move |r| {
-                                let _ = tx.send((i, outcome_of(&job, r)));
+                                // What was moved waits for the engine to
+                                // let go of the originals.
+                                if !(job.request.r#move && r.is_ok()) {
+                                    let _ = tx.send((i, outcome_of(&job, r)));
+                                }
                             }))
                         }),
                         ..self.options(job, on_network(job))
@@ -226,9 +237,8 @@ impl Copying {
                 root: self.root.clone(),
                 sub_path: (!self.sub.is_empty()).then(|| self.sub.clone()),
             };
-            let ended = receive_all(&remote, targets, &cfg);
-            match ended {
-                _ if several && ended.is_ok() => {}
+            // (One that is settled already stays so.)
+            match receive_all(&remote, targets, &cfg) {
                 Ok(ended) => {
                     for ((i, job, _), r) in open.iter().zip(ended) {
                         settle(*i, outcome_of(job, &r));
@@ -309,19 +319,35 @@ impl Copying {
             Outcome::Cancelled if job.pausing.load(Ordering::Relaxed) => Outcome::Paused,
             o => o,
         };
-        // A move: the originals go once their copies are verified.
+        // A move: the originals go once their copies are verified, at every
+        // target.
         if let (Outcome::Done(report), Some(source), true) =
             (&outcome, &job.served, job.request.r#move)
         {
-            let moved = if report.failed.is_empty() && report.flagged.is_empty() {
-                crate::moving::delete_originals(source, dest, &files.journal, &report.empty_dirs)
+            let clean = report.failed.is_empty() && report.flagged.is_empty();
+            let several = !job.request.group.is_empty();
+            let moved = if several && !(clean && report.conflicts.is_empty()) {
+                job.note(
+                    "warn",
+                    "This target does not have all files, so the originals stay",
+                );
+                None
+            } else if clean {
+                let moved = inner.move_ends(job, source, report);
+                if moved.is_none() {
+                    job.note(
+                        "info",
+                        "The originals stay until all targets have their copies",
+                    );
+                }
+                moved
             } else {
-                crate::moving::Moved::kept_all(
+                Some(crate::moving::Moved::kept_all(
                     source,
                     "some files failed or changed during the copy; nothing was deleted",
-                )
+                ))
             };
-            *lock(&job.moved) = Some(moved);
+            *lock(&job.moved) = moved;
         }
         let elapsed = job.elapsed_ms();
         job.note_end(&outcome, elapsed);
