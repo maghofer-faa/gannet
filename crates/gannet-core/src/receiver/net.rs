@@ -27,6 +27,7 @@ use std::time::{Duration, Instant};
 use crate::conflict::{self, Compare, ConflictPolicy};
 use crate::destfs::DestFs;
 use crate::filter::Filter;
+use crate::frames::{GapFinder, MissingFrames};
 use crate::hash::{Digest, Hasher};
 use crate::issues::Issues;
 use crate::journal::Journal;
@@ -216,6 +217,9 @@ impl Progress {
 /// Receiver settings.
 #[derive(Debug, Clone)]
 pub struct ReceiveConfig {
+    /// The sender is this program's own and offers all of the source, though
+    /// as a drop: this side can tell by itself what is missing there.
+    pub whole_drop: bool,
     /// Live progress and cancellation; a private one is used if `None`.
     pub progress: Option<Arc<Progress>>,
     /// Parallel TCP streams. 0 = pick automatically while the job runs
@@ -313,6 +317,7 @@ impl ReceiveConfig {
 impl Default for ReceiveConfig {
     fn default() -> Self {
         Self {
+            whole_drop: false,
             progress: None,
             streams: 0,
             max_streams: 16,
@@ -370,6 +375,9 @@ pub struct ReceiveReport {
     /// Those entries by name, and what the scan warns about; empty from a
     /// sender that is too old to name them.
     pub issues: Issues,
+    /// Frames that sequences lack at the source, whatever this copy leaves
+    /// out. Empty for a drop of a sender too old to tell.
+    pub missing_frames: MissingFrames,
     /// Folders with nothing in them at the source that are at the
     /// destination now, made by this run or there before.
     pub empty_dirs: Vec<String>,
@@ -466,6 +474,8 @@ enum Event {
         left_out: u64,
         warnings: u64,
     },
+    /// The frames that the sequences of a drop lack.
+    MissingFrames(MissingFrames),
     /// The manifest is complete; its stream can now fetch files too.
     ManifestEnd { conn: Box<Conn>, skipped: u64 },
     /// The manifest stream failed; files already listed are still fetched.
@@ -685,6 +695,10 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
     };
     // Older senders cannot continue a file part way.
     let can_resume = first.version >= 5;
+    // The sender of a drop says what is missing: this side can't tell that
+    // from what the drop leaves out.
+    let mut gaps = (cfg.whole_drop || proto::drop_token(&remote.root).is_none())
+        .then(|| GapFinder::new(cfg.filter.frames, cfg.filter.several));
     let empty_dirs_untold = first.version < proto::EMPTY_DIRS_VERSION;
     if cfg.metadata.any() && first.version < 4 {
         return Err(Error::Network(
@@ -976,11 +990,15 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                     for e in &mut entries {
                         cfg.metadata.strip(&mut e.meta);
                     }
-                    if !cfg.filter.is_empty() {
-                        let before = entries.len();
-                        entries.retain(|e| cfg.filter.keeps(e));
-                        report.filtered += (before - entries.len()) as u64;
-                    }
+                    let before = entries.len();
+                    entries.retain(|e| {
+                        let keep = cfg.filter.is_empty() || cfg.filter.keeps(e);
+                        if let Some(gaps) = &mut gaps {
+                            gaps.add(&e.rel_path, keep);
+                        }
+                        keep
+                    });
+                    report.filtered += (before - entries.len()) as u64;
                     let (work, mut skipped, clashes) = planner.batch(journal, &entries)?;
                     Progress::add(&progress.files_failed, clashes.len() as u64);
                     report.failed.extend(clashes);
@@ -1069,7 +1087,11 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                     report.issues =
                         Issues::told(named, left_out, warnings, |path| cfg.filter.wants(path));
                 }
+                Event::MissingFrames(told) => report.missing_frames = told,
                 Event::ManifestEnd { mut conn, skipped } => {
+                    if let Some(gaps) = gaps.take() {
+                        report.missing_frames = gaps.finish();
+                    }
                     report.sender_skipped = if conn.version >= proto::ISSUES_VERSION {
                         report.issues.left_out_total
                     } else {
@@ -1180,6 +1202,14 @@ fn read_manifest(mut conn: Conn, tx: &mpsc::Sender<Event>) {
                     left_out,
                     warnings,
                 });
+            }
+            Ok(Msg::MissingFrames {
+                named,
+                sequences,
+                frames,
+            }) => {
+                let told = MissingFrames::told(named, sequences, frames);
+                let _ = tx.send(Event::MissingFrames(told));
             }
             Ok(Msg::Error { msg, .. }) => {
                 let _ = tx.send(Event::ManifestFailed(format!("sender: {msg}").into()));

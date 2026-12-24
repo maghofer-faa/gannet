@@ -11,6 +11,7 @@ pub mod conflict;
 pub mod destfs;
 pub mod error;
 pub mod filter;
+pub mod frames;
 pub mod hash;
 pub mod issues;
 pub mod journal;
@@ -21,6 +22,7 @@ pub mod receiver;
 pub mod scan;
 pub mod sender;
 pub mod sources;
+pub mod text;
 
 #[cfg(test)]
 mod sim;

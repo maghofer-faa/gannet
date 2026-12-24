@@ -213,6 +213,12 @@ message PreviewPage {
   // upper and lower case.
   repeated FailedFile name_warnings = 16;
   uint64 name_warnings_total = 17;
+  // Frames that image sequences lack at the source, of those that would be
+  // copied: the first sequences with what is missing, how many sequences,
+  // and how many frames. Set once the listing is complete.
+  repeated FailedFile missing_frames = 18;
+  uint64 incomplete_sequences = 19;
+  uint64 missing_frames_total = 20;
 }
 
 message TreeFolderPage {
@@ -901,6 +907,12 @@ message JobStatus {
   // upper and lower case. The first ones, and how many in all.
   repeated FailedFile name_warnings = 41;
   uint64 name_warnings_total = 42;
+  // Frames that image sequences lack at the source (not those a filter left
+  // out): the first sequences with what is missing, how many sequences, and
+  // how many frames.
+  repeated FailedFile missing_frames = 43;
+  uint64 incomplete_sequences = 44;
+  uint64 missing_frames_total = 45;
 }
 
 // Only if `changed`, `missing`, `unreadable` and `not_checked` are all 0

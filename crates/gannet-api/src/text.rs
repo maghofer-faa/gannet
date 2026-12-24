@@ -1,5 +1,7 @@
 //! Sizes, counts and times as gannet writes them everywhere.
 
+pub use gannet_core::text::thousands;
+
 /// Decimal units, one decimal: `999 B`, `12.5 MB`.
 pub fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
@@ -14,19 +16,6 @@ pub fn human_bytes(n: u64) -> String {
     } else {
         format!("{v:.1} {}", UNITS[u])
     }
-}
-
-/// `18,240`.
-pub fn thousands(n: u64) -> String {
-    let digits = n.to_string();
-    let mut out = String::new();
-    for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
 }
 
 /// `12.3 s`, `4 min 05 s`, `1 h 02 min`.

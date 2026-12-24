@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 
-use crate::picker::frames::sequences;
+use crate::picker::frames::{frames_text, sequences};
 
 /// One row in From.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,7 +49,7 @@ pub fn source_rows(sources: &[String]) -> Vec<SourceRow> {
             rows.insert(
                 *first,
                 SourceRow {
-                    frames: Some(frames.text()),
+                    frames: Some(frames_text(&frames)),
                     paths: Rc::new(frames.members.iter().map(|m| sources[*m].clone()).collect()),
                     parent: parent.to_owned(),
                     name: frames.label,

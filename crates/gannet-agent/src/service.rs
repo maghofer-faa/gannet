@@ -720,8 +720,8 @@ impl Job {
         }
     }
 
-    /// Note what the source has but the copy left out, and names that may
-    /// not get along.
+    /// Note what the source has but the copy left out, names that may not get
+    /// along, and frames the source lacks.
     fn note_issues(&self, r: &ReceiveReport) {
         let i = &r.issues;
         for i in i.left_out.iter().take(20) {
@@ -742,6 +742,16 @@ impl Job {
                     "{} more names that differ only in upper and lower case",
                     thousands(more)
                 ),
+            );
+        }
+        for i in r.missing_frames.named.iter().take(20) {
+            self.note("warn", format!("{}: {}", i.path, i.reason));
+        }
+        let more = r.missing_frames.sequences.saturating_sub(20);
+        if more > 0 {
+            self.note(
+                "warn",
+                format!("{} more sequences lack frames", thousands(more)),
             );
         }
         if r.sender_skipped > 0 && i.left_out.is_empty() {
@@ -863,6 +873,9 @@ impl Job {
                 s.left_out = report::named(&r.issues.left_out);
                 s.name_warnings = report::named(&r.issues.warnings);
                 s.name_warnings_total = r.issues.warnings_total;
+                s.missing_frames = report::named(&r.missing_frames.named);
+                s.incomplete_sequences = r.missing_frames.sequences;
+                s.missing_frames_total = r.missing_frames.frames;
                 s.filtered = r.filtered;
                 s.identical = r.identical;
                 s.conflict_files = r
@@ -936,6 +949,9 @@ impl Job {
             left_out: Vec::new(),
             name_warnings: Vec::new(),
             name_warnings_total: 0,
+            missing_frames: Vec::new(),
+            incomplete_sequences: 0,
+            missing_frames_total: 0,
             filtered: 0,
             filter: self.filter.clone(),
             on_conflict: self.on_conflict.name(),
@@ -995,6 +1011,9 @@ impl Job {
                 r.left_out = d.issues.left_out.iter().map(Into::into).collect();
                 r.name_warnings = d.issues.warnings.iter().map(Into::into).collect();
                 r.name_warnings_total = d.issues.warnings_total;
+                r.missing_frames = d.missing_frames.named.iter().map(Into::into).collect();
+                r.incomplete_sequences = d.missing_frames.sequences;
+                r.missing_frames_total = d.missing_frames.frames;
                 r.filtered = d.filtered;
                 r.identical = d.identical;
                 r.conflicts = d.conflicts.clone();
@@ -3799,6 +3818,7 @@ fn run_job(
         };
         let network_dest = gannet_core::sender::is_network_path(dest);
         let cfg = ReceiveConfig {
+            whole_drop: job.served.is_some(),
             progress: Some(Arc::clone(&job.progress)),
             streams,
             filter,
