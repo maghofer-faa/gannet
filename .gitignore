@@ -2,3 +2,5 @@
 *.db
 *.db-wal
 *.db-shm
+# Folders of tests that could not clean up
+.tmp*/

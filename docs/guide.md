@@ -41,6 +41,33 @@ since) is deleted, then the folders that left empty and the empty ones that
 are at the destination too. Originals the job did
 not copy, such as files skipped because they were already there, stay.
 
+### Several targets
+
+Give `--dest` more than once to copy to several targets at the same time:
+`gannet copy D:\scans\reel1 --dest E:\archive --dest F:\archive`. The files are
+read only once, also from another PC. Each target gets what a copy to it alone
+would get: its own verification, log, report and, if asked for, checksum list, and
+it is resumed by the same rules.
+
+- Every target is a job with its own ID. `gannet pause <id>` or `gannet cancel
+  <id>` stops only that one. `gannet resume <id>` continues it alone, which reads
+  the source again; `gannet resume <id> <id>` continues several together.
+- The slowest target sets the pace. One that is full, unplugged or takes nothing
+  for 30 seconds while the others wait leaves the copy, and the others go on. The
+  agent tries it again by itself (not with `--no-auto-resume`): a full one once
+  there is room for the rest, one that went away once its folder is back, for
+  about an hour.
+- A file that can't be written at one target fails only there, and files that
+  exist already are looked at, and decided, for each target.
+- On one PC, the copy starts when the disks of all its targets are free. Copies
+  behind it wait for it on those disks.
+- The same folder twice, or a target inside a folder that is copied, is refused.
+  Two folders on the same disk are possible, but the disk then writes everything
+  twice.
+- `--move` works with one target only.
+
+### Empty folders
+
 Empty folders are copied as well, so a prepared folder structure arrives
 complete; the log and the report say how many. With filters, an empty folder is
 left out if it is unticked, if a pattern covers it (`--exclude 'proxy/**'`), or if

@@ -7,7 +7,7 @@ package gannet.v1;
 service Agent {
   // Start a copy job. A job with the same source and destination resumes
   // from its journal.
-  rpc SubmitJob(SubmitJobRequest) returns (JobRef);
+  rpc SubmitJob(SubmitJobRequest) returns (StartedJobs);
   // Progress snapshots (at most about 10 per second) until the job ends; the
   // final state is always sent. A slow reader misses intermediate snapshots
   // and never slows the job. Closing the stream does not affect the job.
@@ -24,6 +24,9 @@ service Agent {
   // with failures), fetching only what is not verified yet. The old entry
   // leaves the list. Returns the new job.
   rpc ResumeJob(JobRef) returns (JobRef);
+  // The same with several targets of one copy, together: what more than one
+  // of them lacks is read once.
+  rpc ResumeJobs(JobRefs) returns (JobRefs);
   // A job's files and their state, from its journal (a page at a time).
   rpc ListJobFiles(JobFilesRequest) returns (JobFiles);
   // Where SaveChecksums would write a job's checksum list.
@@ -778,6 +781,34 @@ message SubmitJobRequest {
   // copies only from that PC; `from` still tells copies apart. Empty: `from`
   // is used as it is.
   string device = 20;
+  // Further targets: the same files are copied to each of them at once and
+  // read only once. Every target is a job of its own, with its own journal,
+  // log and report, and can be paused, cancelled and resumed by itself.
+  repeated MoreTarget more_targets = 21;
+  // Set by the agent: the same for all jobs of one copy to several targets,
+  // and which of them this one is (from 0, as they were given).
+  string group = 22;
+  uint32 place = 24;
+  // As in MoreTarget, for `dest`.
+  uint64 wait_for_free = 23;
+}
+
+message MoreTarget {
+  // As `dest`. No two targets may be the same folder, and none may be in the
+  // source.
+  string dest = 1;
+  // If fewer bytes than these are free there, the job does not start with
+  // the others: it fails for lack of room, and with auto_resume it starts
+  // once there is enough.
+  uint64 wait_for_free = 2;
+}
+
+message StartedJobs {
+  // The job for `dest`.
+  uint64 id = 1;
+  // Those for `more_targets`, in their order. None from an agent that is too
+  // old for them: it copies to `dest` only.
+  repeated uint64 more = 2;
 }
 
 enum ConflictPolicy {
@@ -843,6 +874,10 @@ message JobRef {
   uint64 id = 1;
 }
 
+message JobRefs {
+  repeated uint64 ids = 1;
+}
+
 enum JobState {
   JOB_STATE_UNSPECIFIED = 0;
   JOB_STATE_RUNNING = 1;
@@ -869,7 +904,8 @@ message JobStatus {
   string from = 3;
   string source = 4;
   string dest = 5;
-  // The other PC went away: the agent tries again in this many
+  // The other PC went away, or a target of several did or is full: the agent
+  // tries again in this many
   // milliseconds (0: not waiting), for the `retries`th time. A failed copy
   // that is not waiting but has `retries` was given up after so many.
   uint64 retry_in_ms = 34;

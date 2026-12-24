@@ -101,6 +101,19 @@ impl std::fmt::Debug for OnFinished {
     }
 }
 
+/// Called once with how the job ended for one target, on a thread of the
+/// job, while the others may go on.
+#[derive(Clone)]
+pub struct OnEnded(pub Arc<TellEnd>);
+
+type TellEnd = dyn Fn(&Result<ReceiveReport>) + Send + Sync;
+
+impl std::fmt::Debug for OnEnded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnEnded")
+    }
+}
+
 /// How far one file is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Amount {
@@ -527,6 +540,8 @@ pub struct TargetOptions {
     pub checkpoint_every: Option<u64>,
     /// Told of each file once it is in place.
     pub on_finished: Option<OnFinished>,
+    /// Told how it ended for this target as soon as it did.
+    pub on_ended: Option<OnEnded>,
 }
 
 impl TargetOptions {
@@ -558,6 +573,7 @@ pub fn receive<J: Journal + Send, F: DestFs + Send, P: PartialSink>(
         decisions: cfg.decisions.clone(),
         checkpoint_every: None,
         on_finished: cfg.on_finished.clone(),
+        on_ended: None,
     };
     let target = Target {
         journal,
@@ -677,7 +693,7 @@ pub fn receive_all<J: Journal + Send, F: DestFs + Send, P: PartialSink>(
                     options,
                     ..
                 } = t;
-                Keeper {
+                let ended = Keeper {
                     index,
                     target,
                     journal,
@@ -688,7 +704,11 @@ pub fn receive_all<J: Journal + Send, F: DestFs + Send, P: PartialSink>(
                     can_resume,
                     tx,
                 }
-                .run(kept)
+                .run(kept);
+                if let Some(OnEnded(tell)) = &options.on_ended {
+                    tell(&ended);
+                }
+                ended
             }));
         }
         let ending = Arc::new(

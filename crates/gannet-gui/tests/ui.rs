@@ -8,9 +8,9 @@ use gannet_api::tonic::{self, Request, Response, Status};
 use gannet_api::v1::agent_server::Agent;
 use gannet_api::v1::{
     AgentInfo, AgentSettings, CancelJobResponse, ConflictPolicy, Export, FailedFile,
-    GetAgentInfoRequest, GetSettingsRequest, JobRef, JobReport, JobState, JobStatus,
+    GetAgentInfoRequest, GetSettingsRequest, JobRef, JobRefs, JobReport, JobState, JobStatus,
     ListJobsRequest, ListJobsResponse, PeerDir, PeerDirEntry, PeerDirRequest, PeerExports, PeerRef,
-    ResolveConflictsRequest, SubmitJobRequest, UpdateSettingsResponse,
+    ResolveConflictsRequest, StartedJobs, SubmitJobRequest, UpdateSettingsResponse,
 };
 use gannet_api::{Endpoint, SettingField};
 use gannet_gui::agent_link::AgentLink;
@@ -362,9 +362,14 @@ impl Agent for FakeAgent {
         Ok(Response::new(tokio_stream::iter(updates)))
     }
 
-    async fn submit_job(&self, r: Request<SubmitJobRequest>) -> Result<Response<JobRef>, Status> {
-        self.submitted.lock().unwrap().push(r.into_inner());
-        Ok(Response::new(JobRef { id: 2 }))
+    async fn submit_job(
+        &self,
+        r: Request<SubmitJobRequest>,
+    ) -> Result<Response<StartedJobs>, Status> {
+        let r = r.into_inner();
+        let more = (3..).take(r.more_targets.len()).collect();
+        self.submitted.lock().unwrap().push(r);
+        Ok(Response::new(StartedJobs { id: 2, more }))
     }
 
     async fn watch_job(
@@ -413,6 +418,13 @@ impl Agent for FakeAgent {
     async fn resume_job(&self, r: Request<JobRef>) -> Result<Response<JobRef>, Status> {
         self.resumed.lock().unwrap().push(r.into_inner().id);
         Ok(Response::new(JobRef { id: 7 }))
+    }
+
+    async fn resume_jobs(&self, r: Request<JobRefs>) -> Result<Response<JobRefs>, Status> {
+        let ids = r.into_inner().ids;
+        self.resumed.lock().unwrap().extend(&ids);
+        let ids = ids.iter().map(|id| id + 100).collect();
+        Ok(Response::new(JobRefs { ids }))
     }
 
     async fn resolve_conflicts(

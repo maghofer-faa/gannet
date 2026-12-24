@@ -22,9 +22,11 @@ pub struct CopyArgs {
     /// it: `scans` or `scans/reel1`.
     #[arg(long, value_parser = copy::parse_src, requires = "from")]
     pub src: Option<String>,
-    /// Destination folder (created if missing).
-    #[arg(long)]
-    pub dest: PathBuf,
+    /// Destination folder (created if missing). Repeat it to copy to
+    /// several at once: the files are read once, and each target is a job
+    /// of its own that goes on if another one fails.
+    #[arg(long, required = true)]
+    pub dest: Vec<PathBuf>,
     /// Parallel TCP streams (default: picked automatically while copying).
     #[arg(long, value_parser = stream_count)]
     pub streams: Option<u32>,
@@ -129,6 +131,7 @@ impl CopyArgs {
                 "give files or folders to copy, or --from and --src for a copy from another PC",
             ));
         }
+        let mut dests = self.dest.iter().map(std::path::absolute);
         Ok(CopySpec {
             local_sources: self
                 .sources
@@ -139,7 +142,9 @@ impl CopyArgs {
             // A typed address is used as it is.
             device: String::new(),
             src: self.src.clone().unwrap_or_default(),
-            dest: std::path::absolute(&self.dest)?,
+            dest: dests.next().transpose()?.unwrap_or_default(),
+            more_dests: dests.collect::<std::io::Result<_>>()?,
+            wait_for_free: Vec::new(),
             streams: self.streams,
             on_conflict: self.on_conflict,
             compare_hash: self.compare_hash,

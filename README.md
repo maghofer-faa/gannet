@@ -69,6 +69,9 @@ options**.
 # Copy a folder on this PC, and read the copy back from disk to check it
 gannet copy D:\scans\reel1 --dest E:\archive --verify
 
+# Copy it to two drives at once, and read it only once
+gannet copy D:\scans\reel1 --dest E:\archive --dest F:\archive
+
 # See the PCs nearby, and send one of them a folder
 gannet nearby
 gannet send D:\scans\reel1 --to "Scanner room"
