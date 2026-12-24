@@ -328,7 +328,9 @@ pub fn mark(card: &Card, cx: &App) -> Icon {
     let (icon, color): (Icon, Hsla) = match card.row.status {
         RowStatus::Running if card.outbound.is_some() => (Asset::ArrowUp.into(), sem.outbound),
         RowStatus::Running if card.sent.is_some() => (Asset::ArrowUp.into(), sem.outbound),
-        RowStatus::Running if card.row.reading_back => (IconName::Play.into(), sem.done),
+        RowStatus::Running if card.row.reading_back || card.row.saving_list => {
+            (IconName::Play.into(), sem.done)
+        }
         RowStatus::Running => (IconName::Play.into(), cx.theme().primary),
         RowStatus::Cancelling => (IconName::Play.into(), dim),
         RowStatus::Done => (IconName::Check.into(), sem.done),
@@ -362,6 +364,9 @@ fn progress(card: &Card, on_accent: Option<Hsla>, cx: &App) -> AnyElement {
             .into_any_element()
     };
     let shown = match row.status {
+        RowStatus::Running if row.saving_list => {
+            bar(format!("Checksum list {percent}"), sem.reading_back)
+        }
         RowStatus::Running if row.reading_back => {
             bar(format!("Reading back {percent}"), sem.reading_back)
         }

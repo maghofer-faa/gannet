@@ -107,6 +107,7 @@ struct StoredReport {
     compared_by_hash: u64,
     moved: Option<u64>,
     not_moved: Vec<FileNote>,
+    checksum_list: Option<crate::checksums::ListNote>,
     check: Option<CheckNote>,
 }
 
@@ -293,6 +294,7 @@ fn status_from_report(r: StoredReport, path: &Path) -> JobStatus {
         compared_by_hash: r.compared_by_hash,
         moved: r.moved.unwrap_or(0),
         not_moved: notes(r.not_moved),
+        checksum_list: r.checksum_list.map(Into::into),
         started_unix: r.started_unix,
         check: r.check.map(Into::into),
         ..Default::default()

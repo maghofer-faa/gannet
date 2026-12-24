@@ -1170,6 +1170,13 @@ impl Render for JobDetail {
             .when(!job.error.is_empty(), |this| {
                 this.child(Alert::error("job-error", job.error.clone()).small())
             })
+            .when_some(crate::model::list_error(&job), |this, why| {
+                let text = format!(
+                    "The files are all right, but no checksum list was saved: {why}. Save \
+                     checksums\u{2026} can do it later."
+                );
+                this.child(Alert::warning("list-error", text).small())
+            })
             // What needs a decision or a look, first.
             .children(self.render_conflicts(&job, cx))
             .children(self.render_files("failed", "Failed", failed, cx))

@@ -136,6 +136,11 @@ pub fn option_help(key: &str) -> &'static str {
             "If this PC restarts or the agent stops during the copy, carry on by itself \
              afterwards."
         }
+        "checksums" => {
+            "Save a text file with the checksum of every file beside the files once they are all \
+             in place. A list that is there already is never replaced. Files that were already \
+             there are read for it, which can take long."
+        }
         _ => "",
     }
 }
@@ -186,6 +191,8 @@ pub struct FormValues {
     pub verify: bool,
     /// Don't continue by itself after an agent restart.
     pub no_auto_resume: bool,
+    /// Save a checksum list beside the files once they are all in place.
+    pub save_checksums: bool,
     /// A copy on this PC: `local_sources` instead of sender and export.
     pub local: bool,
     /// A copy on this PC: delete the originals once copied and verified.
@@ -218,6 +225,7 @@ pub struct Defaults {
     pub keep_attributes: bool,
     pub verify: bool,
     pub no_auto_resume: bool,
+    pub save_checksums: bool,
     /// Streams, as typed (empty: automatic).
     pub streams: String,
     /// Exclude patterns, as typed.
@@ -233,6 +241,7 @@ impl Default for Defaults {
             keep_attributes: false,
             verify: false,
             no_auto_resume: false,
+            save_checksums: false,
             streams: String::new(),
             exclude: String::new(),
         }
@@ -249,6 +258,7 @@ impl Defaults {
             keep_attributes: v.keep_attributes,
             verify: v.verify,
             no_auto_resume: v.no_auto_resume,
+            save_checksums: v.save_checksums,
             streams: v.get(Field::Streams).to_owned(),
             exclude: v.get(Field::Exclude).to_owned(),
         }
@@ -264,6 +274,7 @@ impl Defaults {
         v.keep_attributes = self.keep_attributes;
         v.verify = self.verify;
         v.no_auto_resume = self.no_auto_resume;
+        v.save_checksums = self.save_checksums;
         v.set(Field::Streams, self.streams.clone());
         v.set(Field::Exclude, self.exclude.clone());
     }
@@ -286,6 +297,7 @@ impl FormValues {
         self.keep_attributes = r.keep_attributes;
         self.verify = r.verify_read_back;
         self.no_auto_resume = r.auto_resume == Some(false);
+        self.save_checksums = r.save_checksums;
         self.move_sources = r.r#move;
         let streams = if r.streams == 0 {
             String::new()
@@ -702,6 +714,7 @@ impl FormValues {
                 keep_attributes: self.keep_attributes,
                 verify: self.verify,
                 no_auto_resume: self.no_auto_resume,
+                save_checksums: self.save_checksums,
                 move_sources: false,
                 filter,
                 source_picks: Vec::new(),
@@ -827,6 +840,7 @@ mod tests {
             keep_attributes: true,
             no_auto_resume: true,
             move_sources: true,
+            save_checksums: true,
             ..Default::default()
         };
         first.set(Field::Dest, dest);

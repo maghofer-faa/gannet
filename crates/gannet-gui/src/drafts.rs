@@ -47,6 +47,7 @@ struct Saved {
     keep_attributes: bool,
     verify: bool,
     no_auto_resume: bool,
+    save_checksums: bool,
     local: bool,
     local_sources: Vec<String>,
     move_sources: bool,
@@ -69,6 +70,7 @@ impl Saved {
             keep_attributes: v.keep_attributes,
             verify: v.verify,
             no_auto_resume: v.no_auto_resume,
+            save_checksums: v.save_checksums,
             local: v.local,
             local_sources: v.local_sources.clone(),
             move_sources: v.move_sources,
@@ -96,6 +98,7 @@ impl Saved {
             keep_attributes: self.keep_attributes,
             verify: self.verify,
             no_auto_resume: self.no_auto_resume,
+            save_checksums: self.save_checksums,
             local: self.local,
             local_sources: self.local_sources.clone(),
             move_sources: self.move_sources,
@@ -306,6 +309,7 @@ pub fn row(d: &Draft) -> JobRow {
     };
     JobRow {
         reading_back: false,
+        saving_list: false,
         id: d.id,
         status: RowStatus::Draft,
         state: RowStatus::Draft.label(),

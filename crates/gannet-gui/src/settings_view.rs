@@ -632,6 +632,12 @@ fn render_defaults(cx: &Context<'_, SettingsPanel>) -> AnyElement {
                     "Auto-resume",
                     !d.no_auto_resume,
                     |d, on| d.no_auto_resume = !on,
+                ))
+                .child(check(
+                    "checksums",
+                    "Save checksums when done",
+                    d.save_checksums,
+                    |d, on| d.save_checksums = on,
                 )),
         )
         .child(

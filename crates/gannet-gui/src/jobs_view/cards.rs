@@ -153,6 +153,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
     let item = item_of(o);
     let row = JobRow {
         reading_back: false,
+        saving_list: false,
         id: outbound_id(o.id),
         status,
         state: word,
@@ -196,6 +197,7 @@ pub fn outbound_card(o: &Outbound, ended: bool) -> Card {
 pub fn offer_card(o: &crate::remote_view::OfferCard) -> Card {
     let row = JobRow {
         reading_back: false,
+        saving_list: false,
         id: OFFER_BASE | (o.id & (OFFER_BASE - 1)),
         status: RowStatus::NeedsDecision,
         state: "Wants to send",
@@ -265,6 +267,7 @@ pub fn sent_card(d: &SentDrop) -> Card {
     };
     let row = JobRow {
         reading_back: false,
+        saving_list: false,
         id,
         status,
         state: word,
@@ -1959,6 +1962,13 @@ impl JobsView {
                 !values.no_auto_resume,
                 true,
                 |d, on| d.no_auto_resume = !on,
+            ))
+            .child(check(
+                "checksums",
+                "Save checksums when done",
+                values.save_checksums,
+                true,
+                |d, on| d.save_checksums = on,
             ));
         v_flex()
             .child(kind)

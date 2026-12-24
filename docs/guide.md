@@ -85,6 +85,16 @@ everything the job did not copy (failed files, conflicts, files kept as they
 were). The command names what is left out and then ends with exit code 1. When the
 same copy has run several times, the latest run has the list.
 
+`gannet copy --save-checksums` saves this list by itself, once every file is in place
+and, with `--move`, before an original is deleted. If the target folder has a list with
+the same content already, that one stays and nothing is written; next to a different one,
+the new list gets the next free name (`reel1 (2).xxh128`). The progress says so while files
+that were already there are read for it. Files that failed are not in the list, and the
+job's log names what is left out. If the list can't be written, the copy still counts as
+done, with a warning. A copy that is paused or cancelled saves none; it does when it is
+resumed and ends. Neither does one with conflicts that wait for a decision, until they
+are resolved.
+
 `gannet check <list>` checks files against a checksum list. Besides gannet's own
 lists it takes those of `xxhsum` (XXH64, XXH3, XXH128), `md5sum`, `sha1sum` and
 `sha256sum`, in both styles these tools write (`<checksum>  <file>` and with `--tag`),
@@ -138,7 +148,9 @@ when it failed there.
 **Save checksums…**, in the menu of a finished transfer and in the lower part,
 saves the same list as `gannet checksums`. It says first where the list goes
 (**Change folder…** picks another place), and afterwards how many files are in it
-and which are not.
+and which are not. **Save checksums when done**, among the options of a new transfer to a
+folder on this PC or a share, does it without asking, as `gannet copy --save-checksums`
+does. It is off at first; Settings has it among what new transfers start with.
 
 **Check files…** does the same as `gannet check`: choose the list, look at the folder
 its files are looked for in (**Change folder…** picks another), and **Start**. The check

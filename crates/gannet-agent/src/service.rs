@@ -47,7 +47,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use crate::awake::{self, Awake};
 use crate::check::{self, CheckSpec, Checking, Manifest};
-use crate::checksums::{self, Copied, SaveError};
+use crate::checksums::{self, Copied, ListNote, SaveError};
 use crate::discovery::{self, Announcement, Discovery};
 use crate::drops::{Drops, OfferState, SentState};
 use crate::file_log::{FileLog, rate};
@@ -565,6 +565,8 @@ struct Job {
     pausing: std::sync::atomic::AtomicBool,
     /// A move, once its originals were dealt with.
     moved: Mutex<Option<crate::moving::Moved>>,
+    /// The checksum list it saves at its end.
+    list: Mutex<Option<ListNote>>,
     /// What happened to the job, oldest first.
     log: Mutex<Vec<crate::report::LogNote>>,
     /// What the log says about its files.
@@ -732,11 +734,14 @@ impl Job {
                     thousands(r.skipped),
                     thousands(r.failed.len() as u64)
                 );
-                if r.bytes > 0 && elapsed >= 1000 {
+                // Making the checksum list copies nothing.
+                let list = lock(&self.list).as_ref().map_or(0, |l| l.took_ms);
+                let copied_in = elapsed.saturating_sub(list);
+                if r.bytes > 0 && copied_in >= 1000 {
                     end += &format!(
                         " · {} at {}/s on average",
                         human_bytes(r.bytes),
-                        human_bytes(rate(r.bytes, elapsed))
+                        human_bytes(rate(r.bytes, copied_in))
                     );
                 }
                 self.note(
@@ -896,6 +901,7 @@ impl Job {
                 Some(check) => check.map(|c| c.current_files()).unwrap_or_default(),
             },
             check: self.check.as_ref().map(|c| c.note().into()),
+            checksum_list: lock(&self.list).clone().map(Into::into),
             ..Default::default()
         };
         match lock(&self.outcome).clone() {
@@ -1030,6 +1036,7 @@ impl Job {
             .collect(),
             moved: None,
             not_moved: Vec::new(),
+            checksum_list: lock(&self.list).clone(),
             conflict_files: Vec::new(),
             log: lock(&self.log).clone(),
             check: self.check.as_ref().map(Checking::note),
@@ -1865,6 +1872,7 @@ impl AgentService {
             queued: Mutex::new(None),
             pausing: Default::default(),
             moved: Mutex::new(None),
+            list: Mutex::new(None),
             log: Mutex::new(Vec::new()),
             file_log: Mutex::default(),
             report_path: Mutex::new(None),
@@ -1925,6 +1933,7 @@ impl AgentService {
             key = Some(local_key);
         }
         let run_job_ = Arc::clone(&job);
+        let list_filter = filter.clone();
         let run = move || {
             let job = run_job_;
             *lock(&job.started) = Instant::now();
@@ -1948,6 +1957,18 @@ impl AgentService {
             if let Some(source) = &job.served {
                 AgentService::unserve_local(&inner, source);
             }
+            // Before a move deletes anything. Whoever cancels or pauses now
+            // gets that: the next run finds all files in place, and saves the
+            // list then.
+            let outcome = match outcome {
+                Outcome::Done(r)
+                    if job.request.save_checksums
+                        && !save_list(&job, &r, &dest, &journal_path, list_filter) =>
+                {
+                    Outcome::Cancelled
+                }
+                o => o,
+            };
             let outcome = match outcome {
                 Outcome::Cancelled if job.pausing.load(Ordering::Relaxed) => Outcome::Paused,
                 o => o,
@@ -2105,6 +2126,7 @@ impl AgentService {
             queued: Mutex::new(None),
             pausing: Default::default(),
             moved: Mutex::new(None),
+            list: Mutex::new(None),
             log: Mutex::new(Vec::new()),
             file_log: Mutex::default(),
             report_path: Mutex::new(None),
@@ -2362,25 +2384,13 @@ impl AgentService {
             ));
         }
         let request = request.unwrap_or_default();
-        let not_copied = status
-            .failed
-            .into_iter()
-            .map(|f| (f.path, format!("failed: {}", f.reason)))
-            .chain(
-                status
-                    .flagged
-                    .into_iter()
-                    .map(|f| (f.path, format!("changed during the copy: {}", f.reason))),
-            )
-            .chain(status.conflicts.into_iter().map(|path| {
-                let why = "differs from the source and waits for a decision";
-                (path, why.to_owned())
-            }))
-            .chain(status.kept.into_iter().map(|path| {
-                let why = "was there before, differs from the source and was kept";
-                (path, why.to_owned())
-            }))
-            .collect();
+        let files = |v: Vec<FailedFile>| v.into_iter().map(|f| (f.path, f.reason));
+        let not_copied = checksums::not_copied(
+            files(status.failed),
+            files(status.flagged),
+            status.conflicts,
+            status.kept,
+        );
         Ok(Copied {
             dest: status.dest.into(),
             journal: self.inner.state_dir.join("jobs").join(format!("{key}.db")),
@@ -2390,11 +2400,132 @@ impl AgentService {
                 ..to_filter(request.filter.unwrap_or_default()).map_err(Status::internal)?
             },
             by_hash: request.compare_hash,
-            started: i64::try_from(status.started_unix)
-                .unwrap_or(i64::MAX)
-                .saturating_mul(1_000_000_000),
+            started: nanos(status.started_unix),
         })
     }
+}
+
+/// Seconds since the Unix epoch as the journal has times.
+fn nanos(unix_secs: u64) -> i64 {
+    i64::try_from(unix_secs)
+        .unwrap_or(i64::MAX)
+        .saturating_mul(1_000_000_000)
+}
+
+/// Save the checksum list of `job`, whose files are all in place in `dest`.
+/// Whatever keeps it from being saved is noted and does not count against
+/// the copy. Returns false if the job was cancelled or paused meanwhile.
+fn save_list(
+    job: &Job,
+    report: &ReceiveReport,
+    dest: &Path,
+    journal: &Path,
+    filter: Filter,
+) -> bool {
+    if nothing_delivered(report).is_some() {
+        return true;
+    }
+    if !report.conflicts.is_empty() {
+        job.note(
+            "info",
+            "The checksum list is saved once it is decided what happens to the files that differ",
+        );
+        return true;
+    }
+    let copied = Copied {
+        dest: dest.to_owned(),
+        journal: journal.to_owned(),
+        not_copied: checksums::not_copied(
+            report.failed.iter().cloned(),
+            report.flagged.iter().cloned(),
+            None,
+            report.kept.iter().cloned(),
+        ),
+        filter,
+        by_hash: job.request.compare_hash,
+        started: nanos(report::unix_secs(job.started_at)),
+    };
+    let began = Instant::now();
+    let mut told = false;
+    let mut tell = |p: checksums::Progress| {
+        if p.bytes_to_read > 0 && !told {
+            told = true;
+            job.note(
+                "info",
+                format!(
+                    "Reading files that were already there for the checksum list: {}",
+                    human_bytes(p.bytes_to_read)
+                ),
+            );
+        }
+        *lock(&job.list) = Some(ListNote {
+            saving: Some(p),
+            took_ms: u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX),
+            ..Default::default()
+        });
+        !job.progress.is_cancelled()
+    };
+    let note = match copied.save_beside(&mut tell) {
+        Err(SaveError::Stopped) => {
+            *lock(&job.list) = None;
+            return false;
+        }
+        // Such as a source with empty folders only.
+        Err(SaveError::Nothing(why)) if report.failed.is_empty() && report.flagged.is_empty() => {
+            job.note(
+                "info",
+                format!("No checksum list, as there is no file for it: {why}"),
+            );
+            None
+        }
+        Err(e) => {
+            let error = e.to_string();
+            job.note("warn", format!("No checksum list was saved: {error}"));
+            Some(ListNote {
+                error,
+                ..Default::default()
+            })
+        }
+        Ok((saved, was_there)) => {
+            let path = display_path(&saved.plan.path);
+            job.note(
+                "info",
+                if was_there {
+                    format!("The checksum list was there already and says the same: {path}")
+                } else {
+                    format!(
+                        "Checksum list saved: {path} ({} {})",
+                        thousands(saved.files),
+                        if saved.files == 1 { "file" } else { "files" }
+                    )
+                },
+            );
+            for (rel, why) in saved.left_out.iter().take(20) {
+                job.note("warn", format!("Not in the checksum list: {rel} {why}"));
+            }
+            let left_out = saved.left_out.len() as u64;
+            if left_out > 20 {
+                job.note(
+                    "warn",
+                    format!(
+                        "Not in the checksum list: {} more",
+                        thousands(left_out - 20)
+                    ),
+                );
+            }
+            Some(ListNote {
+                path,
+                files: saved.files,
+                files_read: saved.files_read,
+                left_out,
+                was_there,
+                ..Default::default()
+            })
+        }
+    };
+    let took_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
+    *lock(&job.list) = note.map(|n| ListNote { took_ms, ..n });
+    true
 }
 
 /// Read the checksum list at `path`.

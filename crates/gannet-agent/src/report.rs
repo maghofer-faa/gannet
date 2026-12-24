@@ -197,6 +197,9 @@ pub struct JobReport {
     /// A move: originals left in place, and why.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_moved: Vec<FileNote>,
+    /// The checksum list it saved at its end.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub checksum_list: Option<crate::checksums::ListNote>,
     /// A check of files: what came out.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<crate::check::CheckNote>,
@@ -283,6 +286,7 @@ mod tests {
             log: vec![],
             moved: None,
             not_moved: vec![],
+            checksum_list: None,
             check: None,
         };
         write(&path, &r).unwrap();

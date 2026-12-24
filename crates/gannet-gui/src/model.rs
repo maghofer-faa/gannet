@@ -178,7 +178,7 @@ impl Snapshot {
                 .or_default()
                 .sample(job.elapsed_ms, bytes_moved(&job));
             // The graph is of the copy, not of the read back after it.
-            if read_back_share(&job).is_none() {
+            if list_share(&job).or(read_back_share(&job)).is_none() {
                 self.graphs.entry(id).or_default().sample(&job);
             }
         } else {
@@ -439,6 +439,9 @@ pub struct JobRow {
     pub percent: f32,
     /// All of it arrived, and the files are read back: `percent` is of that.
     pub reading_back: bool,
+    /// All files are in place, and their checksum list is made: `percent` is
+    /// of that.
+    pub saving_list: bool,
     /// Whether a bar tells anything: not for a job that ended before it
     /// knew what to copy.
     pub show_bar: bool,
@@ -466,7 +469,8 @@ impl JobRow {
     pub fn with_pace(job: &JobStatus, cancelling: bool, pace: Option<&Pace>) -> Self {
         let running = is_running(job);
         let read_back = read_back_share(job);
-        let percent = if let Some(share) = read_back {
+        let list = list_share(job);
+        let percent = if let Some(share) = list.or(read_back) {
             share * 100.0
         } else if job.bytes_total > 0 {
             (job.bytes_done as f64 / job.bytes_total as f64 * 100.0) as f32
@@ -535,6 +539,15 @@ impl JobRow {
                 }
                 text
             }
+            RowStatus::Running if list.is_some() => match list_bytes(job) {
+                Some((read, all)) => format!(
+                    "Reading for the checksum list {pct} · {} / {} · {}",
+                    human_bytes(read),
+                    human_bytes(all),
+                    left()
+                ),
+                None => format!("Saving the checksum list {pct}"),
+            },
             RowStatus::Running if read_back.is_some() => format!(
                 "Reading back {pct} · {} / {} · {}",
                 human_bytes(job.bytes_read_back),
@@ -605,17 +618,24 @@ impl JobRow {
                 }
             }
             RowStatus::Done => format!(
-                "{} · {} · Verified",
+                "{} · {} · Verified{}",
                 count(job.files_total, "file", "files"),
-                human_bytes(job.bytes_total)
+                human_bytes(job.bytes_total),
+                match list_error(job) {
+                    Some(_) => " · no checksum list saved",
+                    None => "",
+                }
             ),
             RowStatus::Failed => "Failed".to_owned(),
         };
         let speed = match status {
             RowStatus::Running | RowStatus::Cancelling => {
-                if pace.is_some_and(Pace::stalled) {
+                if list.is_some() && list_bytes(job).is_none() {
+                    // It only looks the files up.
+                    String::new()
+                } else if pace.is_some_and(Pace::stalled) {
                     "0 B/s".to_owned()
-                } else if read_back.is_some() {
+                } else if list.or(read_back).is_some() {
                     // Not the average of the copy before it.
                     speed_now.map_or_else(String::new, |s| format!("{}/s", human_bytes(s)))
                 } else {
@@ -654,6 +674,7 @@ impl JobRow {
             bytes: short_data,
             percent: percent.clamp(0.0, 100.0),
             reading_back: read_back.is_some(),
+            saving_list: list.is_some(),
             speed,
             streams: if running {
                 job.streams.to_string()
@@ -974,8 +995,35 @@ pub fn read_back_share(job: &JobStatus) -> Option<f32> {
         .then(|| (job.bytes_read_back as f64 / job.bytes_to_read_back as f64) as f32)
 }
 
-/// The bytes that tell how fast `job` is now: copied, or read back.
+/// How far the checksum list is, 0 to 1, that a job makes once its files are
+/// in place; `None` while it makes none.
+pub fn list_share(job: &JobStatus) -> Option<f32> {
+    let list = job.checksum_list.as_ref()?;
+    (is_running(job) && list.saving).then(|| {
+        let (done, all) = list_bytes(job).unwrap_or((list.files_done, list.files_total));
+        (done as f64 / all.max(1) as f64).min(1.0) as f32
+    })
+}
+
+/// Bytes read, of all to be read, for the checksum list that is being made:
+/// of files that were there before the copy.
+pub fn list_bytes(job: &JobStatus) -> Option<(u64, u64)> {
+    let list = job.checksum_list.as_ref()?;
+    (list.saving && list.bytes_to_read > 0).then_some((list.bytes_read, list.bytes_to_read))
+}
+
+/// Why the job saved no checksum list, though it was to.
+pub fn list_error(job: &JobStatus) -> Option<&str> {
+    let list = job.checksum_list.as_ref()?;
+    (!list.error.is_empty()).then_some(list.error.as_str())
+}
+
+/// The bytes that tell how fast `job` is now: copied, or read back, or read
+/// for its checksum list.
 fn bytes_moved(job: &JobStatus) -> u64 {
+    if list_share(job).is_some() {
+        return list_bytes(job).map_or(0, |(read, _)| read);
+    }
     match read_back_share(job) {
         Some(_) => job.bytes_read_back,
         None => job.bytes_done,
@@ -1000,6 +1048,11 @@ pub fn file_share(f: &gannet_api::v1::JobFile) -> Option<(f32, bool)> {
 pub fn time_left_with(job: &JobStatus, speed: Option<u64>) -> Option<u64> {
     if !is_running(job) || job.bytes_total == 0 {
         return None;
+    }
+    if list_share(job).is_some() {
+        let (read, all) = list_bytes(job)?;
+        let left = all.saturating_sub(read);
+        return speed.filter(|s| *s > 0).map(|s| left.div_ceil(s));
     }
     if read_back_share(job).is_some() {
         let left = job.bytes_to_read_back.saturating_sub(job.bytes_read_back);
@@ -1098,7 +1151,9 @@ pub fn took(job: &JobStatus) -> Option<String> {
 /// progress line, so bytes that were already complete (resume, skipped
 /// files) do not inflate it.
 pub fn rate(job: &JobStatus) -> u64 {
-    let secs = (job.elapsed_ms as f64 / 1000.0).max(0.001);
+    // Making the checksum list copies nothing.
+    let list = job.checksum_list.as_ref().map_or(0, |l| l.took_ms);
+    let secs = (job.elapsed_ms.saturating_sub(list) as f64 / 1000.0).max(0.001);
     (job.bytes_done.saturating_sub(job.bytes_skipped) as f64 / secs) as u64
 }
 
@@ -1212,6 +1267,7 @@ pub fn option_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
             },
         ),
         ("Auto-resume", yes(r.auto_resume != Some(false))),
+        ("Save checksums when done", yes(r.save_checksums)),
     ]
 }
 
@@ -1410,6 +1466,17 @@ pub fn detail_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
     }
     if is_move(job) && job.state == JobState::Done as i32 {
         facts.push(("Originals deleted", job.moved.to_string()));
+    }
+    if let Some(list) = job.checksum_list.as_ref().filter(|l| !l.path.is_empty()) {
+        let files = if list.files == 1 { "file" } else { "files" };
+        let mut text = format!("{} · {} {files}", list.path, thousands(list.files));
+        if list.left_out > 0 {
+            text += &format!(", {} left out (see Log)", thousands(list.left_out));
+        }
+        if list.was_there {
+            text += " · was there already and says the same";
+        }
+        facts.push(("Checksum list", text));
     }
     facts.push(("Checked", verification(job)));
     facts
@@ -2199,6 +2266,67 @@ mod tests {
     }
 
     /// A finished move says how many originals went, and how many stayed.
+    #[test]
+    fn the_checksum_list_after_a_copy_has_its_own_progress() {
+        use gannet_api::v1::ChecksumList;
+        let with = |list| JobStatus {
+            state: JobState::Running as i32,
+            files_total: 4,
+            files_done: 4,
+            bytes_total: 1000,
+            bytes_done: 1000,
+            checksum_list: Some(list),
+            ..Default::default()
+        };
+        let looking = with(ChecksumList {
+            saving: true,
+            files_done: 1,
+            files_total: 4,
+            ..Default::default()
+        });
+        let row = JobRow::new(&looking, false);
+        assert!(row.saving_list && row.speed.is_empty(), "{row:?}");
+        assert_eq!(row.progress, "Saving the checksum list 25%");
+        let reading = with(ChecksumList {
+            saving: true,
+            files_done: 4,
+            files_total: 4,
+            bytes_read: 300,
+            bytes_to_read: 400,
+            ..Default::default()
+        });
+        assert_eq!(JobRow::new(&reading, false).percent, 75.0);
+        assert_eq!(time_left_with(&reading, Some(50)), Some(2));
+        // Without a list the copy is as good as with one.
+        let failed = JobStatus {
+            state: JobState::Done as i32,
+            ..with(ChecksumList {
+                error: "disk full".into(),
+                ..Default::default()
+            })
+        };
+        let row = JobRow::new(&failed, false);
+        assert_eq!((row.status, row.saving_list), (RowStatus::Done, false));
+        assert!(row.progress.ends_with("Verified · no checksum list saved"));
+        let saved = JobStatus {
+            state: JobState::Done as i32,
+            ..with(ChecksumList {
+                path: "/in/a.xxh128".into(),
+                files: 3,
+                left_out: 1,
+                took_ms: 9_000,
+                ..Default::default()
+            })
+        };
+        let long = JobStatus {
+            elapsed_ms: 10_000,
+            ..saved.clone()
+        };
+        assert_eq!(rate(&long), 1000, "of the copy alone");
+        let fact = "/in/a.xxh128 · 3 files, 1 left out (see Log)";
+        assert!(detail_facts(&saved).contains(&("Checksum list", fact.into())));
+    }
+
     #[test]
     fn a_move_row_counts_what_was_moved() {
         let moved = JobStatus {
