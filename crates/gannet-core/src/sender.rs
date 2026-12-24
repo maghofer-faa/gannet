@@ -39,6 +39,7 @@ pub use gannet_sys::direct::is_network_path;
 
 use crate::auth::{self, Fingerprint, LocalKey};
 use crate::filter::Filter;
+use crate::frames::GapFinder;
 use crate::hash::{Digest, Hasher};
 use crate::issues::Issues;
 use crate::manifest::{FileId, ManifestEntry, UnixNanos};
@@ -1099,9 +1100,19 @@ impl Sender {
             Source::One(target) => folder_of(job.sub.as_deref(), target),
             Source::Several(_) => None,
         };
+        // Only this side knows what a drop leaves out.
+        let mut gaps = (version >= proto::FRAMES_VERSION && proto::drop_token(&job.root).is_some())
+            .then(|| GapFinder::new(job.filter.frames, matches!(target, Source::Several(_))));
         let mut next_id: FileId = 0;
         let scanned = target.scan(|found| {
-            if failed.is_some() || left_out(&job.filter, folder, &found) {
+            if failed.is_some() {
+                return;
+            }
+            let out = left_out(&job.filter, folder, &found);
+            if let (Some(gaps), Found::File(e)) = (&mut gaps, &found) {
+                gaps.add(&e.rel_path, !out);
+            }
+            if out {
                 return;
             }
             if !self.cfg.scan_delay.is_zero() {
@@ -1155,6 +1166,16 @@ impl Sender {
         }
         untold += send_empty_dirs(conn, &mut empty_dirs, version)?;
         let skipped = send_issues(conn, &issues, &job.filter, folder, version)?;
+        if let Some(found) = gaps.map(GapFinder::finish).filter(|f| f.sequences > 0) {
+            write_msg(
+                conn,
+                &Msg::MissingFrames {
+                    named: found.named,
+                    sequences: found.sequences,
+                    frames: found.frames,
+                },
+            )?;
+        }
         write_msg(
             conn,
             &Msg::ManifestBatch {
@@ -1958,7 +1979,9 @@ mod tests {
             loop {
                 match self.recv() {
                     Got::Msg(Msg::EmptyDirs { paths }) => self.empty_dirs.extend(paths),
-                    Got::Msg(m @ Msg::Issues { .. }) => self.issues.push(m),
+                    Got::Msg(m @ (Msg::Issues { .. } | Msg::MissingFrames { .. })) => {
+                        self.issues.push(m)
+                    }
                     Got::Msg(Msg::ManifestBatch {
                         entries: e,
                         last,
@@ -2794,6 +2817,58 @@ mod tests {
                 assert_eq!(data, expected(i), "{}: {end:?}", e.path);
             }
         }
+    }
+
+    #[test]
+    fn a_drop_tells_the_frames_its_source_lacks_but_not_those_it_leaves_out() {
+        let f = fixture_cfg(|cfg| cfg.key = Some(Arc::new(LocalKey::generate())));
+        let reel = f.root.join("shot");
+        fs::create_dir_all(&reel).unwrap();
+        for n in (1..=40).filter(|n| *n != 12 && *n != 33) {
+            fs::write(reel.join(format!("r_{n:04}.dpx")), b"x").unwrap();
+        }
+        let me = LocalKey::generate();
+        let offer = |name: &str, filter: Filter| {
+            (
+                name.to_owned(),
+                DropExport {
+                    source: reel.clone().into(),
+                    filter,
+                    peer: *me.fingerprint(),
+                    until: std::time::SystemTime::now() + Duration::from_secs(60),
+                },
+            )
+        };
+        let without = Filter {
+            exclude: vec![crate::filter::Glob::new("r_002?.dpx").unwrap()],
+            ..Default::default()
+        };
+        let none = Filter {
+            picks: crate::filter::Picks::new([(String::new(), false)]),
+            ..Default::default()
+        };
+        f.sender
+            .set_drops([offer("some", without), offer("none", none)].into());
+        let told = |root: &str, version| {
+            let mut c = Client::connect_keyed(f.addr, version, Some(&me));
+            c.open_root(root, None);
+            c.issues
+        };
+        assert_eq!(
+            told("drop/some", PROTO_VERSION),
+            [Msg::MissingFrames {
+                named: vec![crate::issues::Issue {
+                    path: "r".into(),
+                    reason: "2 frames missing: 12, 33".into(),
+                }],
+                sequences: 1,
+                frames: 2,
+            }]
+        );
+        assert_eq!(told("drop/none", PROTO_VERSION), []);
+        assert_eq!(told("drop/some", proto::FRAMES_VERSION - 1), []);
+        // Of an export, the receiver sees every file itself.
+        assert_eq!(told("scans", PROTO_VERSION), []);
     }
 
     #[test]

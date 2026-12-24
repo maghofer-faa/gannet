@@ -149,6 +149,12 @@ pub struct JobReport {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub name_warnings: Vec<FileNote>,
     pub name_warnings_total: u64,
+    /// Image sequences that lack frames at the source, with which: the first
+    /// ones, how many, and how many frames.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_frames: Vec<FileNote>,
+    pub incomplete_sequences: u64,
+    pub missing_frames_total: u64,
     /// Files the job's filter left out.
     pub filtered: u64,
     /// The job's filter, as text (empty: every file).
@@ -254,6 +260,9 @@ mod tests {
             left_out: vec![],
             name_warnings: vec![],
             name_warnings_total: 0,
+            missing_frames: vec![],
+            incomplete_sequences: 0,
+            missing_frames_total: 0,
             filtered: 2,
             filter: "include *.dpx".into(),
             on_conflict: "rename",

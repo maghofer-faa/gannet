@@ -1390,6 +1390,7 @@ pub fn detail_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
         ("Changed during the copy", job.flagged.len() as u64),
         ("Left out by filter", job.filtered),
         ("Left out at the source", job.sender_skipped),
+        ("Missing frames", job.missing_frames_total),
     ];
     for (label, n) in counts {
         if n > 0 {
@@ -1421,6 +1422,11 @@ pub fn source_notes(page: &PreviewPage) -> Vec<(&'static str, Notes, u64)> {
             notes(&page.name_warnings),
             page.name_warnings_total,
         ),
+        (
+            MISSING_FRAMES,
+            notes(&page.missing_frames),
+            page.incomplete_sequences,
+        ),
     ]
     .into_iter()
     .filter(|(_, _, total)| *total > 0)
@@ -1430,6 +1436,7 @@ pub fn source_notes(page: &PreviewPage) -> Vec<(&'static str, Notes, u64)> {
 /// Titles of the lists of what a scan of the source found.
 pub const LEFT_OUT: &str = "Left out at the source";
 pub const NAME_WARNINGS: &str = "Names that differ only in upper and lower case";
+pub const MISSING_FRAMES: &str = "Sequences with missing frames";
 
 /// `source_notes` in a few words, for the draft's own line.
 pub fn source_notes_text(page: &PreviewPage) -> Option<String> {
@@ -1444,6 +1451,12 @@ pub fn source_notes_text(page: &PreviewPage) -> Option<String> {
         parts.push(match page.name_warnings_total {
             1 => "1 name clash".to_owned(),
             n => format!("{} name clashes", thousands(n)),
+        });
+    }
+    if page.missing_frames_total > 0 {
+        parts.push(match page.missing_frames_total {
+            1 => "1 frame missing".to_owned(),
+            n => format!("{} frames missing", thousands(n)),
         });
     }
     (!parts.is_empty()).then(|| parts.join(", "))
@@ -2258,11 +2271,17 @@ mod tests {
                 reason: "differs only in case".into(),
             }],
             name_warnings_total: 1,
+            missing_frames: vec![FailedFile {
+                path: "scan/reel_042".into(),
+                reason: "2 frames missing: 1100, 1200".into(),
+            }],
+            incomplete_sequences: 1,
+            missing_frames_total: 2,
             ..Default::default()
         };
         assert_eq!(
             source_notes_text(&page).as_deref(),
-            Some("1,200 can't be copied, 1 name clash")
+            Some("1,200 can't be copied, 1 name clash, 2 frames missing")
         );
         let lines = source_notes_lines(&page, 2);
         let lines: Vec<&str> = lines.lines().collect();
@@ -2275,6 +2294,8 @@ mod tests {
                 "and 1,198 more",
                 "Names that differ only in upper and lower case (1):",
                 "a.txt: differs only in case",
+                "Sequences with missing frames (1):",
+                "scan/reel_042: 2 frames missing: 1100, 1200",
             ]
         );
     }

@@ -13,6 +13,7 @@ use gannet_api::v1::{
     ExtensionCount, FailedFile, PreviewFile, PreviewPage, TreeEntry, TreeFolder, TreeFolderPage,
 };
 use gannet_core::filter::{Filter, extension};
+use gannet_core::frames::GapFinder;
 use gannet_core::issues::{Issue, Issues};
 use gannet_core::receiver::browse::BrowseConfig;
 use gannet_core::scan::{Found, ScanIssue};
@@ -140,6 +141,24 @@ fn count(entry: &mut TreeEntry, size: u64, included: bool) {
         entry.included += 1;
         entry.included_bytes += size;
     }
+}
+
+/// Add the first of `named` to `to`, each inside the source shown as `prefix`.
+fn add_named(to: &mut Vec<FailedFile>, prefix: &str, named: &[Issue]) {
+    let mut named = report::named(named);
+    named.truncate(report::NAMED.saturating_sub(to.len()));
+    for f in &mut named {
+        f.path.insert_str(0, prefix);
+    }
+    to.append(&mut named);
+}
+
+/// Add the frames that `gaps` found missing in one source.
+fn add_missing(page: &mut PreviewPage, prefix: &str, gaps: GapFinder) {
+    let found = gaps.finish();
+    add_named(&mut page.missing_frames, prefix, &found.named);
+    page.incomplete_sequences += found.sequences;
+    page.missing_frames_total += found.frames;
 }
 
 /// Count an empty folder in `entry`.
@@ -366,9 +385,26 @@ impl Listing {
         let mut children: Vec<Children<'_>> = Vec::new();
         children.resize_with(ask.folders.len(), Children::default);
         let mut by_ext: HashMap<String, (u64, u64)> = HashMap::new();
+        // Told once all is listed; before, frames only seem to be missing.
+        let whole = complete && page.error.is_empty();
+        let mut gaps: Option<(usize, GapFinder)> = None;
         for f in files.iter() {
             let why = filter_of(f.source).left_out(&f.rel, f.size, f.mtime);
             let included = why.is_none();
+            // A file added by itself says nothing about those beside it.
+            if whole && roots.get(f.source).is_some_and(|r| r.dir) {
+                if gaps.as_ref().is_some_and(|(source, _)| *source != f.source)
+                    && let Some((source, gaps)) = gaps.take()
+                {
+                    add_missing(&mut page, &roots[source].prefix, gaps);
+                }
+                gaps.get_or_insert_with(|| {
+                    let range = filter_of(f.source).frames;
+                    (f.source, GapFinder::new(range, false))
+                })
+                .1
+                .add(&f.rel, included);
+            }
             page.files += 1;
             page.bytes += f.size;
             let ext = by_ext
@@ -429,6 +465,9 @@ impl Listing {
             }
             page.shown += 1;
         }
+        if let Some((source, gaps)) = gaps {
+            add_missing(&mut page, &roots[source].prefix, gaps);
+        }
         let empty_dirs = lock(&self.empty_dirs);
         for (source, rel) in empty_dirs.iter() {
             let included = filter_of(*source).keeps_empty_dir(rel);
@@ -451,17 +490,9 @@ impl Listing {
         for (source, unlisted) in lock(&self.issues).iter() {
             let prefix = roots.get(*source).map_or("", |r| r.prefix.as_str());
             let found = unlisted.wanted(filter_of(*source));
-            let add = |to: &mut Vec<FailedFile>, named: &[Issue]| {
-                let mut named = report::named(named);
-                named.truncate(report::NAMED.saturating_sub(to.len()));
-                for f in &mut named {
-                    f.path.insert_str(0, prefix);
-                }
-                to.append(&mut named);
-            };
-            add(&mut page.left_out, &found.left_out);
+            add_named(&mut page.left_out, prefix, &found.left_out);
             page.left_out_total += found.left_out_total;
-            add(&mut page.name_warnings, &found.warnings);
+            add_named(&mut page.name_warnings, prefix, &found.warnings);
             page.name_warnings_total += found.warnings_total;
         }
         let mut exts: Vec<ExtensionCount> = by_ext
@@ -671,6 +702,43 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(named(&[without("old"), without("")]), ["a/x.mov.partial"]);
+    }
+
+    #[test]
+    fn missing_frames_are_told_for_what_is_ticked() {
+        let dir = tempfile::tempdir().unwrap();
+        for reel in ["a/r1", "b/r2"] {
+            let folder = dir.path().join(reel);
+            std::fs::create_dir_all(&folder).unwrap();
+            for n in (1..=20).filter(|n| *n != 5) {
+                std::fs::write(folder.join(format!("f_{n:04}.dpx")), b"x").unwrap();
+            }
+        }
+        let source = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+        let all = Ask::default();
+        let named = |p: &PreviewPage| -> Vec<String> {
+            let paths = p.missing_frames.iter().map(|f| f.path.clone());
+            paths.collect()
+        };
+        let l = wait(Source::Local(vec![source("a"), source("b")]));
+        let p = l.page(&[], &all);
+        assert_eq!(named(&p), ["a/r1/f", "b/r2/f"]);
+        assert_eq!((p.incomplete_sequences, p.missing_frames_total), (2, 2));
+        assert_eq!(p.missing_frames[0].reason, "1 frame missing: 5");
+        let without = |path: &str| Filter {
+            picks: gannet_core::filter::Picks::new([(path.to_owned(), false)]),
+            ..Default::default()
+        };
+        let p = l.page(&[without("r1"), without("r2/f_0009.dpx")], &all);
+        assert_eq!(named(&p), ["b/r2/f"]);
+        assert_eq!(p.missing_frames_total, 1);
+
+        // Frames added one by one: the others were left out on purpose.
+        let some = (1..=20)
+            .filter(|n| ![5, 9].contains(n))
+            .map(|n| source(&format!("a/r1/f_{n:04}.dpx")));
+        let p = wait(Source::Local(some.collect())).page(&[], &all);
+        assert_eq!((p.files, p.incomplete_sequences), (18, 0));
     }
 
     #[test]

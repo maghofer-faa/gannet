@@ -44,11 +44,14 @@ use crate::scan::{PathProblem, validate_rel_dir, validate_rel_path};
 /// adds [`Msg::ListFiles`] (every file of a folder, for Files & Filters);
 /// version 10 adds [`Msg::Wanted`] (how much of the manifest the receiver
 /// fetches) and [`Msg::EmptyDirs`]; version 11 adds [`Msg::Issues`] (what
-/// the scan left out, by name). Everything else is unchanged, so protocol 2
-/// to 10 peers still work except for those features.
-pub const PROTO_VERSION: u32 = 11;
+/// the scan left out, by name); version 12 adds [`Msg::MissingFrames`].
+/// Everything else is unchanged, so protocol 2 to 11 peers still work except
+/// for those features.
+pub const PROTO_VERSION: u32 = 12;
 /// First protocol version whose senders name what they leave out.
 pub const ISSUES_VERSION: u32 = 11;
+/// First protocol version whose senders tell the frames a drop lacks.
+pub const FRAMES_VERSION: u32 = 12;
 /// First protocol version whose receivers say how much they will fetch.
 pub const WANTED_VERSION: u32 = 10;
 /// First protocol version whose senders name the empty folders.
@@ -543,6 +546,17 @@ pub enum Msg {
         /// And of those copied that need a look.
         warnings: u64,
     },
+    /// Sender → receiver (protocol 12), at most once before the last
+    /// [`Msg::ManifestBatch`] of a drop: the frames its sequences lack. A
+    /// drop can leave files out, which the receiver would take for missing;
+    /// of an export, it sees every file and finds the gaps itself.
+    MissingFrames {
+        /// The first sequences, each with what it lacks. For showing only.
+        named: Vec<Issue>,
+        /// How many sequences lack frames, and how many frames.
+        sequences: u64,
+        frames: u64,
+    },
 }
 
 /// One entry of [`Msg::Issues`].
@@ -899,6 +913,14 @@ mod tests {
                 }],
                 left_out: 3,
                 warnings: 0,
+            },
+            Msg::MissingFrames {
+                named: vec![Issue {
+                    path: "reel".into(),
+                    reason: "1 frame missing: 7".into(),
+                }],
+                sequences: 2,
+                frames: 9,
             },
             Msg::HashFile { req: 3, file: 7 },
             Msg::FileHash {

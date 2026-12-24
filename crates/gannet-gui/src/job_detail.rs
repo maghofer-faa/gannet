@@ -1188,6 +1188,13 @@ impl Render for JobDetail {
                 job.name_warnings_total,
                 cx,
             ))
+            .children(self.render_first_files(
+                "missing-frames",
+                crate::model::MISSING_FRAMES,
+                notes(&job.missing_frames),
+                job.incomplete_sequences,
+                cx,
+            ))
             // What the job did.
             .child(fact_rows("facts", facts, cx))
             .children(self.render_files("renamed", "Renamed", renamed, cx))

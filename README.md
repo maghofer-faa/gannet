@@ -166,7 +166,8 @@ signed.
 **What gets left out.** Links, unreadable files and names that Windows does not
 allow are skipped, on Linux too. gannet names them with the reason: in a new
 transfer before you start it, and afterwards in its log and report. Look at that
-list before you delete a source.
+list before you delete a source. Image sequences with missing frames are named in
+the same places.
 
 ## Build it yourself
 

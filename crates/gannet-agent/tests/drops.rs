@@ -757,3 +757,45 @@ async fn files_a_filter_leaves_out_are_not_sent() {
     }
     panic!("the empty drop did not fail");
 }
+
+/// The receiver of a drop names the frames its source lacks, and not those
+/// the sender left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_a_sent_folder_lacks_are_named_where_it_arrives() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (a_dir, b_dir) = (tmp.path().join("a"), tmp.path().join("b"));
+    let (mut a, _) = agent(&a_dir).await;
+    let (mut b, b_addr) = agent(&b_dir).await;
+    let reel = a_dir.join("reel1");
+    std::fs::create_dir_all(&reel).unwrap();
+    for n in (1..=20).filter(|n| *n != 5) {
+        std::fs::write(reel.join(format!("f_{n:04}.dpx")), b"frame").unwrap();
+    }
+    a.send_drop(SendDropRequest {
+        path: reel.display().to_string(),
+        address: b_addr,
+        filter: Some(Filter {
+            exclude: vec!["f_0010.dpx".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let o = wait_offer(&mut b).await;
+    let job = b
+        .accept_offer(AcceptOfferRequest {
+            id: o.id,
+            dest: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    wait_job(&mut b, job).await;
+    let mut watch = b.watch_job(JobRef { id: job }).await.unwrap().into_inner();
+    let s = watch.message().await.unwrap().unwrap();
+    assert_eq!((s.verified, s.incomplete_sequences), (18, 1), "{s:?}");
+    assert_eq!(s.missing_frames[0].path, "f");
+    assert_eq!(s.missing_frames[0].reason, "1 frame missing: 5");
+}

@@ -82,23 +82,10 @@ impl Issues {
     }
 
     fn push(&mut self, issue: Issue, left_out: bool) {
-        let (named, total) = if left_out {
-            (&mut self.left_out, &mut self.left_out_total)
+        if left_out {
+            add(&mut self.left_out, &mut self.left_out_total, issue);
         } else {
-            (&mut self.warnings, &mut self.warnings_total)
-        };
-        *total += 1;
-        let issue = Issue {
-            path: shown(&issue.path, MAX_PATH, true),
-            reason: shown(&issue.reason, MAX_REASON, false),
-        };
-        let bytes = |i: &Issue| i.path.len() + i.reason.len();
-        // Once one did not fit, none after it: the first ones are named.
-        if *total == named.len() as u64 + 1
-            && named.len() < MAX_NAMED
-            && named.iter().map(bytes).sum::<usize>() + bytes(&issue) <= MAX_BYTES
-        {
-            named.push(issue);
+            add(&mut self.warnings, &mut self.warnings_total, issue);
         }
     }
 
@@ -117,6 +104,23 @@ impl Issues {
     /// Nothing was left out, and there is nothing to warn about.
     pub fn is_empty(&self) -> bool {
         self.left_out_total == 0 && self.warnings_total == 0
+    }
+}
+
+/// Count `issue` in `total`, and name it, cleaned, if there is room.
+pub(crate) fn add(named: &mut Vec<Issue>, total: &mut u64, issue: Issue) {
+    *total += 1;
+    let issue = Issue {
+        path: shown(&issue.path, MAX_PATH, true),
+        reason: shown(&issue.reason, MAX_REASON, false),
+    };
+    let bytes = |i: &Issue| i.path.len() + i.reason.len();
+    // Once one did not fit, none after it: the first ones are named.
+    if *total == named.len() as u64 + 1
+        && named.len() < MAX_NAMED
+        && named.iter().map(bytes).sum::<usize>() + bytes(&issue) <= MAX_BYTES
+    {
+        named.push(issue);
     }
 }
 

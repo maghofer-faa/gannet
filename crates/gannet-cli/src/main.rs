@@ -458,6 +458,10 @@ fn report(s: &JobStatus) -> ExitCode {
                 println!("WARNING {}: {}", f.path, f.reason);
             }
             and_more(s, s.name_warnings_total, s.name_warnings.len());
+            for f in &s.missing_frames {
+                println!("WARNING {}: {}", f.path, f.reason);
+            }
+            and_more(s, s.incomplete_sequences, s.missing_frames.len());
             for f in &s.flagged {
                 println!("FLAGGED {}: {}", f.path, f.reason);
             }

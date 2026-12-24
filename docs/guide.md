@@ -62,6 +62,15 @@ and lower case are copied, but named as a warning, since Windows and macOS can't
 keep both. Between two PCs, both need protocol 11; with an older one, there is
 only the number.
 
+Image sequences that lack frames are named in the same places, for each folder:
+`WARNING scan/reel_042: 2 frames missing: 1100, 1200`. This is only a warning and
+stops nothing. A sequence is ten or more image files (`.dpx`, `.exr`, `.tif` and
+others) that differ only in their number and have no more gaps than frames. What
+counts is the source: frames that a filter leaves out or that are unticked are not
+missing. With a frame range, only the frames in it count, and files added one by
+one are not looked at. Frames missing before the first or after the last one can't
+be known. For what another PC sent with `gannet send`, both need protocol 12.
+
 `gannet checksums <id>` saves a list of what a finished job copied, with the
 XXH3-128 hash of each file: a text file in the format of `xxh128sum`, named after
 what was copied (`reel1.xxh128`), in the target folder. `xxh128sum -c
