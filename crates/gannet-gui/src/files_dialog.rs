@@ -94,6 +94,8 @@ fn same_size(a: &str, b: &str) -> bool {
 pub struct PreviewSource {
     pub sources: Vec<String>,
     pub from: String,
+    /// That PC's fingerprint, if known.
+    pub device: String,
     pub root: String,
     pub sub_path: String,
 }
@@ -105,6 +107,7 @@ impl PreviewSource {
             return (!v.local_sources.is_empty()).then(|| Self {
                 sources: v.local_sources.clone(),
                 from: String::new(),
+                device: String::new(),
                 root: String::new(),
                 sub_path: String::new(),
             });
@@ -113,6 +116,7 @@ impl PreviewSource {
         (!from.is_empty() && !root.is_empty()).then(|| Self {
             sources: Vec::new(),
             from: from.to_owned(),
+            device: v.peer_device.clone(),
             root: root.to_owned(),
             sub_path: v.get(Field::SubPath).trim().to_owned(),
         })
@@ -134,6 +138,7 @@ impl PreviewSource {
             offset,
             limit,
             from: self.from.clone(),
+            device: self.device.clone(),
             root: self.root.clone(),
             sub_path: self.sub_path.clone(),
             source_picks: picks
@@ -150,6 +155,7 @@ impl PreviewSource {
         gannet_api::v1::PreviewCancel {
             sources: self.sources.clone(),
             from: self.from.clone(),
+            device: self.device.clone(),
             root: self.root.clone(),
             sub_path: self.sub_path.clone(),
         }
@@ -285,6 +291,7 @@ impl FilesDialog {
             source: PreviewSource::of(&values).unwrap_or(PreviewSource {
                 sources: values.local_sources.clone(),
                 from: String::new(),
+                device: String::new(),
                 root: String::new(),
                 sub_path: String::new(),
             }),

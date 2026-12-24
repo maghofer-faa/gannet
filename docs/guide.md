@@ -319,6 +319,20 @@ mDNS stays within one subnet; `gannet nearby add host:port` adds a PC
 elsewhere and remembers it (`devices.toml` in the state directory).
 `gannet nearby` lists the PCs the agent knows.
 
+When a PC picked from that list has several addresses (a second network port, say),
+gannet uses the fastest connection the two PCs share: for each address, the
+slower of the two network cards counts. If that PC does not answer there within
+a second, or something else does, the next address is tried; that also
+happens when a copy that lost its connection is tried again. Only cabled
+connections within one network are ranked by speed. Those through a router and
+Wi-Fi come after them, VPNs and virtual switches last, whatever speed they claim.
+The job's log says which connection is used, and its speed. This goes for copies
+from that PC, for what it sends or is sent, and for browsing its folders. An
+address you type (`gannet copy --from 192.168.1.20:7700`) is used as it is. For
+this, an agent also announces the speed of each of its addresses; with one of
+0.7 or older only this PC's side counts. On macOS speeds are not
+known, so the addresses are tried in the order they were found.
+
 In the window, the **Devices & Exports** tab has three parts: **This PC** (its
 name, whether others see it, where received files go), **Devices** (the trusted
 PCs, then the others nearby) and **Exports** (the folders it shares). The

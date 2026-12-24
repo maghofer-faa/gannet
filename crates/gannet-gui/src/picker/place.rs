@@ -10,6 +10,8 @@ pub struct Device {
     pub name: String,
     /// `host:port`.
     pub address: String,
+    /// Its fingerprint.
+    pub fingerprint: String,
     pub exports: Vec<String>,
 }
 
@@ -18,6 +20,8 @@ pub struct Device {
 pub struct There {
     /// The device's `host:port`.
     pub address: String,
+    /// Its fingerprint; empty when it is only known by its address.
+    pub fingerprint: String,
     /// What it is called.
     pub device: String,
     /// The export; `""` for the list of them.
@@ -31,6 +35,7 @@ impl There {
     pub fn exports_of(device: &Device) -> Self {
         Self {
             address: device.address.clone(),
+            fingerprint: device.fingerprint.clone(),
             device: device.name.clone(),
             root: String::new(),
             path: String::new(),
@@ -190,6 +195,7 @@ mod tests {
         let device = Device {
             name: "Scanner room".into(),
             address: "10.0.0.5:7700".into(),
+            fingerprint: "ab".repeat(32),
             exports: vec!["scans".into()],
         };
         let top = Place::There(There::exports_of(&device));

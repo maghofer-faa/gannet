@@ -100,6 +100,7 @@ async fn submit_watch_list_and_resume() {
         sent_item: String::new(),
         sent_by: String::new(),
         save_checksums: false,
+        device: String::new(),
     };
     // First only frames 0-5: the rest is left alone and counted.
     let filtered = SubmitJobRequest {
@@ -279,6 +280,7 @@ async fn submit_watch_list_and_resume() {
         sent_item: String::new(),
         sent_by: String::new(),
         save_checksums: false,
+        device: String::new(),
         ..req.clone()
     };
     let id6 = client.submit_job(hashing).await.unwrap().into_inner().id;
@@ -319,6 +321,7 @@ async fn submit_watch_list_and_resume() {
         sent_item: String::new(),
         sent_by: String::new(),
         save_checksums: false,
+        device: String::new(),
     };
     let err = client.submit_job(bad).await.unwrap_err();
     assert_eq!(err.code(), gannet_api::tonic::Code::InvalidArgument);
@@ -357,6 +360,7 @@ async fn submit_watch_list_and_resume() {
             sent_item: String::new(),
             sent_by: String::new(),
             save_checksums: false,
+            device: String::new(),
         })
         .await
         .unwrap()
@@ -399,7 +403,10 @@ async fn a_sender_is_browsed_through_the_agent() {
     let mut client = client.expect("agent API reachable");
 
     let exports = client
-        .list_peer_exports(PeerRef { from: from.clone() })
+        .list_peer_exports(PeerRef {
+            from: from.clone(),
+            ..Default::default()
+        })
         .await
         .unwrap()
         .into_inner();
@@ -408,6 +415,7 @@ async fn a_sender_is_browsed_through_the_agent() {
         from: from.clone(),
         root: root.into(),
         path: path.into(),
+        device: String::new(),
     };
     let top = client
         .list_peer_dir(dir("", "src"))
@@ -434,6 +442,7 @@ async fn a_sender_is_browsed_through_the_agent() {
     let down = client
         .list_peer_exports(PeerRef {
             from: "127.0.0.1:1".into(),
+            ..Default::default()
         })
         .await
         .unwrap_err();

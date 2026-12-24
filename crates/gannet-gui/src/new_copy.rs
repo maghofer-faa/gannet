@@ -190,6 +190,9 @@ impl NewCopyForm {
         self.values.local = false;
         let (export, sub) = job.source.split_once('/').unwrap_or((&job.source, ""));
         self.set_text(Field::Peer, &job.from, window, cx);
+        self.values.peer_device = (job.request.as_ref())
+            .map(|r| r.device.clone())
+            .unwrap_or_default();
         self.set_text(Field::Export, export, window, cx);
         self.set_text(Field::SubPath, sub, window, cx);
         self.values.set_landed(&job.dest);

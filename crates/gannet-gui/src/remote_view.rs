@@ -1071,6 +1071,7 @@ impl RemoteView {
             .filter_map(|r| {
                 Some(crate::picker::Device {
                     address: r.send_to?,
+                    fingerprint: r.fingerprint,
                     name: r.name,
                     exports: r.exports,
                 })

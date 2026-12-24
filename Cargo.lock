@@ -2519,6 +2519,7 @@ name = "gannet-sys"
 version = "0.7.0"
 dependencies = [
  "compio-buf",
+ "if-addrs",
  "libc",
  "tempfile",
  "tokio",

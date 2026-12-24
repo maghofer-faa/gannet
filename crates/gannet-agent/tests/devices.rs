@@ -54,6 +54,7 @@ async fn found_and_added_devices_are_listed_and_added_ones_kept() {
             name: "Scanner room".into(),
             os: "windows".into(),
             protocol: 6,
+            links: Default::default(),
         },
         vec!["10.0.0.5:7700".into()],
     );

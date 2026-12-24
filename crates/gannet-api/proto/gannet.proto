@@ -123,8 +123,8 @@ message SendDropRequest {
   string path = 1;
   // "host:port" of the PC to send to.
   string address = 2;
-  // Its fingerprint (from ListDevices), so only that PC gets it; empty:
-  // whichever PC answers at the address.
+  // Its fingerprint (from ListDevices), so only that PC gets it, over the
+  // fastest of its addresses; empty: whichever PC answers at the address.
   string fingerprint = 3;
   // Which files of a folder go; the others are not offered. The answer
   // has the same filter (an agent that does not know it leaves it out).
@@ -172,6 +172,8 @@ message PreviewRequest {
   // Also answer with the sources and these folders of them as a tree.
   bool tree = 10;
   repeated TreeFolder folders = 11;
+  // With `from`: as in SubmitJobRequest.
+  string device = 12;
 }
 
 message TreeFolder {
@@ -267,6 +269,7 @@ message PreviewCancel {
   string from = 2;
   string root = 3;
   string sub_path = 4;
+  string device = 5;
 }
 
 message DiskSpaceRequest {
@@ -569,6 +572,8 @@ message DeviceList {
 message PeerRef {
   // Sender agent, "host:port".
   string from = 1;
+  // As in SubmitJobRequest.
+  string device = 2;
 }
 
 message PeerExports {
@@ -583,6 +588,8 @@ message PeerDirRequest {
   string root = 2;
   // Folder inside the export, "/"-separated ("" for the export itself).
   string path = 3;
+  // As in SubmitJobRequest.
+  string device = 4;
 }
 
 message PeerDirEntry {
@@ -766,6 +773,11 @@ message SubmitJobRequest {
   // it says the same, it is kept as the list, else the new one gets the next
   // free name. A move saves it before it deletes an original.
   bool save_checksums = 19;
+  // The sender was picked from ListDevices: its fingerprint. The agent then
+  // uses whichever of that PC's addresses has the fastest connection, and
+  // copies only from that PC; `from` still tells copies apart. Empty: `from`
+  // is used as it is.
+  string device = 20;
 }
 
 enum ConflictPolicy {

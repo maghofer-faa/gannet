@@ -3870,6 +3870,7 @@ async fn a_device_row_sends_and_copies_from(cx: &mut TestAppContext) {
         let from = v.drafts().iter().find(|d| d.id != sent.id).unwrap();
         assert!(!from.values.local);
         assert_eq!(from.values.get(Field::Peer), row.send_to.clone().unwrap());
+        assert_eq!(from.values.peer_device, row.fingerprint);
     });
     // What to copy is picked at once; Escape leaves that for later.
     assert_eq!(

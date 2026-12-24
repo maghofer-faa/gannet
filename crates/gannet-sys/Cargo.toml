@@ -13,6 +13,8 @@ workspace = true
 
 [dependencies]
 compio-buf = { version = "0.8", optional = true }
+# The version mdns-sd uses.
+if-addrs = "0.15"
 
 [target."cfg(unix)".dependencies]
 libc = "0.2"
@@ -29,6 +31,7 @@ windows-service = "=0.8.1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_NetManagement",
     "Win32_NetworkManagement_WNet",
     "Win32_Networking_WinSock",

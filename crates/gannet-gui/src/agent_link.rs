@@ -301,15 +301,22 @@ impl AgentLink {
     }
 
     /// Ask the sender `from` (through the agent) for folder `path` of export
-    /// `root` (`""`: the export itself).
+    /// `root` (`""`: the export itself). `device` is its fingerprint, if
+    /// known.
     pub fn peer_dir(
         &self,
         from: String,
+        device: String,
         root: String,
         path: String,
     ) -> oneshot::Receiver<Result<PeerDir, String>> {
         let (tx, rx) = oneshot::channel();
-        let request = PeerDirRequest { from, root, path };
+        let request = PeerDirRequest {
+            from,
+            root,
+            path,
+            device,
+        };
         if let Err(mpsc::error::SendError(Command::PeerDir(_, tx))) =
             self.commands.send(Command::PeerDir(request, tx))
         {
@@ -710,7 +717,10 @@ async fn serve(
                     tokio::spawn(async move {
                         let answer = tokio::time::timeout(
                             SUBMIT_TIMEOUT,
-                            c.list_peer_exports(PeerRef { from }),
+                            c.list_peer_exports(PeerRef {
+                                from,
+                                ..Default::default()
+                            }),
                         )
                         .await;
                         let _ = reply.send(match answer {

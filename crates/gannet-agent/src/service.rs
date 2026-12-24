@@ -54,6 +54,7 @@ use crate::file_log::{FileLog, rate};
 use crate::history::{self, JobStart, PastJob};
 use crate::identity::Identity;
 use crate::report::{self, FileNote, JobReport};
+use crate::route;
 use crate::settings::{self, AudienceGroup, AudienceSetting, Settings};
 use crate::trust::{PairState, Trust};
 
@@ -277,6 +278,10 @@ struct Inner {
     trust: Option<Arc<Trust>>,
     /// Drops sent and offers got.
     drops: Option<Arc<Drops>>,
+    /// The address last used for a device, by fingerprint.
+    routes: Mutex<HashMap<String, route::Kept>>,
+    /// The links this agent last announced.
+    announced_links: Mutex<route::Links>,
     /// Where local copies read from, once the first one started.
     local: Mutex<Option<LocalSource>>,
     started: Instant,
@@ -470,6 +475,8 @@ impl AgentBuilder {
                 discovery: self.discovery,
                 trust: self.trust,
                 drops: self.drops,
+                routes: Mutex::default(),
+                announced_links: Mutex::default(),
                 local: Mutex::new(None),
                 started: Instant::now(),
                 stopping: std::sync::atomic::AtomicBool::new(false),
@@ -483,12 +490,16 @@ impl AgentBuilder {
             let _ = std::thread::Builder::new()
                 .name("gannet-retry".into())
                 .spawn(move || {
-                    loop {
+                    for tick in 1u64.. {
                         std::thread::sleep(RETRY_TICK);
                         let Some(inner) = weak.upgrade() else {
                             break;
                         };
-                        AgentService { inner }.retry_lost_copies();
+                        let service = AgentService { inner };
+                        service.retry_lost_copies();
+                        if tick.is_multiple_of(LINKS_TICKS) {
+                            service.announce_changed_links();
+                        }
                     }
                 });
         }
@@ -525,6 +536,11 @@ impl AgentBuilder {
 
 /// How often failed copies are looked at for another try.
 const RETRY_TICK: Duration = Duration::from_secs(1);
+/// After so many of those, whether this PC's links are still as announced.
+const LINKS_TICKS: u64 = 10;
+/// How long after the agent's start a copy waits for its PC to show up on
+/// the network: before that, only the address it was started with is known.
+const FIND_FOR: Duration = Duration::from_secs(4);
 /// Waits between tries: 5 s, 10 s, 20 s, 40 s, then each minute.
 const RETRY_FIRST: Duration = Duration::from_secs(5);
 const RETRY_MOST: Duration = Duration::from_secs(60);
@@ -578,6 +594,8 @@ struct Job {
     on_conflict: ConflictPolicy,
     /// The request that started this job (`ResolveConflicts` runs it again).
     request: SubmitJobRequest,
+    /// The sender's address this run used, once chosen.
+    reached: Mutex<Option<SocketAddr>>,
     outcome: Mutex<Option<Outcome>>,
     /// Elapsed milliseconds when the job ended (0 while running).
     ended_ms: AtomicU64,
@@ -657,6 +675,12 @@ const LEFT_OUT: &str = "Left out at the source";
 const LOG_MAX: usize = 400;
 
 impl Job {
+    /// The address of the PC it copies from: the one used, else as given.
+    fn sender_addr(&self) -> Option<SocketAddr> {
+        let used = *lock(&self.reached);
+        used.or_else(|| resolve(&self.from).ok())
+    }
+
     /// Add a line to the job's log.
     fn note(&self, level: &str, text: impl Into<String>) {
         let mut log = lock(&self.log);
@@ -1154,7 +1178,10 @@ impl AgentService {
             return None;
         };
         let listen = self.listen_addr().parse::<SocketAddr>().ok()?;
+        let links = links_of(listen);
+        (*lock(&i.announced_links)).clone_from(&links);
         let me = Announcement {
+            links,
             fingerprint: identity.fingerprint_hex(),
             words: identity.words(),
             name: self.device_name(),
@@ -1162,6 +1189,141 @@ impl AgentService {
             protocol: gannet_core::proto::PROTO_VERSION,
         };
         discovery.announce(listen, &me).err()
+    }
+
+    /// Announce again when an address is new or its link got faster or
+    /// slower (another port, another cable). One that went away needs no
+    /// word: it is no longer announced as an address either.
+    fn announce_changed_links(&self) {
+        let discovery = self.inner.discovery.as_ref();
+        if !discovery.is_some_and(Discovery::is_announcing) {
+            return;
+        }
+        let Ok(listen) = self.listen_addr().parse() else {
+            return;
+        };
+        let now = links_of(listen);
+        let said = lock(&self.inner.announced_links).clone();
+        if now.iter().any(|(ip, mbit)| said.get(ip) != Some(mbit)) {
+            self.announce();
+        }
+    }
+
+    /// The ways to the device with this fingerprint, fastest first; `from`
+    /// is one of its addresses. Only `from` when no device is given.
+    fn ways_to(&self, from: &str, device: &str) -> Result<Vec<route::Way>, String> {
+        let known = || {
+            let discovery = self.inner.discovery.as_ref()?;
+            discovery.devices().into_iter().find(|d| {
+                (d.announced.as_ref()).is_some_and(|a| a.fingerprint.eq_ignore_ascii_case(device))
+            })
+        };
+        let found = (!device.is_empty()).then(known).flatten();
+        let mut addresses: Vec<SocketAddr> = Vec::new();
+        let mut links = route::Links::new();
+        if let Some(d) = found {
+            addresses.extend(
+                d.addresses
+                    .iter()
+                    .filter_map(|a| a.parse::<SocketAddr>().ok()),
+            );
+            links = d.announced.map(|a| a.links).unwrap_or_default();
+        }
+        match resolve(from) {
+            Ok(addr) => addresses.push(addr),
+            Err(why) if addresses.is_empty() => return Err(why),
+            Err(_) => {}
+        }
+        let adapters = gannet_sys::net::adapters().unwrap_or_default();
+        let local_to = gannet_sys::net::local_address_to;
+        Ok(route::ways(&addresses, &links, &adapters, local_to))
+    }
+
+    /// Choose the address to reach a PC at. `device` is its fingerprint
+    /// when it was picked from the device list: then its fastest address
+    /// where that very PC answers. Without, `from` as it is. `say` hears
+    /// what is tried and used; `stop` ends the trying.
+    fn reach(
+        &self,
+        from: &str,
+        device: &str,
+        say: &dyn Fn(String),
+        stop: &dyn Fn() -> bool,
+    ) -> Result<SocketAddr, String> {
+        let cfg = gannet_core::receiver::browse::BrowseConfig {
+            connect_timeout: route::TRY_FOR,
+            answer_timeout: route::TRY_FOR * 2,
+            ..self.browse_config(device)
+        };
+        let used = route::first_that_answers(
+            self.ways_to(from, device)?,
+            |way| {
+                if stop() {
+                    return Err("stopped".into());
+                }
+                gannet_core::receiver::browse::identify(way.addr, &cfg)
+                    .map(drop)
+                    .map_err(|e| e.to_string())
+            },
+            |way, why| {
+                if !stop() {
+                    say(format!("Not reached at {way}: {why}"));
+                }
+            },
+        );
+        match used {
+            Some(way) => {
+                say(format!("Connecting to {way}"));
+                if !device.is_empty() {
+                    let kept = route::Kept {
+                        addr: way.addr,
+                        at: Instant::now(),
+                    };
+                    lock(&self.inner.routes).insert(device.to_owned(), kept);
+                }
+                Ok(way.addr)
+            }
+            // Nobody answered in the short time: once more with all of it,
+            // at the address the copy was started with.
+            None => resolve(from),
+        }
+    }
+
+    /// [`Self::reach`] for a question: the address that worked a moment ago
+    /// is taken again. Also says whether it was.
+    fn reach_again(&self, from: &str, device: &str) -> Result<(SocketAddr, bool), String> {
+        let kept = lock(&self.inner.routes)
+            .get(device)
+            .filter(|k| k.at.elapsed() < route::KEEP_FOR)
+            .map(|k| k.addr);
+        match kept {
+            Some(addr) => Ok((addr, true)),
+            None => Ok((self.reach(from, device, &|_| {}, &|| false)?, false)),
+        }
+    }
+
+    /// Ask a PC something, at its fastest address. When the one used a
+    /// moment ago fails, the choice is made again.
+    fn ask_peer<T>(
+        &self,
+        from: &str,
+        device: &str,
+        cfg: &gannet_core::receiver::browse::BrowseConfig,
+        ask: impl Fn(
+            SocketAddr,
+            &gannet_core::receiver::browse::BrowseConfig,
+        ) -> gannet_core::error::Result<T>,
+    ) -> gannet_core::error::Result<T> {
+        let net = gannet_core::error::Error::Network;
+        let (addr, again) = self.reach_again(from, device).map_err(net)?;
+        let answer = ask(addr, cfg);
+        if answer.is_err() {
+            lock(&self.inner.routes).remove(device);
+        }
+        match answer {
+            Err(_) if again => ask(self.reach_again(from, device).map_err(net)?.0, cfg),
+            answer => answer,
+        }
     }
 
     fn device_list(&self) -> Result<DeviceList, Status> {
@@ -1245,15 +1407,19 @@ impl AgentService {
         let cfg = gannet_core::receiver::browse::BrowseConfig {
             connect_timeout: Duration::from_secs(2),
             answer_timeout: Duration::from_secs(5),
-            ..self.browse_config()
+            ..self.browse_config(&d.fingerprint)
         };
+        let device = d.fingerprint.clone();
         let _ = std::thread::Builder::new()
             .name("gannet-exports".into())
             .spawn(move || {
-                let answer = resolve(&address).and_then(|addr| {
-                    gannet_core::receiver::browse::list_exports(addr, &cfg)
-                        .map_err(|e| e.to_string())
-                });
+                let service = AgentService { inner };
+                let answer = service
+                    .ask_peer(&address, &device, &cfg, |addr, cfg| {
+                        gannet_core::receiver::browse::list_exports(addr, cfg)
+                    })
+                    .map_err(|e| e.to_string());
+                let inner = service.inner;
                 let mut index = lock(&inner.exports_index);
                 let entry = index.entry(key).or_default();
                 entry.asking = false;
@@ -1353,6 +1519,7 @@ impl AgentService {
         &self,
         sources: &[String],
         from: &str,
+        device: &str,
         root: &str,
         sub_path: &str,
     ) -> Result<crate::preview::Source, Status> {
@@ -1362,7 +1529,7 @@ impl AgentService {
             }
             return Ok(crate::preview::Source::Local(sources.to_vec()));
         }
-        let addr = resolve(from).map_err(Status::invalid_argument)?;
+        resolve(from).map_err(Status::invalid_argument)?;
         let path = sub_path.trim_matches('/').to_owned();
         if !path.is_empty() {
             gannet_core::scan::validate_rel_path(&path).map_err(|p| {
@@ -1372,18 +1539,31 @@ impl AgentService {
         if root.trim().is_empty() {
             return Err(Status::invalid_argument("give the export"));
         }
+        // Weak: the listing is kept inside the service.
+        let weak = Arc::downgrade(&self.inner);
+        let peer = (from.to_owned(), device.to_owned());
         Ok(crate::preview::Source::Remote {
-            addr,
-            cfg: self.browse_config(),
+            peer: format!("{from} {device}"),
+            reach: crate::preview::Reach(Arc::new(move || {
+                let inner = weak.upgrade().ok_or("the agent is stopping")?;
+                let service = AgentService { inner };
+                Ok(service.reach_again(&peer.0, &peer.1)?.0)
+            })),
+            cfg: self.browse_config(device),
             root: root.to_owned(),
             path: (!path.is_empty()).then_some(path),
         })
     }
 
-    /// Browsing as this PC.
-    fn browse_config(&self) -> gannet_core::receiver::browse::BrowseConfig {
+    /// Browsing as this PC, on the device with this fingerprint only (any
+    /// when empty).
+    fn browse_config(&self, device: &str) -> gannet_core::receiver::browse::BrowseConfig {
         gannet_core::receiver::browse::BrowseConfig {
             key: self.signing_key(),
+            expect: gannet_api::identity::parse_fingerprint(device).map_or(
+                gannet_core::auth::Expect::Anyone,
+                gannet_core::auth::Expect::Device,
+            ),
             ..Default::default()
         }
     }
@@ -1450,6 +1630,7 @@ impl AgentService {
             root: gannet_core::proto::drop_root(&o.offer.token),
             dest: dest.display().to_string(),
             expect_fingerprint: gannet_api::identity::fingerprint_hex(&o.peer),
+            device: gannet_api::identity::fingerprint_hex(&o.peer),
             auto_resume: Some(true),
             sent_item: o.offer.item.clone(),
             sent_by: o.name.clone(),
@@ -1735,6 +1916,12 @@ fn journal_key(from: &str, root: &str, sub: &str, dest: &str) -> String {
     format!("{h:032x}")
 }
 
+/// How fast the addresses are that an agent listening on `listen` has.
+fn links_of(listen: SocketAddr) -> route::Links {
+    let only = (!listen.ip().is_unspecified()).then(|| listen.ip());
+    route::links(&gannet_sys::net::adapters().unwrap_or_default(), only)
+}
+
 fn resolve(from: &str) -> Result<SocketAddr, String> {
     from.to_socket_addrs()
         .map_err(|e| format!("cannot resolve {from:?}: {e}"))?
@@ -1799,12 +1986,58 @@ impl AgentService {
         }
     }
 
+    /// Where `job` copies from: chosen anew for each run, so one that lost
+    /// its connection goes on over another when the first one is gone.
+    fn reach_sender(&self, job: &Job, from: &str) -> Result<SocketAddr, String> {
+        let device = &job.request.device;
+        if !device.is_empty() {
+            self.wait_to_find(job, device);
+        }
+        let addr = self.reach(from, device, &|text| job.note("info", text), &|| {
+            job.progress.is_cancelled()
+        })?;
+        *lock(&job.reached) = Some(addr);
+        Ok(addr)
+    }
+
+    /// Just after the agent started, give `device` a moment to be found.
+    fn wait_to_find(&self, job: &Job, device: &str) {
+        let Some(discovery) = &self.inner.discovery else {
+            return;
+        };
+        if discovery.error().is_some() {
+            return;
+        }
+        let found = || {
+            (discovery.devices().iter())
+                .any(|d| (d.announced.as_ref()).is_some_and(|a| a.fingerprint == device))
+        };
+        let mut waited = false;
+        while self.inner.started.elapsed() < FIND_FOR && !job.progress.is_cancelled() {
+            if found() {
+                if waited {
+                    // Its other addresses follow the first.
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                return;
+            }
+            waited = true;
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
     fn start_job(&self, mut r: SubmitJobRequest) -> Result<u64, Status> {
         // A local copy: the source is a path here, read through the
         // private sender.
         let local_source = local_source_of(&r)?;
         if local_source.is_none() && (r.from.is_empty() || r.root.is_empty()) {
             return Err(Status::invalid_argument("from and root are required"));
+        }
+        if !r.device.is_empty() {
+            r.device = gannet_api::identity::fingerprint_hex(&parse_fp(&r.device)?);
+            if r.expect_fingerprint.is_empty() {
+                r.expect_fingerprint = r.device.clone();
+            }
         }
         let dest = PathBuf::from(&r.dest);
         if !dest.is_absolute() {
@@ -1879,6 +2112,7 @@ impl AgentService {
             filter: filter.to_string(),
             on_conflict,
             request,
+            reached: Mutex::new(None),
             outcome: Mutex::new(None),
             ended_ms: AtomicU64::new(0),
         });
@@ -1937,15 +2171,25 @@ impl AgentService {
         let run = move || {
             let job = run_job_;
             *lock(&job.started) = Instant::now();
-            let name = Path::new(&job.source)
-                .file_name()
-                .map_or(job.source.clone(), |n| n.to_string_lossy().into_owned());
+            let name = match job.request.sent_item.as_str() {
+                "" => Path::new(&job.source)
+                    .file_name()
+                    .map_or(job.source.clone(), |n| n.to_string_lossy().into_owned()),
+                // The source of what was sent is only a token.
+                sent => sent.to_owned(),
+            };
             job.note("info", format!("Started: {name} to {}", job.dest));
+            let service = AgentService {
+                inner: Arc::clone(&inner),
+            };
             let outcome = run_job(
                 &job,
                 key,
                 expect,
-                &from,
+                || match &job.served {
+                    Some(_) => resolve(&from),
+                    None => service.reach_sender(&job, &from),
+                },
                 root,
                 sub,
                 &dest,
@@ -2027,7 +2271,7 @@ impl AgentService {
                 &inner.drops,
             ) && report.failed.is_empty()
                 && report.flagged.is_empty()
-                && let Ok(addr) = resolve(&job.from)
+                && let Some(addr) = job.sender_addr()
             {
                 let peer = gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint);
                 drops.copied(addr, token, peer);
@@ -2133,6 +2377,7 @@ impl AgentService {
             filter: String::new(),
             on_conflict: ConflictPolicy::SkipIdentical,
             request: SubmitJobRequest::default(),
+            reached: Mutex::new(None),
             outcome: Mutex::new(None),
             ended_ms: AtomicU64::new(0),
         });
@@ -3548,7 +3793,18 @@ impl Agent for AgentService {
             "" => None,
             fp => Some(parse_fp(fp)?),
         };
-        let addr = resolve(r.address.trim()).map_err(Status::invalid_argument)?;
+        let addr = if expect.is_some() {
+            let (service, r) = (self.clone(), r.clone());
+            tokio::task::spawn_blocking(move || {
+                service.reach_again(r.address.trim(), &r.fingerprint.trim().to_lowercase())
+            })
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .map(|(addr, _)| addr)
+        } else {
+            resolve(r.address.trim())
+        }
+        .map_err(Status::invalid_argument)?;
         let listen = self.listen_addr();
         let Some(port) = listen.parse::<SocketAddr>().ok().map(|a| a.port()) else {
             return Err(Status::failed_precondition(
@@ -3620,7 +3876,7 @@ impl Agent for AgentService {
         req: Request<gannet_api::v1::PreviewRequest>,
     ) -> Result<Response<gannet_api::v1::PreviewPage>, Status> {
         let r = req.into_inner();
-        let source = self.preview_source(&r.sources, &r.from, &r.root, &r.sub_path)?;
+        let source = self.preview_source(&r.sources, &r.from, &r.device, &r.root, &r.sub_path)?;
         let filter = to_filter(r.filter.unwrap_or_default()).map_err(Status::invalid_argument)?;
         // Each source has its own ticks; the rest is the same for all.
         let mut filters: Vec<Filter> = r
@@ -3653,7 +3909,7 @@ impl Agent for AgentService {
         req: Request<gannet_api::v1::PreviewCancel>,
     ) -> Result<Response<gannet_api::v1::PreviewCancel>, Status> {
         let r = req.into_inner();
-        let source = self.preview_source(&r.sources, &r.from, &r.root, &r.sub_path)?;
+        let source = self.preview_source(&r.sources, &r.from, &r.device, &r.root, &r.sub_path)?;
         self.inner.previews.cancel(&source.key());
         Ok(Response::new(r))
     }
@@ -3733,11 +3989,14 @@ impl Agent for AgentService {
         &self,
         req: Request<gannet_api::v1::PeerRef>,
     ) -> Result<Response<gannet_api::v1::PeerExports>, Status> {
-        let from = req.into_inner().from;
-        let addr = resolve(&from).map_err(Status::invalid_argument)?;
-        let cfg = self.browse_config();
+        let gannet_api::v1::PeerRef { from, device } = req.into_inner();
+        resolve(&from).map_err(Status::invalid_argument)?;
+        let cfg = self.browse_config(&device);
+        let (service, at) = (self.clone(), from.clone());
         let names = tokio::task::spawn_blocking(move || {
-            gannet_core::receiver::browse::list_exports(addr, &cfg)
+            service.ask_peer(&at, &device, &cfg, |addr, cfg| {
+                gannet_core::receiver::browse::list_exports(addr, cfg)
+            })
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))?
@@ -3750,18 +4009,20 @@ impl Agent for AgentService {
         req: Request<gannet_api::v1::PeerDirRequest>,
     ) -> Result<Response<gannet_api::v1::PeerDir>, Status> {
         let r = req.into_inner();
-        let addr = resolve(&r.from).map_err(Status::invalid_argument)?;
+        resolve(&r.from).map_err(Status::invalid_argument)?;
         let path = r.path.trim_matches('/').to_owned();
         if !path.is_empty() {
             gannet_core::scan::validate_rel_path(&path).map_err(|p| {
                 Status::invalid_argument(format!("{path:?} is not a valid folder path: {p:?}"))
             })?;
         }
-        let root = r.root.clone();
-        let cfg = self.browse_config();
+        let cfg = self.browse_config(&r.device);
+        let (service, at) = (self.clone(), r.clone());
         let listing = tokio::task::spawn_blocking(move || {
             let path = (!path.is_empty()).then_some(path);
-            gannet_core::receiver::browse::list_dir(addr, &cfg, &root, path.as_deref())
+            service.ask_peer(&at.from, &at.device, &cfg, |addr, cfg| {
+                gannet_core::receiver::browse::list_dir(addr, cfg, &at.root, path.as_deref())
+            })
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))?
@@ -4009,7 +4270,7 @@ fn tell_the_sender(inner: &Inner, job: &Job, outcome: &Outcome) {
     else {
         return;
     };
-    let Ok(addr) = resolve(&job.from) else {
+    let Some(addr) = job.sender_addr() else {
         return;
     };
     let peer = gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint);
@@ -4021,7 +4282,7 @@ fn run_job(
     job: &Arc<Job>,
     key: Option<Arc<LocalKey>>,
     expect: Option<[u8; 32]>,
-    from: &str,
+    reach: impl Fn() -> Result<SocketAddr, String>,
     root: String,
     sub: String,
     dest: &Path,
@@ -4032,7 +4293,7 @@ fn run_job(
 ) -> Outcome {
     let run = || -> Result<ReceiveReport, (String, bool)> {
         let local = |why: String| (why, false);
-        let addr = resolve(from).map_err(local)?;
+        let addr = reach().map_err(local)?;
         std::fs::create_dir_all(dest)
             .map_err(|e| local(format!("cannot create {}: {e}", dest.display())))?;
         if let Some(dir) = journal_path.parent() {
