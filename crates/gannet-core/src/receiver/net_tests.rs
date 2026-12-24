@@ -1426,6 +1426,32 @@ fn large_files_record_checkpoints_while_copying() {
     }
 }
 
+#[test]
+fn a_file_of_any_size_records_checkpoints_as_time_passes() {
+    let e = env(&[("frame.dpx", 100_000)]);
+    let run = |after| {
+        let mut j = Watched::default();
+        let cfg = ReceiveConfig {
+            streams: 1,
+            window: 20_000,
+            checkpoint_after: after,
+            ..Default::default()
+        };
+        let sink = DirectSink::new(&e.dst, 8192);
+        let r = receive(&e.remote(), &mut j, &mut StdFs::new(&e.dst), &sink, &cfg).unwrap();
+        assert_eq!((r.verified, r.resumed), (1, 0));
+        e.assert_mirrored();
+        fs::remove_file(e.dst.join("frame.dpx")).unwrap();
+        j.checkpoints.iter().map(|c| c.1).collect::<Vec<u64>>()
+    };
+    assert_eq!(run(Duration::from_secs(600)), [], "it arrived long before");
+    let offsets = run(Duration::ZERO);
+    assert!(!offsets.is_empty());
+    // Only where something new is on disk.
+    assert!(offsets.is_sorted_by(|a, b| a < b), "{offsets:?}");
+    assert!(offsets.iter().all(|o| o % 8192 == 0), "{offsets:?}");
+}
+
 /// The journal and `.partial` an interrupted run leaves: `at` bytes durable,
 /// then `tail` (what was written after the checkpoint, not trusted).
 fn interrupted(e: &Env, rel: &str, prefix: &[u8], at: u64, tail: &[u8]) -> MemJournal {
@@ -1542,6 +1568,23 @@ fn cutting_proxy(to: SocketAddr, cut: usize, after: usize) -> SocketAddr {
 
 #[test]
 fn a_dropped_link_keeps_the_checkpointed_part_for_the_next_run() {
+    dropped_link(&ReceiveConfig {
+        resume_min: 0,
+        checkpoint_every: 64 << 10,
+        ..Default::default()
+    });
+}
+
+/// Too small for checkpoints every so many bytes, but slow to arrive.
+#[test]
+fn a_dropped_link_keeps_the_part_of_a_smaller_file_too() {
+    dropped_link(&ReceiveConfig {
+        checkpoint_after: Duration::ZERO,
+        ..Default::default()
+    });
+}
+
+fn dropped_link(cfg: &ReceiveConfig) {
     let size = 300_000;
     let e = env(&[("big.mov", size)]);
     // Connection 0 lists the files, 1 fetches: cut it part way through.
@@ -1553,9 +1596,7 @@ fn a_dropped_link_keeps_the_checkpointed_part_for_the_next_run() {
     let cfg = ReceiveConfig {
         streams: 1,
         window: 20_000,
-        resume_min: 0,
-        checkpoint_every: 64 << 10,
-        ..Default::default()
+        ..cfg.clone()
     };
     let mut j = MemJournal::default();
     let run = |j: &mut MemJournal, remote: &Remote| {

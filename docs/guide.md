@@ -20,8 +20,9 @@ gannet copy --from sender-host:7700 --src scans/reel1 --dest E:\incoming\reel1
 
 `gannet` shows live progress and ends with a report (verified, skipped,
 failed). Running the same copy again resumes it: committed files are
-skipped and interrupted ones are fetched again. Files only get their final
-name once they are complete, verified (XXH3-128) and synced to disk.
+skipped, and an interrupted one continues from its last checkpoint, which gannet
+makes about every 10 seconds. Files only get their final name once they are complete,
+verified (XXH3-128) and synced to disk.
 `gannet jobs`, `gannet watch <id>` and `gannet cancel <id>` manage running jobs.
 `gannet ls --from sender-host:7700 [scans/reel1]` lists the sender's exports or
 a folder of one (both agents need protocol 6).

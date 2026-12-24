@@ -35,14 +35,15 @@ const SLOW_WAIT: u64 = 400_000;
 /// longer fit for the rest.
 const MOST_FAILURES: u32 = 32;
 
-/// When a writer makes a large file's `.partial` durable, and whether it
-/// reads finished files back.
+/// When a writer makes a file's `.partial` durable, and whether it reads
+/// finished files back.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Checkpoints {
-    /// Only for files at least this large.
+    /// Files at least this large: every `every` bytes.
     pub min: u64,
-    /// Every this many bytes.
     pub every: u64,
+    /// Files of any size: once this long has passed since the last time.
+    pub after: Duration,
     /// Read each finished file back from disk.
     pub read_back: bool,
 }
@@ -400,8 +401,10 @@ struct OpenFile {
     hasher: Hasher,
     /// Bytes written, with those there before.
     written: u64,
-    /// Where the next checkpoint is due.
+    /// Where the next checkpoint is due, for a large file.
     next_ckpt: u64,
+    /// When the last one was made (or the file opened), and where.
+    last_ckpt: (Instant, u64),
 }
 
 /// What could not be done with a file, and why.
@@ -429,6 +432,7 @@ impl OpenFile {
             hasher,
             written: at,
             next_ckpt: u64::MAX,
+            last_ckpt: (Instant::now(), at),
         };
         if size >= target.ckpt.min {
             open.next_ckpt = open.ckpt_after(target.ckpt.every);
@@ -445,13 +449,18 @@ impl OpenFile {
         self.hasher.update(data);
         self.written += data.len() as u64;
         self.writer.write(data).map_err(|e| ("write failed", e))?;
-        if self.written < self.next_ckpt || self.written >= self.file.entry.size {
+        let (when, before) = self.last_ckpt;
+        let due = self.written >= self.next_ckpt || when.elapsed() >= target.ckpt.after;
+        if !due || self.written >= self.file.entry.size {
             return Ok(None);
         }
-        self.next_ckpt = self.ckpt_after(target.ckpt.every);
+        if self.next_ckpt != u64::MAX {
+            self.next_ckpt = self.ckpt_after(target.ckpt.every);
+        }
         let _flushing = Counted::new(&target.flushing);
         let offset = self.writer.checkpoint().map_err(|e| ("sync failed", e))?;
-        Ok((offset > self.file.resume_at).then_some(offset))
+        self.last_ckpt = (Instant::now(), offset.max(before));
+        Ok((offset > before).then_some(offset))
     }
 
     /// All of it arrived: make it whole and, if asked, read it back.

@@ -135,10 +135,11 @@ alters data on purpose.
 **If something is interrupted.** Every step of every file is written to a
 journal (SQLite) next to the agent's settings. On the next start, gannet compares
 the journal with the disk and hashes files again where the journal alone can't
-settle it. Files of 1 GB and more continue from their last checkpoint, and the
-final hash still covers the whole file. The tests cut a copy off after every
-single operation, both as a crash and as a power loss, and check that no
-incomplete file ever has its real name.
+settle it. A file that was only partly copied continues from its last
+checkpoint, which gannet makes about every 10 seconds, and the final hash still
+covers the whole file. The tests cut a copy off after every single operation, both
+as a crash and as a power loss, and check that no incomplete file ever has its real
+name.
 
 **While it copies, the PC stays awake.** gannet keeps it from going to sleep by itself,
 on both PCs. The screen may turn off, and a closed laptop lid still sends most PCs to
