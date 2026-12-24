@@ -920,6 +920,7 @@ impl Job {
             bytes_to_read_back: get(&p.bytes_to_read_back),
             bytes_read_back: get(&p.bytes_read_back),
             streams: u32::try_from(get(&p.streams)).unwrap_or(u32::MAX),
+            sets_pace: self.is_running() && p.sets_pace.load(Ordering::Relaxed),
             elapsed_ms: match self.ended_ms.load(Ordering::Relaxed) {
                 0 => self.elapsed_ms(),
                 ended => ended,

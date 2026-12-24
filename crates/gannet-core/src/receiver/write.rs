@@ -27,6 +27,10 @@ const WRITE_QUEUE: usize = 8;
 /// what a disk or server has cached.
 const FLUSH_FACTOR: u32 = 10;
 
+/// Streams waited this long for one target lately, in µs, all together: it is
+/// slow enough to say so.
+const SLOW_WAIT: u64 = 400_000;
+
 /// This many files in a row that could not be written: the target is no
 /// longer fit for the rest.
 const MOST_FAILURES: u32 = 32;
@@ -60,6 +64,31 @@ pub(super) struct Shared<'a> {
     busy: AtomicU32,
     flushing: AtomicU32,
     lanes: Mutex<Vec<Weak<Lane>>>,
+    /// How long streams waited for its writers, in µs, and how it compares
+    /// (see [`judge_pace`]).
+    waited: AtomicU64,
+    score: AtomicU64,
+}
+
+/// Mark the one target that the others wait for, if there is one. Called
+/// about every second: what happened lately counts most.
+pub(super) fn judge_pace(targets: &[Shared<'_>]) {
+    let scores: Vec<u64> = targets
+        .iter()
+        .map(|t| {
+            let new = t.waited.swap(0, Ordering::Relaxed);
+            let score = t.score.load(Ordering::Relaxed) / 2 + new;
+            t.score.store(score, Ordering::Relaxed);
+            if t.live() { score } else { 0 }
+        })
+        .collect();
+    let several = targets.iter().filter(|t| t.live()).count() > 1;
+    for (n, t) in targets.iter().enumerate() {
+        let others = scores.iter().enumerate().filter(|(i, _)| *i != n);
+        let next = others.map(|(_, s)| *s).max().unwrap_or(0);
+        let slowest = several && scores[n] >= SLOW_WAIT && scores[n] / 3 > next;
+        t.progress.sets_pace.store(slowest, Ordering::Relaxed);
+    }
 }
 
 impl<'a> Shared<'a> {
@@ -76,6 +105,8 @@ impl<'a> Shared<'a> {
             busy: AtomicU32::new(0),
             flushing: AtomicU32::new(0),
             lanes: Mutex::default(),
+            waited: AtomicU64::new(0),
+            score: AtomicU64::new(0),
         }
     }
 
@@ -298,11 +329,14 @@ impl Lane {
                 break;
             }
             // Looks now and then whether the target was cancelled.
+            let since = Instant::now();
             s = self
                 .changed
                 .wait_timeout(s, Duration::from_millis(100))
                 .unwrap_or_else(|p| p.into_inner())
                 .0;
+            let waited = u64::try_from(since.elapsed().as_micros()).unwrap_or(0);
+            target.waited.fetch_add(waited, Ordering::Relaxed);
         }
         s.queue.push_back(cmd);
         drop(s);

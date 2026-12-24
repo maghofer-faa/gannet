@@ -999,6 +999,8 @@ message JobStatus {
   ChecksumList checksum_list = 46;
   // Set for a move to several targets.
   MoveState move_state = 47;
+  // While it runs: the other targets of the same copy wait for this one.
+  bool sets_pace = 48;
 }
 
 // A move to several targets deletes an original once all targets have it.

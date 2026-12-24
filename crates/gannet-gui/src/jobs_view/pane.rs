@@ -2,7 +2,7 @@
 //! and to, how far it is and its speed so far, then its files, options and
 //! log; a draft is set up here; what another PC offers is answered here.
 
-use gannet_api::v1::DropState;
+use gannet_api::v1::{DropState, JobStatus};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, IconName, Sizable as _,
     button::{Button, ButtonVariants as _},
@@ -43,7 +43,7 @@ impl JobsView {
             Some(card) if card.sent.is_some() => self.sent_pane(card, cx),
             Some(card) if card.outbound.is_some() => self.outbound_pane(card, cx),
             Some(card) if card.row.status == RowStatus::Draft => self.draft_pane(card, width, cx),
-            Some(card) => self.job_pane(card, cx),
+            Some(card) => self.job_pane(card, width, cx),
         };
         div()
             .id("detail-pane")
@@ -56,7 +56,7 @@ impl JobsView {
             .into_any_element()
     }
 
-    fn job_pane(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
+    fn job_pane(&self, card: &Card, width: f32, cx: &Context<'_, Self>) -> AnyElement {
         let row = &card.row;
         let source = card
             .job
@@ -78,29 +78,33 @@ impl JobsView {
             .gap_1()
             .child(div().min_w_0().truncate().child(source.clone()))
             .child(copy_path("from-copy", &source));
+        let head = if card.targets.is_empty() {
+            v_flex()
+                .flex_none()
+                .px_2()
+                .pt_1p5()
+                .gap_1()
+                .map(|this| {
+                    if card.is_check() {
+                        this.child(place("List", from, cx))
+                            .child(place("Files in", to, cx))
+                    } else {
+                        this.child(place("From", from, cx))
+                            .child(place("To", to, cx))
+                    }
+                })
+                .child(self.stats_line(card, cx))
+                .when(
+                    card.graph.as_ref().is_some_and(SpeedGraph::has_line),
+                    |this| this.child(self.graph.clone()),
+                )
+                .into_any_element()
+        } else {
+            self.targets_head(card, from, width, cx)
+        };
         v_flex()
             .size_full()
-            .child(
-                v_flex()
-                    .flex_none()
-                    .px_2()
-                    .pt_1p5()
-                    .gap_1()
-                    .map(|this| {
-                        if card.is_check() {
-                            this.child(place("List", from, cx))
-                                .child(place("Files in", to, cx))
-                        } else {
-                            this.child(place("From", from, cx))
-                                .child(place("To", to, cx))
-                        }
-                    })
-                    .child(self.stats_line(card, cx))
-                    .when(
-                        card.graph.as_ref().is_some_and(SpeedGraph::has_line),
-                        |this| this.child(self.graph.clone()),
-                    ),
-            )
+            .child(head)
             .child(
                 // Kept as it is while only the graph moves.
                 div().flex_1().min_h_0().child(
@@ -113,7 +117,7 @@ impl JobsView {
     }
 
     /// How far it is, or how it ended, with the commands that fit.
-    fn stats_line(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
+    pub(super) fn stats_line(&self, card: &Card, cx: &Context<'_, Self>) -> AnyElement {
         let row = &card.row;
         let id = row.id;
         let dim = cx.theme().muted_foreground;
@@ -181,6 +185,14 @@ impl JobsView {
                 .child(div().min_w_0().truncate().child(facts.join(" · ")))
                 .child(div().flex_1())
                 .child(div().flex_none().text_color(dim).child(how.join(" · ")))
+                .into_any_element();
+        }
+        if card.is_left_out() {
+            let text = "Left out: the move goes on without this target";
+            return line
+                .child(super::table::mark(card, cx))
+                .child(div().min_w_0().truncate().child(text))
+                .children(ended_time(card, cx))
                 .into_any_element();
         }
         // Why a failed copy failed, in words; the agent's own on hover.
@@ -273,7 +285,9 @@ impl JobsView {
                     )
                 },
             )
-            .when(row.resumable, |this| {
+            .children(self.leave_out_button(card, cx))
+            // One target of several has it in its own line.
+            .when(row.resumable && !self.is_listed_target(card), |this| {
                 this.child(
                     small_button(format!("resume-{id}"), resume_word(row.status)).on_click(
                         cx.listener(move |this, _, window, cx| this.resume(id, window, cx)),
@@ -285,19 +299,39 @@ impl JobsView {
 
     /// "2.1 TB free, 1.9 TB after this copy", while it runs.
     fn space_after(&self, card: &Card) -> Option<String> {
-        let job = (card.job.as_ref()).filter(|j| is_running(j) && !card.is_check())?;
-        let TargetSpace::There { free, .. } = *self.disk_space.get(job.dest.trim())? else {
-            return None;
-        };
-        let to_come = job.bytes_total.saturating_sub(job.bytes_done);
-        Some(match free.checked_sub(to_come) {
-            Some(after) if job.bytes_total > 0 => format!(
+        Some(match self.free_after(card)? {
+            (free, Some(after)) => format!(
                 "{} free, {} after this copy",
                 human_bytes(free),
                 human_bytes(after)
             ),
-            _ => format!("{} free", human_bytes(free)),
+            (free, None) => format!("{} free", human_bytes(free)),
         })
+    }
+
+    /// The bytes free at the target of a copy that runs, and once it is
+    /// done, as far as that is known.
+    pub(super) fn free_after(&self, card: &Card) -> Option<(u64, Option<u64>)> {
+        let job = (card.job.as_ref()).filter(|j| is_running(j) && !card.is_check())?;
+        let TargetSpace::There { free, .. } = *self.disk_space.get(job.dest.trim())? else {
+            return None;
+        };
+        let to_come = |j: &JobStatus| j.bytes_total.saturating_sub(j.bytes_done);
+        // Other targets of the same copy may fill the same disk.
+        let disk = crate::model::disk_of(&job.dest);
+        let others = (self.shown.iter().flat_map(|c| c.targets.iter()))
+            .filter_map(|t| t.job.as_ref())
+            .filter(|j| j.id != job.id && is_running(j))
+            .filter(|j| disk.is_some() && crate::model::disk_of(&j.dest) == disk);
+        let to_come = to_come(job) + others.map(to_come).sum::<u64>();
+        let after = free.checked_sub(to_come).filter(|_| job.bytes_total > 0);
+        Some((free, after))
+    }
+
+    /// Whether `card` is one line of the targets listed in the pane.
+    fn is_listed_target(&self, card: &Card) -> bool {
+        let row = self.shown.as_ref();
+        row.is_some_and(|r| r.targets.iter().any(|t| t.row.id == card.row.id))
     }
 
     /// Something this PC sent: to whom, where it stands, and Take back while
@@ -490,7 +524,7 @@ fn facts_pane(
 }
 
 /// "From  …" and "To  …", one under the other.
-fn place(label: &'static str, what: impl IntoElement, cx: &App) -> impl IntoElement {
+pub(super) fn place(label: &'static str, what: impl IntoElement, cx: &App) -> impl IntoElement {
     h_flex()
         .min_w_0()
         .h(px(22.))
@@ -516,7 +550,7 @@ fn copy_path(id: &'static str, path: &str) -> impl IntoElement {
         })
 }
 
-fn small_button(id: String, label: &'static str) -> Button {
+pub(super) fn small_button(id: String, label: &'static str) -> Button {
     Button::new(SharedString::from(id)).small().label(label)
 }
 
@@ -553,12 +587,7 @@ pub fn several_menu(menu: PopupMenu, n: usize, view: WeakEntity<JobsView>) -> Po
 
 /// A row's commands on right-click: the same as the toolbar and the pane
 /// offer, so none of them depends on the menu.
-pub fn row_menu(
-    menu: PopupMenu,
-    card: &Card,
-    view: WeakEntity<JobsView>,
-    link: AgentLink,
-) -> PopupMenu {
+pub fn row_menu(menu: PopupMenu, card: &Card, view: WeakEntity<JobsView>) -> PopupMenu {
     let row = &card.row;
     let id = row.id;
     let on_view = |f: fn(&mut JobsView, u64, &mut Window, &mut Context<'_, JobsView>)| {
@@ -627,11 +656,21 @@ pub fn row_menu(
             })
             .when_some(delete, |menu, delete| menu.separator().item(delete));
     }
-    menu.item(
-        PopupMenuItem::new("Open target folder")
-            .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest))),
-    )
-    .when(!row.running, |menu| {
+    let menu = if card.targets.is_empty() {
+        menu.item(
+            PopupMenuItem::new("Open target folder")
+                .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest))),
+        )
+    } else {
+        card.targets.iter().fold(menu, |menu, t| {
+            let dest = t.row.dest.clone();
+            menu.item(
+                PopupMenuItem::new(format!("Open {}", crate::model::fit_path(&dest, 40)))
+                    .on_click(move |_, _, cx| cx.open_with_system(std::path::Path::new(&dest))),
+            )
+        })
+    };
+    menu.when(!row.running, |menu| {
         menu.item(
             PopupMenuItem::new("Save checksums…")
                 .disabled(!can_save_checksums(card))
@@ -651,7 +690,7 @@ pub fn row_menu(
             .item(
                 PopupMenuItem::new("Pause")
                     .disabled(row.cancelling)
-                    .on_click(move |_, _, _| link.pause(id)),
+                    .on_click(on_view(|v, id, _, _| v.pause(id))),
             )
             .item(
                 PopupMenuItem::new("Cancel")
@@ -666,6 +705,9 @@ pub fn row_menu(
 /// Whether `card` is a copy that ran to its end, also one that left files
 /// out: there is a checksum for each file it copied.
 pub fn can_save_checksums(card: &Card) -> bool {
+    if !card.targets.is_empty() {
+        return card.targets.iter().any(can_save_checksums);
+    }
     (card.job.as_ref())
         .is_some_and(|j| j.state == gannet_api::v1::JobState::Done as i32 && !card.is_check())
 }
@@ -703,7 +745,9 @@ pub fn confirm_cancel_check(
 /// Whether Cancel does something for `card`: a job that runs or waits,
 /// something sent that nobody took yet, another PC's copy from this one.
 pub fn can_cancel(card: &Card) -> bool {
-    if card.sent.is_some() {
+    if !card.targets.is_empty() {
+        card.targets.iter().any(can_cancel)
+    } else if card.sent.is_some() {
         can_take_back(card)
     } else if let Some(o) = &card.outbound {
         !card.ended && !o.stopped
@@ -714,12 +758,18 @@ pub fn can_cancel(card: &Card) -> bool {
     }
 }
 
-/// Ask before cancelling job `id` (`name`): what was copied stays, and
-/// running it again continues where it stopped.
-pub fn confirm_cancel(link: AgentLink, id: u64, name: String, window: &mut Window, cx: &mut App) {
+/// Ask before cancelling `jobs`, the targets of one transfer (`name`): what
+/// was copied stays, and running it again continues where it stopped.
+pub fn confirm_cancel(
+    link: AgentLink,
+    jobs: Vec<u64>,
+    name: String,
+    window: &mut Window,
+    cx: &mut App,
+) {
     use gpui_kit::component::WindowExt as _;
     window.open_alert_dialog(cx, move |alert, _, _| {
-        let link = link.clone();
+        let (link, jobs) = (link.clone(), jobs.clone());
         alert
             .title(format!("Cancel {name}?"))
             .description(
@@ -730,7 +780,7 @@ pub fn confirm_cancel(link: AgentLink, id: u64, name: String, window: &mut Windo
             .cancel_text("Keep copying")
             .show_cancel(true)
             .on_ok(move |_, _, _| {
-                link.cancel(id);
+                jobs.iter().for_each(|id| link.cancel(*id));
                 true
             })
     });

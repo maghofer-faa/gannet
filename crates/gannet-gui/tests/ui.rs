@@ -64,6 +64,10 @@ struct FakeAgent {
     listed: Arc<Mutex<Vec<String>>>,
     /// Checks started; the last one is job 9, which has ended.
     checks: Arc<Mutex<Vec<gannet_api::v1::CheckFilesRequest>>>,
+    /// More jobs it has: the targets of a copy to several.
+    more: Arc<Mutex<Vec<JobStatus>>>,
+    /// Targets a move goes on without.
+    left_out: Arc<Mutex<Vec<u64>>>,
     /// Its version, when it is one started beside a window (else a service).
     version: Arc<Mutex<Option<String>>>,
 }
@@ -379,7 +383,11 @@ impl Agent for FakeAgent {
         let job = match r.into_inner().id {
             5 => self.done_job(),
             9 => ended_check(self.checks.lock().unwrap().last().unwrap()),
-            _ => self.job(),
+            id => {
+                let more = self.more.lock().unwrap();
+                let one = more.iter().find(|j| j.id == id).cloned();
+                one.unwrap_or_else(|| self.job())
+            }
         };
         Ok(Response::new(tokio_stream::once(Ok(job))))
     }
@@ -397,6 +405,7 @@ impl Agent for FakeAgent {
                     jobs.extend(ended_jobs());
                 }
                 jobs.extend(self.checks.lock().unwrap().last().map(ended_check));
+                jobs.extend(self.more.lock().unwrap().iter().cloned());
                 jobs
             },
         }))
@@ -420,8 +429,12 @@ impl Agent for FakeAgent {
         Ok(Response::new(JobRef { id: 7 }))
     }
 
-    async fn leave_out_target(&self, _: Request<JobRef>) -> Result<Response<LeftOut>, Status> {
-        Ok(Response::new(LeftOut::default()))
+    async fn leave_out_target(&self, r: Request<JobRef>) -> Result<Response<LeftOut>, Status> {
+        self.left_out.lock().unwrap().push(r.into_inner().id);
+        Ok(Response::new(LeftOut {
+            moved: 4,
+            ..Default::default()
+        }))
     }
 
     async fn resume_jobs(&self, r: Request<JobRefs>) -> Result<Response<JobRefs>, Status> {
@@ -4484,4 +4497,146 @@ async fn the_next_window_says_how_the_update_went(cx: &mut TestAppContext) {
     assert!(label.starts_with("gannet 99.0.0 is available"), "{label}");
     assert!(shown(cx, handle, "update-page"));
     assert!(!shown(cx, handle, "update-start"));
+}
+
+/// One target of a move to three.
+fn target_job(id: u64, place: u32, state: JobState) -> JobStatus {
+    JobStatus {
+        id,
+        state: state as i32,
+        from: "local".into(),
+        source: "/scans/reel9".into(),
+        dest: format!("/t{place}/reel9"),
+        files_total: 4,
+        bytes_total: 4_000,
+        files_done: 2,
+        bytes_done: 2_000,
+        elapsed_ms: 2_000,
+        sets_pace: place == 1,
+        error: match state {
+            JobState::Failed => "destination I/O error: it is gone".into(),
+            _ => String::new(),
+        },
+        request: Some(SubmitJobRequest {
+            local_source: "/scans/reel9".into(),
+            dest: format!("/t{place}"),
+            r#move: true,
+            group: "g".into(),
+            place,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+/// A transfer to three targets is one row. The pane lists them, its tabs
+/// follow the one selected, and commands are for one of them or for all.
+#[gpui_kit::test]
+async fn a_transfer_to_several_targets_is_one_row(cx: &mut TestAppContext) {
+    let agent = FakeAgent::default();
+    let jobs = |first, second, third| {
+        vec![
+            target_job(21, 0, first),
+            target_job(22, 1, second),
+            target_job(23, 2, third),
+        ]
+    };
+    *agent.more.lock().unwrap() = jobs(JobState::Running, JobState::Running, JobState::Failed);
+    let (handle, view, agent) = open_on(cx, "row", RecentPeers::default(), agent).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let ids = cx.read(|cx| view.read(cx).row_ids());
+    assert!(![21, 22, 23].iter().any(|id| ids.contains(id)), "{ids:?}");
+    let several = 1 << 58..1 << 59;
+    let row = (ids.into_iter().find(|id| several.contains(id))).expect("one for all");
+    let tabs = |cx: &mut TestAppContext| {
+        cx.read(|cx| view.read(cx).job_detail().read(cx).id().unwrap_or(0))
+    };
+
+    // The one that needs you is shown first.
+    click(cx, handle, &format!("job-row-{row}"));
+    assert_eq!(tabs(cx), 23);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find_by_label("3 targets, 1 failed").visible());
+        assert!(
+            window
+                .find_by_label("Running 50% \u{b7} 1 failed")
+                .visible()
+        );
+    })
+    .unwrap();
+    assert!(shown(cx, handle, "target-pace-22") && !shown(cx, handle, "target-pace-21"));
+    click(cx, handle, "target-21");
+    assert_eq!(tabs(cx), 21);
+    press(cx, handle, "alt-down");
+    assert_eq!(tabs(cx), 22);
+
+    // One of them, then all.
+    click(cx, handle, "target-pause-22");
+    wait_until(cx, "one to pause", |_| {
+        *agent.paused.lock().unwrap() == [22]
+    });
+    click(cx, handle, "tool-pause");
+    wait_until(cx, "both that run to pause", |_| {
+        *agent.paused.lock().unwrap() == [22, 21, 22]
+    });
+    click(cx, handle, "target-cancel-21");
+    assert!(agent.cancelled.lock().unwrap().is_empty(), "it asks");
+    click_label(cx, handle, "Cancel transfer");
+    wait_until(cx, "one to stop", |_| {
+        *agent.cancelled.lock().unwrap() == [21]
+    });
+
+    // Resume is for all that lack something, together. The tabs stay with
+    // the target, which is a new job now.
+    *agent.more.lock().unwrap() = jobs(JobState::Done, JobState::Paused, JobState::Failed);
+    wait_until(cx, "the news", |cx| shown(cx, handle, "target-resume-22"));
+    click(cx, handle, "tool-resume");
+    wait_until(cx, "both to resume", |_| {
+        *agent.resumed.lock().unwrap() == [22, 23]
+    });
+    *agent.more.lock().unwrap() = vec![
+        target_job(21, 0, JobState::Done),
+        target_job(122, 1, JobState::Running),
+        target_job(123, 2, JobState::Failed),
+    ];
+    wait_until(cx, "the tabs to follow", |cx| tabs(cx) == 122);
+    cx.read(|cx| assert_eq!(view.read(cx).selected(), Some(row), "the same row"));
+
+    // The move goes on without one, after a question.
+    assert!(!shown(cx, handle, "leave-out-122"), "it still copies");
+    click(cx, handle, "target-123");
+    click(cx, handle, "leave-out-123");
+    assert!(agent.left_out.lock().unwrap().is_empty(), "it asks");
+    click_label(cx, handle, "Move without it");
+    wait_until(cx, "the agent to hear", |_| {
+        *agent.left_out.lock().unwrap() == [123]
+    });
+
+    // Again, to the same three.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.copy_again(row, window, cx));
+    })
+    .unwrap();
+    settle(cx);
+    cx.read(|cx| {
+        let form = view.read(cx).new_copy_form().read(cx);
+        assert_eq!(form.values().dests(), ["/t0", "/t1", "/t2"]);
+    });
+
+    // Deleting it takes all three out of the list.
+    *agent.more.lock().unwrap() = jobs(JobState::Done, JobState::Done, JobState::Done);
+    wait_until(cx, "all to end", |cx| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find_by_label("Verified").is_some()
+        })
+        .unwrap()
+    });
+    click(cx, handle, &format!("job-row-{row}"));
+    press(cx, handle, "delete");
+    let left = cx.read(|cx| view.read(cx).row_ids());
+    assert!(![row, 21, 22, 23].iter().any(|id| left.contains(id)));
+    click(cx, handle, "undo-delete");
+    cx.read(|cx| assert!(view.read(cx).row_ids().contains(&row)));
 }

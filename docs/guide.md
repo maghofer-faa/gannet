@@ -168,6 +168,17 @@ target, and so does the row's own once everything has arrived. The buttons above
 folder**) are about the selected row. Escape closes the lower part; Enter, a
 double click or Ctrl+\ opens it again.
 
+A transfer to [several targets](#several-targets) is one row: "3 targets, 1 failed".
+It says **Verified** only once all of them are, and "2 of 3 verified" until then. The
+lower part lists the targets in place of the speed graph, each with how far it is, its
+speed and time, the space that will be free there, and its own **Pause**, **Cancel** and
+**Resume** or **Retry**; the others go on meanwhile. The files, log and options below are
+those of the target selected there (a click, or Alt+Up and Alt+Down). A target that the
+others wait for says that it "sets the pace". The buttons above the table are about all
+targets: **Resume** continues every one that lacks something, together, and **Open
+folder** opens the selected one. A failed target of a move can be left out with **Leave
+out…**: after a question, the originals are deleted without a copy there.
+
 The window says when a copy has ended, and the system does too while the window is not
 in front. That goes for copies on this PC, for those from another PC and for what
 another PC copied from this one, and it names that PC. Copies of one kind that run at the

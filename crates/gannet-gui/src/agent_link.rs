@@ -19,8 +19,9 @@ use gannet_api::v1::{
 };
 use gannet_api::v1::{
     AgentSettings, ConflictPolicy, DeviceAddress, DeviceList, GetAgentInfoRequest,
-    GetSettingsRequest, JobFiles, JobFilesRequest, JobRef, ListDevicesRequest, ListJobsRequest,
-    PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, SubmitJobRequest, Visibility,
+    GetSettingsRequest, JobFiles, JobFilesRequest, JobRef, JobRefs, LeftOut, ListDevicesRequest,
+    ListJobsRequest, PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, SubmitJobRequest,
+    Visibility,
 };
 use gannet_api::v1::{
     CheckFilesRequest, CheckPlan, ChecksumsPlan, PlanCheckRequest, PlanChecksumsRequest,
@@ -76,6 +77,10 @@ pub enum Command {
     Pause(u64),
     /// Run an ended job again; the new job's ID goes back on the channel.
     Resume(u64, oneshot::Sender<SubmitResult>),
+    /// Run ended targets of one copy again, together.
+    ResumeTogether(Vec<u64>, oneshot::Sender<SubmitResult>),
+    /// Go on with a move without this target.
+    LeaveOut(u64, oneshot::Sender<Result<LeftOut, String>>),
     /// Start a copy; the answer goes back on the channel.
     Submit(Box<SubmitJobRequest>, oneshot::Sender<SubmitResult>),
     /// Run an ended job again with decisions for its conflicts; the new
@@ -248,6 +253,31 @@ impl AgentLink {
         let (tx, rx) = oneshot::channel();
         if let Err(mpsc::error::SendError(Command::Resume(_, tx))) =
             self.commands.send(Command::Resume(id, tx))
+        {
+            let _ = tx.send(Err(LINK_ENDED.into()));
+        }
+        rx
+    }
+
+    /// Run ended targets `ids` of one copy again, together. The channel gets
+    /// the first new job's ID or an error.
+    pub fn resume_together(&self, ids: Vec<u64>) -> oneshot::Receiver<SubmitResult> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::ResumeTogether(_, tx))) =
+            self.commands.send(Command::ResumeTogether(ids, tx))
+        {
+            let _ = tx.send(Err(LINK_ENDED.into()));
+        }
+        rx
+    }
+
+    /// Go on with a move without target `id`: once the others have their
+    /// copies, the originals are deleted. The channel gets what was deleted
+    /// now, or an error.
+    pub fn leave_out(&self, id: u64) -> oneshot::Receiver<Result<LeftOut, String>> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::LeaveOut(_, tx))) =
+            self.commands.send(Command::LeaveOut(id, tx))
         {
             let _ = tx.send(Err(LINK_ENDED.into()));
         }
@@ -692,6 +722,29 @@ async fn serve(
                     });
                     tick.reset_immediately();
                 }
+                Command::ResumeTogether(ids, reply) => {
+                    let mut c = client.clone();
+                    let answer =
+                        tokio::time::timeout(SUBMIT_TIMEOUT, c.resume_jobs(JobRefs { ids })).await;
+                    let _ = reply.send(match answer {
+                        Ok(Ok(jobs)) => (jobs.into_inner().ids.first().copied())
+                            .ok_or_else(|| "the agent started nothing".to_owned()),
+                        Ok(Err(status)) => Err(status.message().to_owned()),
+                        Err(_) => Err("the agent did not answer in time".into()),
+                    });
+                    tick.reset_immediately();
+                }
+                Command::LeaveOut(id, reply) => {
+                    // It may delete many originals: the list goes on meanwhile.
+                    let mut c = client.clone();
+                    tokio::spawn(async move {
+                        let answer = c.leave_out_target(JobRef { id }).await;
+                        let _ = reply.send(match answer {
+                            Ok(left) => Ok(left.into_inner()),
+                            Err(status) => Err(status.message().to_owned()),
+                        });
+                    });
+                }
                 Command::Pause(id) => {
                     let mut c = client.clone();
                     let result = c.pause_job(JobRef { id }).await;
@@ -1067,7 +1120,11 @@ fn drain(
             Command::CheckFiles(_, reply)
             | Command::Submit(_, reply)
             | Command::Resolve(_, reply)
+            | Command::ResumeTogether(_, reply)
             | Command::Resume(_, reply) => {
+                let _ = reply.send(Err(why.to_owned()));
+            }
+            Command::LeaveOut(_, reply) => {
                 let _ = reply.send(Err(why.to_owned()));
             }
             Command::Pause(id) => {
