@@ -42,6 +42,9 @@ pub struct Settings {
     /// Ask where to put each accepted drop.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub ask_receive_folder: bool,
+    /// `false`: the PC may go to sleep by itself while files are copied.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keep_awake: Option<bool>,
 }
 
 /// Downloads/gannet in the home folder of the account the agent runs as.
@@ -295,6 +298,7 @@ mod tests {
             allowed_users: vec![],
             receive_folder: Some(tmp.path().join("in")),
             ask_receive_folder: true,
+            keep_awake: Some(false),
         };
         s.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

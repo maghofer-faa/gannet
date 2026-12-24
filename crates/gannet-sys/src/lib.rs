@@ -8,6 +8,7 @@
 #[cfg(windows)]
 pub mod access;
 pub mod aligned;
+pub mod awake;
 #[cfg(all(windows, feature = "context-menu"))]
 pub mod context_menu;
 pub mod direct;

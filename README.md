@@ -136,6 +136,10 @@ final hash still covers the whole file. The tests cut a copy off after every
 single operation, both as a crash and as a power loss, and check that no
 incomplete file ever has its real name.
 
+**While it copies, the PC stays awake.** gannet keeps it from going to sleep by itself,
+on both PCs. The screen may turn off, and a closed laptop lid still sends most PCs to
+sleep ([details](docs/guide.md#sleep)).
+
 **If a file already exists.** By default, a file with the same size and
 modification time is skipped, and one that differs is replaced. You can also
 keep both, never touch existing files, or be asked. `--compare-hash` compares

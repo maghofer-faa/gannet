@@ -41,8 +41,10 @@ use gannet_core::receiver::{
 };
 use gannet_core::sender::{Sender, StopListening};
 use gannet_core::sources::{Several, Source};
+use gannet_sys::awake::StayAwake;
 use tokio_stream::wrappers::ReceiverStream;
 
+use crate::awake::{self, Awake};
 use crate::check::{self, CheckSpec, Checking, Manifest};
 use crate::checksums::{self, Copied, SaveError};
 use crate::discovery::{self, Announcement, Discovery};
@@ -486,6 +488,24 @@ impl AgentBuilder {
                             break;
                         };
                         AgentService { inner }.retry_lost_copies();
+                    }
+                });
+        }
+        if lock(&service.inner.settings).keep_awake != Some(false) {
+            let weak = Arc::downgrade(&service.inner);
+            let _ = std::thread::Builder::new()
+                .name("gannet-awake".into())
+                .spawn(move || {
+                    let mut awake = Awake::new(|| StayAwake::new("gannet is copying files"));
+                    while let Some(inner) = weak.upgrade() {
+                        let copying = AgentService { inner }.is_copying();
+                        if let Some(e) = awake.set(copying, SystemTime::now()) {
+                            eprintln!(
+                                "cannot keep this PC awake while files are copied \
+                                 (it may go to sleep during a copy): {e}"
+                            );
+                        }
+                        std::thread::sleep(awake::TICK);
                     }
                 });
         }
@@ -1203,6 +1223,15 @@ impl AgentService {
         if let Some(d) = &self.inner.discovery {
             d.withdraw();
         }
+    }
+
+    /// Whether files are copied to or from this PC, or checked, right now.
+    /// Copies that wait (queued, paused, or for a PC that went away) are
+    /// not.
+    pub fn is_copying(&self) -> bool {
+        let jobs = lock(&self.inner.jobs);
+        jobs.values().any(|j| j.is_running() && !j.is_queued())
+            || self.inner.sender.as_ref().is_some_and(|s| s.is_sending())
     }
 
     /// Whether this PC trusts `fp`.
@@ -3040,6 +3069,7 @@ impl Agent for AgentService {
                 name: (!name.is_empty()).then_some(name),
                 listen: (!listen.is_empty()).then(|| listen.clone()),
                 visible: current.visible,
+                keep_awake: current.keep_awake,
                 exports,
                 audiences,
                 allowed_users,
