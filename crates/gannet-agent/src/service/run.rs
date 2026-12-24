@@ -282,7 +282,8 @@ impl Copying {
                 .collect(),
             // Each resume point flushes the file; over a share that stalls
             // the writes (a 2 GiB file: 165 MB/s with a point every 256
-            // MiB, 232 without). On a share, a crash costs at most 2 GiB.
+            // MiB, 232 without). There the point made every few seconds
+            // (`ReceiveConfig::checkpoint_after`) mostly comes first.
             checkpoint_every: Some(if on_network { 2 << 30 } else { 256 << 20 }),
             on_finished: Some({
                 let job = Arc::clone(job);

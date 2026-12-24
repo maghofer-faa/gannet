@@ -283,12 +283,18 @@ pub struct ReceiveConfig {
     pub decisions: HashMap<String, ConflictPolicy>,
     /// Which metadata to copy besides the modification time.
     pub metadata: MetaOptions,
-    /// Interrupted files at least this large continue where they stopped
-    /// instead of starting over (needs a protocol 5 sender).
+    /// Files at least this large get a point to continue from every
+    /// [`checkpoint_every`](Self::checkpoint_every) bytes. An interrupted
+    /// file continues from its last point instead of starting over (needs a
+    /// protocol 5 sender).
     pub resume_min: u64,
     /// For those files, make the `.partial` durable and record the point
     /// to continue from every this many bytes.
     pub checkpoint_every: u64,
+    /// Files of any size also get one once this long has passed since the
+    /// last: on a slow link a smaller file takes minutes too. Where files
+    /// arrive faster than this, it costs nothing.
+    pub checkpoint_after: Duration,
     /// Before committing a file, read it back from disk and check its hash
     /// again, to catch a disk or controller that corrupts data on the way
     /// down. Costs one extra read of every file on the destination.
@@ -354,6 +360,7 @@ impl Default for ReceiveConfig {
             metadata: MetaOptions::default(),
             resume_min: 1 << 30,
             checkpoint_every: 256 << 20,
+            checkpoint_after: Duration::from_secs(10),
             read_back: false,
             key: None,
             expect: crate::auth::Expect::Anyone,
@@ -631,6 +638,7 @@ pub fn receive_all<J: Journal + Send, F: DestFs + Send, P: PartialSink>(
                     .checkpoint_every
                     .unwrap_or(cfg.checkpoint_every)
                     .max(1),
+                after: cfg.checkpoint_after,
                 read_back: cfg.read_back,
             };
             let progress = t.options.progress.clone().unwrap_or_default();
