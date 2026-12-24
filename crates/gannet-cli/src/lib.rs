@@ -61,6 +61,11 @@ pub struct CopyArgs {
     /// left empty. Files not copied (skipped, kept, filtered) stay.
     #[arg(long = "move")]
     pub r#move: bool,
+    /// Once every file is in place, save a checksum list of them in the folder
+    /// they landed in, as `gannet checksums` does. A list that is there already
+    /// is never replaced.
+    #[arg(long)]
+    pub save_checksums: bool,
     #[command(flatten)]
     pub filter: FilterArgs,
 }
@@ -141,6 +146,7 @@ impl CopyArgs {
             verify: self.verify,
             no_auto_resume: self.no_auto_resume,
             move_sources: self.r#move,
+            save_checksums: self.save_checksums,
             filter: self.filter.spec(),
             source_picks: Vec::new(),
         })

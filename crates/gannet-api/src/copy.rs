@@ -45,6 +45,8 @@ pub struct CopySpec {
     pub no_auto_resume: bool,
     /// A local copy only: delete each original once its copy is verified.
     pub move_sources: bool,
+    /// Save a checksum list beside the files once they are all in place.
+    pub save_checksums: bool,
     /// Which files to copy.
     pub filter: FilterSpec,
     /// What is ticked in each of `local_sources`, in their order (none:
@@ -153,6 +155,7 @@ impl CopySpec {
             r#move: false,
             sent_item: String::new(),
             sent_by: String::new(),
+            save_checksums: self.save_checksums,
         }
     }
 }

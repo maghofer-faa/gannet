@@ -80,7 +80,8 @@ gannet copy --from scanner:7700 --src scans/reel1 --dest E:\incoming\reel1
 After a copy, **Save checksums…** (right-click on the finished transfer, or
 `gannet checksums JOB`) writes a text file with the checksum of every copied
 file. It is in the format of `xxh128sum`, so the files can be checked with it
-anywhere, also without gannet.
+anywhere, also without gannet. **Save checksums when done** (`--save-checksums`)
+does that by itself at the end of a copy.
 
 **Check files…** (or `gannet check LIST`) reads files again, now or in ten years,
 and compares them with such a list: one that gannet saved, or one made by `xxhsum`,

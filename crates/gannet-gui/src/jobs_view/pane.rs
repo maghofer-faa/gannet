@@ -128,7 +128,17 @@ impl JobsView {
             .min_h(px(24.));
         if let Some(job) = card.job.as_ref().filter(|j| running && j.bytes_total > 0) {
             let speed = card.pace.as_ref().and_then(Pace::speed);
-            let mut facts = vec![if row.reading_back {
+            let mut facts = vec![if row.saving_list {
+                match crate::model::list_bytes(job) {
+                    Some((read, all)) => format!(
+                        "All copied \u{b7} reading files that were already there for the \
+                         checksum list, {} of {}",
+                        human_bytes(read),
+                        human_bytes(all)
+                    ),
+                    None => "All copied \u{b7} saving the checksum list".to_owned(),
+                }
+            } else if row.reading_back {
                 format!(
                     "{} of {} read back",
                     human_bytes(job.bytes_read_back),

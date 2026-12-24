@@ -26,7 +26,9 @@ use gannet_api::v1::{
     PairingState, PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, TrustedList,
 };
 use gannet_api::v1::{CheckFilesRequest, CheckResult, JobFile, JobFilesRequest};
-use gannet_api::v1::{ChecksumFormat, SaveChecksumsRequest, SaveChecksumsUpdate, SavedChecksums};
+use gannet_api::v1::{
+    ChecksumFormat, ChecksumList, SaveChecksumsRequest, SaveChecksumsUpdate, SavedChecksums,
+};
 use gannet_cli::CopyArgs;
 use tokio_stream::StreamExt;
 
@@ -243,6 +245,15 @@ fn progress_line(s: &JobStatus) -> String {
         .filter(|_| s.state == JobState::Done as i32)
     {
         return check_counts(check);
+    }
+    if let Some(list) = s.checksum_list.as_ref().filter(|l| l.saving) {
+        return saving_line(&SaveChecksumsUpdate {
+            files_done: list.files_done,
+            files_total: list.files_total,
+            bytes_read: list.bytes_read,
+            bytes_to_read: list.bytes_to_read,
+            saved: None,
+        });
     }
     let secs = (s.elapsed_ms as f64 / 1000.0).max(0.001);
     format!(
@@ -481,6 +492,9 @@ fn report(s: &JobStatus) -> ExitCode {
                     println!("NOT MOVED {}: {}", f.path, f.reason);
                 }
             }
+            if let Some(line) = s.checksum_list.as_ref().and_then(list_line) {
+                println!("{line}");
+            }
             if !s.conflicts.is_empty() {
                 println!(
                     "decide with: gannet resolve {} --overwrite | --skip | --rename [--path PATH]...",
@@ -526,6 +540,31 @@ fn report(s: &JobStatus) -> ExitCode {
         println!("report: {}", s.report_path);
     }
     code
+}
+
+/// What became of the checksum list a job saved by itself.
+fn list_line(l: &ChecksumList) -> Option<String> {
+    if !l.error.is_empty() {
+        return Some(format!("WARNING no checksum list was saved: {}", l.error));
+    }
+    if l.path.is_empty() {
+        return None;
+    }
+    let mut line = format!(
+        "checksum list: {} ({} {}",
+        l.path,
+        thousands(l.files),
+        if l.files == 1 { "file" } else { "files" }
+    );
+    if l.left_out > 0 {
+        line += &format!(", {} left out", thousands(l.left_out));
+    }
+    line += if l.was_there {
+        "; it was there already and says the same)"
+    } else {
+        ")"
+    };
+    Some(line)
 }
 
 /// `gannet info` output.

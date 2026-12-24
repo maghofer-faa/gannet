@@ -82,6 +82,75 @@ pub struct Saved {
     pub left_out: Vec<(String, String)>,
 }
 
+/// The list a copy saves by itself at its end: how far it is, or what became
+/// of it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ListNote {
+    /// Set while it is made.
+    #[serde(skip)]
+    pub saving: Option<Progress>,
+    /// Where it is.
+    pub path: String,
+    /// See [`Saved`].
+    pub files: u64,
+    /// See [`Saved`].
+    pub files_read: u64,
+    /// How many of the copy's files are not in it.
+    pub left_out: u64,
+    /// The same list was there before.
+    pub was_there: bool,
+    /// Why there is none.
+    pub error: String,
+    /// Milliseconds it took.
+    pub took_ms: u64,
+}
+
+impl From<ListNote> for gannet_api::v1::ChecksumList {
+    fn from(n: ListNote) -> Self {
+        let p = n.saving.unwrap_or_default();
+        Self {
+            saving: n.saving.is_some(),
+            files_done: p.files_done,
+            files_total: p.files_total,
+            bytes_read: p.bytes_read,
+            bytes_to_read: p.bytes_to_read,
+            path: n.path,
+            files: n.files,
+            files_read: n.files_read,
+            left_out: n.left_out,
+            was_there: n.was_there,
+            error: n.error,
+            took_ms: n.took_ms,
+        }
+    }
+}
+
+/// Files a copy did not put in place, and why: those that failed, changed
+/// meanwhile, wait for a decision, or were kept as they were.
+pub fn not_copied(
+    failed: impl IntoIterator<Item = (String, String)>,
+    flagged: impl IntoIterator<Item = (String, String)>,
+    conflicts: impl IntoIterator<Item = String>,
+    kept: impl IntoIterator<Item = String>,
+) -> HashMap<String, String> {
+    let failed = failed
+        .into_iter()
+        .map(|(path, why)| (path, format!("failed: {why}")));
+    let flagged = flagged
+        .into_iter()
+        .map(|(path, why)| (path, format!("changed during the copy: {why}")));
+    let conflicts = conflicts.into_iter().map(|path| {
+        let why = "differs from the source and waits for a decision";
+        (path, why.to_owned())
+    });
+    let kept = kept.into_iter().map(|path| {
+        let why = "was there before, differs from the source and was kept";
+        (path, why.to_owned())
+    });
+    failed.chain(flagged).chain(conflicts).chain(kept).collect()
+}
+
 /// Why nothing was saved.
 #[derive(Debug, thiserror::Error)]
 pub enum SaveError {
@@ -128,23 +197,62 @@ impl Copied {
     pub fn plan(&self, folder: Option<&Path>) -> Result<Plan, SaveError> {
         let records = self.records()?;
         let folder = folder.unwrap_or(&self.dest);
-        let name = list_name(&self.dest, self.filter.several, &records);
-        let named = |n: u32| {
+        let path = self
+            .names(folder, &records)
+            .find(|p| std::fs::symlink_metadata(p).is_err())
+            .ok_or_else(|| self.no_name(folder, &records))?;
+        Ok(Plan {
+            base: base_of(&self.dest, folder).0,
+            path,
+        })
+    }
+
+    /// The names a list in `folder` can have, the best one first.
+    fn names(&self, folder: &Path, records: &[FileRecord]) -> impl Iterator<Item = PathBuf> {
+        let name = list_name(&self.dest, self.filter.several, records);
+        let folder = folder.to_owned();
+        (1..1000).map(move |n: u32| {
             let n = if n == 1 {
                 String::new()
             } else {
                 format!(" ({n})")
             };
             folder.join(format!("{name}{n}.{}", list::EXTENSION))
-        };
-        let path = (1..1000)
-            .map(named)
-            .find(|p| std::fs::symlink_metadata(p).is_err())
-            .ok_or_else(|| SaveError::Exists(named(1)))?;
-        Ok(Plan {
-            base: base_of(&self.dest, folder).0,
-            path,
         })
+    }
+
+    /// All of [`names`](Self::names) are taken.
+    fn no_name(&self, folder: &Path, records: &[FileRecord]) -> SaveError {
+        SaveError::Exists(self.names(folder, records).next().unwrap_or_default())
+    }
+
+    /// Write the list into the target folder, under the first free name. If a
+    /// list there says the same already, that one stays as it is, and `true`
+    /// comes with it. `tell` as for [`save`](Self::save).
+    pub fn save_beside(
+        &self,
+        tell: &mut dyn FnMut(Progress) -> bool,
+    ) -> Result<(Saved, bool), SaveError> {
+        let records = self.records()?;
+        let (lines, mut saved) = self.make(&records, &self.dest, tell)?;
+        for path in self.names(&self.dest, &records) {
+            saved.plan.path.clone_from(&path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(m) if m.is_file() && m.len() == lines.len() as u64 => {
+                    if std::fs::read(&path).is_ok_and(|there| same_lines(&there, &lines)) {
+                        return Ok((saved, true));
+                    }
+                }
+                Ok(_) => {}
+                Err(_) => match write_new(&path, &lines) {
+                    Ok(()) => return Ok((saved, false)),
+                    // Another copy was faster.
+                    Err(SaveError::Exists(_)) => {}
+                    Err(e) => return Err(e),
+                },
+            }
+        }
+        Err(self.no_name(&self.dest, &records))
     }
 
     /// Write the list to `path`. `tell` hears how far it is and says
@@ -167,15 +275,27 @@ impl Copied {
             return Err(cannot_write(io::ErrorKind::NotADirectory.into()));
         }
 
-        let records = self.records()?;
+        let (lines, mut saved) = self.make(&self.records()?, folder, tell)?;
+        path.clone_into(&mut saved.plan.path);
+        write_new(path, &lines)?;
+        Ok(saved)
+    }
+
+    /// The text of a list in `folder`, and what is in it (with no path yet).
+    fn make(
+        &self,
+        records: &[FileRecord],
+        folder: &Path,
+        tell: &mut dyn FnMut(Progress) -> bool,
+    ) -> Result<(Vec<u8>, Saved), SaveError> {
         let mut progress = Progress {
             files_total: records.len() as u64,
             ..Default::default()
         };
-        let found = self.look_up(&records, &mut progress, tell)?;
+        let found = self.look_up(records, &mut progress, tell)?;
         progress.bytes_to_read = found
             .iter()
-            .zip(&records)
+            .zip(records)
             .filter(|(f, _)| matches!(f, Found::ToRead))
             .map(|(_, r)| r.entry.size)
             .sum();
@@ -184,14 +304,14 @@ impl Copied {
         let mut lines = Vec::new();
         let mut saved = Saved {
             plan: Plan {
-                path: path.to_owned(),
+                path: PathBuf::new(),
                 base,
             },
             files: 0,
             files_read: 0,
             left_out: Vec::new(),
         };
-        for (found, r) in found.into_iter().zip(&records) {
+        for (found, r) in found.into_iter().zip(records) {
             let rel = &r.entry.rel_path;
             let found = match found {
                 Found::ToRead => {
@@ -215,7 +335,7 @@ impl Copied {
             match found {
                 Found::Listed(hash) => {
                     list::write_line(&mut lines, &format!("{prefix}{rel}"), &hash)
-                        .map_err(cannot_write)?;
+                        .expect("memory takes it");
                     saved.files += 1;
                 }
                 Found::LeftOut(why) => saved.left_out.push((rel.clone(), why)),
@@ -231,8 +351,7 @@ impl Copied {
         if !tell(progress) {
             return Err(SaveError::Stopped);
         }
-        write_new(path, &lines)?;
-        Ok(saved)
+        Ok((lines, saved))
     }
 
     /// What there is of each file at the target now.
@@ -372,6 +491,16 @@ fn base_of(dest: &Path, folder: &Path) -> (PathBuf, String) {
     }
 }
 
+/// Whether two lists have the same lines, in whatever order.
+fn same_lines(a: &[u8], b: &[u8]) -> bool {
+    let sorted = |text: &[u8]| {
+        let mut lines: Vec<_> = text.split(|b| *b == b'\n').map(<[u8]>::to_vec).collect();
+        lines.sort_unstable();
+        lines
+    };
+    a == b || sorted(a) == sorted(b)
+}
+
 /// Write a file that is there completely or not at all, and never in the
 /// place of another.
 fn write_new(path: &Path, data: &[u8]) -> Result<(), SaveError> {
@@ -379,8 +508,11 @@ fn write_new(path: &Path, data: &[u8]) -> Result<(), SaveError> {
         path: path.to_owned(),
         why: e.to_string(),
     };
+    // Apart from what another job writes at the same time.
+    static WRITTEN: AtomicUsize = AtomicUsize::new(0);
+    let n = WRITTEN.fetch_add(1, Ordering::Relaxed);
     let mut name = path.file_name().unwrap_or_default().to_owned();
-    name.push(format!(".{}.tmp", std::process::id()));
+    name.push(format!(".{}-{n}.tmp", std::process::id()));
     let tmp = path.with_file_name(name);
     let written = std::fs::File::create(&tmp).and_then(|mut f| {
         f.write_all(data)?;
@@ -632,6 +764,43 @@ mod tests {
         let r = c.save(&path, &mut |_| true);
         assert!(matches!(r, Err(SaveError::Nothing(_))), "{r:?}");
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_list_beside_the_files_is_saved_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let c = copied(tmp.path(), &[("a.mov", b"aa", DONE), ("b.mov", b"b", DONE)]);
+        let lists = || {
+            let files = std::fs::read_dir(&c.dest).unwrap();
+            files
+                .filter(|f| {
+                    let name = f.as_ref().unwrap().file_name();
+                    name.to_string_lossy().contains("xxh128")
+                })
+                .count()
+        };
+        // Whoever stops it gets no list, and no part of one.
+        assert!(matches!(
+            c.save_beside(&mut |_| false),
+            Err(SaveError::Stopped)
+        ));
+        assert_eq!(lists(), 0);
+        let (first, was_there) = c.save_beside(&mut |_| true).unwrap();
+        assert!(!was_there && first.plan.path.ends_with("Archive.xxh128"));
+        // The same lines in another order are the same list.
+        let text = std::fs::read_to_string(&first.plan.path).unwrap();
+        let turned: String = text.lines().rev().map(|l| format!("{l}\n")).collect();
+        assert_ne!(text, turned);
+        std::fs::write(&first.plan.path, turned).unwrap();
+        let (again, was_there) = c.save_beside(&mut |_| true).unwrap();
+        assert!(was_there && again.plan.path == first.plan.path);
+        // Another list stays, and so does whatever else has the name.
+        std::fs::write(&first.plan.path, "mine").unwrap();
+        std::fs::create_dir(c.dest.join("Archive (2).xxh128")).unwrap();
+        let (third, was_there) = c.save_beside(&mut |_| true).unwrap();
+        assert!(!was_there && third.plan.path.ends_with("Archive (3).xxh128"));
+        assert_eq!(std::fs::read(&first.plan.path).unwrap(), b"mine");
+        assert_eq!(lists(), 3);
     }
 
     #[test]

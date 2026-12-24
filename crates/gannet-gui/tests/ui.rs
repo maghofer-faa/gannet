@@ -1285,9 +1285,11 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
     click(cx, handle, &format!("opt-created-{draft}"));
     click(cx, handle, &format!("opt-verify-{draft}"));
     click(cx, handle, &format!("opt-resume-{draft}"));
+    click(cx, handle, &format!("opt-checksums-{draft}"));
     cx.read(|cx| {
         let v = form.read(cx).values();
         assert!(v.no_auto_resume && v.verify && v.keep_created && !v.keep_attributes);
+        assert!(v.save_checksums);
     });
     // If files exist: Rename, one click on the card.
     click(cx, handle, &format!("opt-policy-rename-{draft}"));
@@ -1324,6 +1326,7 @@ async fn new_copy_submits_what_gannet_copy_would(cx: &mut TestAppContext) {
         "--keep-created",
         "--verify",
         "--no-auto-resume",
+        "--save-checksums",
         "--on-conflict",
         "rename",
     ])
