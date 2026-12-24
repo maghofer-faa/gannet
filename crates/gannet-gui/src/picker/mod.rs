@@ -1549,7 +1549,7 @@ impl FilePicker {
             .child(div().min_w_0().truncate().child(name))
             .when_some(
                 match row {
-                    Row::Frames(f) => Some(f.text()),
+                    Row::Frames(f) => Some(frames::frames_text(f)),
                     Row::One(_) => None,
                 },
                 |this, text| {

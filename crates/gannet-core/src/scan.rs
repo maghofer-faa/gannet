@@ -119,7 +119,8 @@ pub fn join_rel(root: &Path, rel: &str) -> PathBuf {
 pub enum ScanIssue {
     /// The path cannot be transferred as named.
     BadPath {
-        /// Path relative to the root, lossily converted for display.
+        /// Path relative to the root, lossily converted for display. A
+        /// folder ends with `/`.
         path: String,
         /// What is wrong with it.
         problem: PathProblem,
@@ -184,12 +185,13 @@ impl Manifest {
     }
 }
 
-fn issue_path(i: &ScanIssue) -> &str {
-    match i {
-        ScanIssue::BadPath { path, .. }
-        | ScanIssue::Skipped { path }
-        | ScanIssue::Io { path, .. } => path,
-        ScanIssue::CaseCollision { first, .. } => first,
+impl ScanIssue {
+    /// The entry it is about (the first of two that collide).
+    pub fn path(&self) -> &str {
+        match self {
+            Self::BadPath { path, .. } | Self::Skipped { path } | Self::Io { path, .. } => path,
+            Self::CaseCollision { first, .. } => first,
+        }
     }
 }
 
@@ -307,7 +309,7 @@ fn scan_until(
     }
     let mut issues = w.issues;
     // read_dir order is unspecified; keep reports stable.
-    issues.sort_by(|a, b| issue_path(a).cmp(issue_path(b)));
+    issues.sort_by(|a, b| a.path().cmp(b.path()));
     Ok(issues)
 }
 
@@ -338,7 +340,7 @@ pub(crate) fn scan_several<'a>(
         }
     }
     let mut issues = w.issues;
-    issues.sort_by(|a, b| issue_path(a).cmp(issue_path(b)));
+    issues.sort_by(|a, b| a.path().cmp(b.path()));
     issues
 }
 
@@ -440,7 +442,11 @@ impl Walker<'_> {
             if meta.is_dir() {
                 match check_component(name) {
                     Ok(()) => self.walk(&entry.path(), &format!("{rel}/")),
-                    Err(problem) => self.issues.push(ScanIssue::BadPath { path: rel, problem }),
+                    // All that is in it is left out too.
+                    Err(problem) => self.issues.push(ScanIssue::BadPath {
+                        path: format!("{rel}/"),
+                        problem,
+                    }),
                 }
             } else if meta.is_file() {
                 match validate_rel_path(&rel) {

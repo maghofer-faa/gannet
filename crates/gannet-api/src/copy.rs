@@ -11,6 +11,7 @@ use std::time::SystemTime;
 pub use gannet_core::conflict::ConflictPolicy;
 use gannet_core::filter::{self, Glob};
 pub use gannet_core::filter::{FrameRange, Picks};
+pub use gannet_core::frames::{Frames, sequences};
 
 use crate::v1::{ConflictPolicy as ApiConflict, Filter, Pick, SubmitJobRequest};
 

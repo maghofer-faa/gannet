@@ -39,13 +39,15 @@ pub use gannet_sys::direct::is_network_path;
 
 use crate::auth::{self, Fingerprint, LocalKey};
 use crate::filter::Filter;
+use crate::frames::GapFinder;
 use crate::hash::{Digest, Hasher};
+use crate::issues::Issues;
 use crate::manifest::{FileId, ManifestEntry, UnixNanos};
 use crate::proto::{
     self, ErrorCode, Frame, FrameReader, MAX_CHUNK, Msg, ProtoError, WireEntry, WireMeta,
     write_data, write_msg,
 };
-use crate::scan::{Found, join_rel, to_unix_nanos};
+use crate::scan::{Found, ScanIssue, join_rel, to_unix_nanos};
 use crate::sources::Source;
 
 /// Sender settings.
@@ -253,6 +255,8 @@ struct JobStats {
     wanted: std::sync::OnceLock<(u64, u64)>,
     /// Stopped on this PC: every read is refused from now on.
     stopped: AtomicBool,
+    /// How it ended, once the receiver said so.
+    end: std::sync::OnceLock<proto::CopyEnd>,
 }
 
 /// Ended jobs [`Sender::outbound`] keeps listing.
@@ -283,6 +287,11 @@ pub struct OutboundJob {
     pub stopped: bool,
     /// The receiver is done with it (finished, stopped or gone).
     pub ended: bool,
+    /// The receiver says how it ended (protocol 13, with a key), and what
+    /// it said. It says so a little after `ended`, and not at all if it
+    /// lost the connection.
+    pub tells_end: bool,
+    pub end: Option<proto::CopyEnd>,
 }
 
 /// Why a read of a stopped job is refused.
@@ -627,6 +636,10 @@ impl Sender {
                         }
                         write_msg(&mut conn, &Msg::Ack)?;
                     }
+                    Msg::CopyEnded { job, end } if version >= proto::ENDED_VERSION => {
+                        self.copy_ended(job, peer, end);
+                        write_msg(&mut conn, &Msg::Ack)?;
+                    }
                     _ => break,
                 }
                 next = match fr.read(&mut conn) {
@@ -645,7 +658,7 @@ impl Sender {
 
         let job = match next {
             Msg::OpenJob { root, sub_path } => {
-                match self.open_job(&root, sub_path.as_deref(), peer, from) {
+                match self.open_job(&root, sub_path.as_deref(), peer, from, version) {
                     Ok((job, target)) => {
                         if let (Some(token), Some(peer), Some(h)) =
                             (proto::drop_token(&root), peer, &self.cfg.drops)
@@ -882,12 +895,13 @@ impl Sender {
         match scanned {
             Ok(issues) => {
                 send_empty_dirs(conn, &mut empty_dirs, version)?;
+                let skipped = send_issues(conn, &issues, &filter, folder, version)?;
                 write_msg(
                     conn,
                     &Msg::FileList {
                         entries: batch,
                         last: true,
-                        skipped: issues.len() as u64,
+                        skipped,
                     },
                 )
             }
@@ -910,6 +924,7 @@ impl Sender {
         sub: Option<&str>,
         peer: Option<Fingerprint>,
         from: Option<SocketAddr>,
+        version: u32,
     ) -> Result<(Arc<Job>, Source), (ErrorCode, String)> {
         let no_scan = |why: String| {
             (
@@ -975,6 +990,8 @@ impl Sender {
                     started_unix: job.started_unix,
                     stopped: false,
                     ended: false,
+                    tells_end: peer.is_some() && version >= proto::ENDED_VERSION,
+                    end: None,
                 },
             });
             // Keep the running ones and the last few that ended.
@@ -1031,6 +1048,7 @@ impl Sender {
                     bytes_sent: e.stats.bytes_sent.load(Ordering::Relaxed),
                     stopped: e.stats.stopped.load(Ordering::Relaxed),
                     ended: e.job.strong_count() == 0,
+                    end: e.stats.end.get().copied(),
                     ..e.info.clone()
                 }
             })
@@ -1041,6 +1059,17 @@ impl Sender {
     pub fn is_sending(&self) -> bool {
         let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
         jobs.values().any(|job| job.strong_count() > 0)
+    }
+
+    /// `peer` says how its copy `id` ended. One that is not its own, or no
+    /// longer listed, is ignored.
+    fn copy_ended(&self, id: u64, peer: Option<Fingerprint>, end: proto::CopyEnd) {
+        let outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+        let own = |e: &&OutboundEntry| e.info.id == id && peer.is_some() && e.info.peer == peer;
+        if let Some(e) = outbound.iter().find(own) {
+            // Said once.
+            let _ = e.stats.end.set(end);
+        }
     }
 
     /// Stop job `id`: every read of it is refused from now on (the
@@ -1103,9 +1132,19 @@ impl Sender {
             Source::One(target) => folder_of(job.sub.as_deref(), target),
             Source::Several(_) => None,
         };
+        // Only this side knows what a drop leaves out.
+        let mut gaps = (version >= proto::FRAMES_VERSION && proto::drop_token(&job.root).is_some())
+            .then(|| GapFinder::new(job.filter.frames, matches!(target, Source::Several(_))));
         let mut next_id: FileId = 0;
         let scanned = target.scan(|found| {
-            if failed.is_some() || left_out(&job.filter, folder, &found) {
+            if failed.is_some() {
+                return;
+            }
+            let out = left_out(&job.filter, folder, &found);
+            if let (Some(gaps), Found::File(e)) = (&mut gaps, &found) {
+                gaps.add(&e.rel_path, !out);
+            }
+            if out {
                 return;
             }
             if !self.cfg.scan_delay.is_zero() {
@@ -1158,12 +1197,23 @@ impl Sender {
                 .store(entries.iter().map(|e| e.size).sum(), Ordering::Relaxed);
         }
         untold += send_empty_dirs(conn, &mut empty_dirs, version)?;
+        let skipped = send_issues(conn, &issues, &job.filter, folder, version)?;
+        if let Some(found) = gaps.map(GapFinder::finish).filter(|f| f.sequences > 0) {
+            write_msg(
+                conn,
+                &Msg::MissingFrames {
+                    named: found.named,
+                    sequences: found.sequences,
+                    frames: found.frames,
+                },
+            )?;
+        }
         write_msg(
             conn,
             &Msg::ManifestBatch {
                 entries: pending.iter().map(WireEntry::from).collect(),
                 last: true,
-                skipped: issues.len() as u64 + untold,
+                skipped: skipped + untold,
             },
         )?;
         send_meta(conn, &pending, version)?;
@@ -1216,6 +1266,24 @@ fn send_empty_dirs(
     }
     write_msg(conn, &Msg::EmptyDirs { paths })?;
     Ok(0)
+}
+
+/// Name what a scan of `folder` of a root left out, to a receiver that knows
+/// of it. What `filter` does not offer is not named, and not counted. Returns
+/// how many entries are left out.
+fn send_issues(
+    conn: &mut impl Write,
+    found: &[ScanIssue],
+    filter: &Filter,
+    folder: Option<&str>,
+    version: u32,
+) -> Result<u64, ProtoError> {
+    let issues = Issues::of(found, |path| filter.wants(&in_root(folder, path)));
+    let left_out = issues.left_out_total;
+    if version >= proto::ISSUES_VERSION && !issues.is_empty() {
+        write_msg(conn, &Msg::from(issues))?;
+    }
+    Ok(left_out)
 }
 
 /// Protocol 4: the metadata of the batch just sent.
@@ -1844,6 +1912,7 @@ mod tests {
         version: u32,
         metas: Vec<WireMeta>,
         empty_dirs: Vec<String>,
+        issues: Vec<Msg>,
         /// What the last batch said.
         skipped: u64,
     }
@@ -1872,6 +1941,7 @@ mod tests {
                 version,
                 metas: Vec::new(),
                 empty_dirs: Vec::new(),
+                issues: Vec::new(),
                 skipped: 0,
             };
             c.send(&Msg::Hello {
@@ -1941,6 +2011,9 @@ mod tests {
             loop {
                 match self.recv() {
                     Got::Msg(Msg::EmptyDirs { paths }) => self.empty_dirs.extend(paths),
+                    Got::Msg(m @ (Msg::Issues { .. } | Msg::MissingFrames { .. })) => {
+                        self.issues.push(m)
+                    }
                     Got::Msg(Msg::ManifestBatch {
                         entries: e,
                         last,
@@ -2218,6 +2291,79 @@ mod tests {
         assert_eq!(c.open(None).1.len(), FILES.len());
         assert!(c.empty_dirs.is_empty());
         assert_eq!(c.skipped, 3);
+    }
+
+    #[test]
+    fn what_is_left_out_is_named_or_only_counted_for_older_peers() {
+        let f = fixture(2);
+        fs::write(f.root.join("reel").join("x.dpx.partial"), b"x").unwrap();
+        let mut c = Client::connect(f.addr);
+        assert_eq!(c.open(None).1.len(), FILES.len());
+        assert_eq!(c.skipped, 1);
+        let [
+            Msg::Issues {
+                named,
+                left_out: 1,
+                warnings: 0,
+            },
+        ] = &c.issues[..]
+        else {
+            panic!("{:?}", c.issues);
+        };
+        assert_eq!(named.len(), 1);
+        assert!(named[0].left_out);
+        assert_eq!(named[0].issue.path, "reel/x.dpx.partial");
+        // Named from the folder that is copied.
+        let mut c = Client::connect(f.addr);
+        c.open(Some("reel"));
+        let [Msg::Issues { named, .. }] = &c.issues[..] else {
+            panic!("{:?}", c.issues);
+        };
+        assert_eq!(named[0].issue.path, "x.dpx.partial");
+        // Nothing to tell where nothing is left out.
+        let mut c = Client::connect(f.addr);
+        c.open(Some("tail.mov"));
+        assert!(c.issues.is_empty());
+
+        let mut c = Client::connect_as(f.addr, proto::ISSUES_VERSION - 1);
+        assert_eq!(c.open(None).1.len(), FILES.len());
+        assert!(c.issues.is_empty());
+        assert_eq!(c.skipped, 1);
+    }
+
+    #[test]
+    fn only_what_the_filter_offers_is_named() {
+        let found = [
+            ScanIssue::Skipped {
+                path: "link".into(),
+            },
+            ScanIssue::Skipped {
+                path: "private/link".into(),
+            },
+            ScanIssue::CaseCollision {
+                first: "A".into(),
+                second: "a".into(),
+            },
+        ];
+        let picks = [("reel/private", false), ("reel/a", false)];
+        let filter = Filter {
+            picks: crate::filter::Picks::new(picks.map(|(p, t)| (p.to_owned(), t))),
+            ..Default::default()
+        };
+        let mut sent = Vec::new();
+        let n = send_issues(&mut sent, &found, &filter, Some("reel"), PROTO_VERSION).unwrap();
+        assert_eq!(n, 1);
+        let mut fr = FrameReader::new();
+        let Frame::Control(Msg::Issues {
+            named,
+            left_out: 1,
+            warnings: 0,
+        }) = fr.read(&mut &sent[..]).unwrap()
+        else {
+            panic!("no issues sent");
+        };
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].issue.path, "link");
     }
 
     #[test]
@@ -2706,6 +2852,58 @@ mod tests {
     }
 
     #[test]
+    fn a_drop_tells_the_frames_its_source_lacks_but_not_those_it_leaves_out() {
+        let f = fixture_cfg(|cfg| cfg.key = Some(Arc::new(LocalKey::generate())));
+        let reel = f.root.join("shot");
+        fs::create_dir_all(&reel).unwrap();
+        for n in (1..=40).filter(|n| *n != 12 && *n != 33) {
+            fs::write(reel.join(format!("r_{n:04}.dpx")), b"x").unwrap();
+        }
+        let me = LocalKey::generate();
+        let offer = |name: &str, filter: Filter| {
+            (
+                name.to_owned(),
+                DropExport {
+                    source: reel.clone().into(),
+                    filter,
+                    peer: *me.fingerprint(),
+                    until: std::time::SystemTime::now() + Duration::from_secs(60),
+                },
+            )
+        };
+        let without = Filter {
+            exclude: vec![crate::filter::Glob::new("r_002?.dpx").unwrap()],
+            ..Default::default()
+        };
+        let none = Filter {
+            picks: crate::filter::Picks::new([(String::new(), false)]),
+            ..Default::default()
+        };
+        f.sender
+            .set_drops([offer("some", without), offer("none", none)].into());
+        let told = |root: &str, version| {
+            let mut c = Client::connect_keyed(f.addr, version, Some(&me));
+            c.open_root(root, None);
+            c.issues
+        };
+        assert_eq!(
+            told("drop/some", PROTO_VERSION),
+            [Msg::MissingFrames {
+                named: vec![crate::issues::Issue {
+                    path: "r".into(),
+                    reason: "2 frames missing: 12, 33".into(),
+                }],
+                sequences: 1,
+                frames: 2,
+            }]
+        );
+        assert_eq!(told("drop/none", PROTO_VERSION), []);
+        assert_eq!(told("drop/some", proto::FRAMES_VERSION - 1), []);
+        // Of an export, the receiver sees every file itself.
+        assert_eq!(told("scans", PROTO_VERSION), []);
+    }
+
+    #[test]
     fn offers_reach_the_handler_and_only_the_drops_device_can_close_it() {
         let drops = Arc::new(Drops::default());
         let h: Arc<dyn DropHandler> = drops.clone();
@@ -2761,6 +2959,41 @@ mod tests {
                 format!("closed {code} abc false"),
             ]
         );
+    }
+
+    /// Only the device that made a copy says how it ended, and only once.
+    #[test]
+    fn a_receiver_says_how_its_own_copy_ended() {
+        use crate::receiver::browse::{BrowseConfig, copy_ended};
+        use proto::CopyEnd;
+        let f = fixture_cfg(|cfg| {
+            cfg.key = Some(Arc::new(LocalKey::generate()));
+        });
+        let me = Arc::new(LocalKey::generate());
+        let mut c = Client::connect_keyed(f.addr, PROTO_VERSION, Some(&me));
+        c.send(&Msg::OpenJob {
+            root: "scans".into(),
+            sub_path: None,
+        });
+        let Got::Msg(Msg::JobOpened { job, .. }) = c.recv() else {
+            panic!("not opened");
+        };
+        let as_device = |key: &Arc<LocalKey>| BrowseConfig {
+            key: Some(Arc::clone(key)),
+            ..Default::default()
+        };
+        let end = || {
+            let o = f.sender.outbound().remove(0);
+            assert!(o.tells_end);
+            o.end
+        };
+        let other = as_device(&Arc::new(LocalKey::generate()));
+        copy_ended(f.addr, &other, job, CopyEnd::Failed).unwrap();
+        copy_ended(f.addr, &as_device(&me), job + 1, CopyEnd::Failed).unwrap();
+        assert_eq!(end(), None);
+        copy_ended(f.addr, &as_device(&me), job, CopyEnd::Problems(3)).unwrap();
+        copy_ended(f.addr, &as_device(&me), job, CopyEnd::Done).unwrap();
+        assert_eq!(end(), Some(CopyEnd::Problems(3)));
     }
 
     /// A folder link to `target` at `link` (a junction on Windows, which

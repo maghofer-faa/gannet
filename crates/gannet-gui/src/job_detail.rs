@@ -463,14 +463,29 @@ impl JobDetail {
         rows: Vec<(String, String)>,
         cx: &Context<'_, Self>,
     ) -> Option<AnyElement> {
+        let total = rows.len() as u64;
+        self.render_first_files(id, title, rows, total, cx)
+    }
+
+    /// The files `rows` of `total` that there are.
+    fn render_first_files(
+        &self,
+        id: &'static str,
+        title: &str,
+        rows: Vec<(String, String)>,
+        total: u64,
+        cx: &Context<'_, Self>,
+    ) -> Option<AnyElement> {
         if rows.is_empty() {
             return None;
         }
         let theme = cx.theme();
-        let more = rows.len().saturating_sub(LIST_MAX);
+        let more = usize::try_from(total)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(rows.len().min(LIST_MAX));
         let job = self.id.unwrap_or_default();
         Some(
-            section(id, format!("{title} ({})", rows.len()), cx)
+            section(id, format!("{title} ({total})"), cx)
                 .children(rows.into_iter().take(LIST_MAX).map(|(path, why)| {
                     h_flex()
                         .min_h(FILE_ROW)
@@ -1101,7 +1116,7 @@ fn more_line(more: usize, job: u64, cx: &Context<'_, JobDetail>) -> impl IntoEle
         .pt_1()
         .text_xs()
         .text_color(cx.theme().muted_foreground)
-        .child(format!("and {more} more; `gannet report {job}` lists all"))
+        .child(format!("and {more} more; `gannet report {job}` names them"))
 }
 
 impl Render for JobDetail {
@@ -1127,11 +1142,13 @@ impl Render for JobDetail {
             .filter(|_| !check)
             .map(|f| (f.path.clone(), f.reason.clone()))
             .collect();
-        let flagged: Vec<_> = job
-            .flagged
-            .iter()
-            .map(|f| (f.path.clone(), f.reason.clone()))
-            .collect();
+        let notes = |files: &[gannet_api::v1::FailedFile]| -> crate::model::Notes {
+            files
+                .iter()
+                .map(|f| (f.path.clone(), f.reason.clone()))
+                .collect()
+        };
+        let flagged = notes(&job.flagged);
         let renamed: Vec<_> = job
             .renamed
             .iter()
@@ -1157,6 +1174,27 @@ impl Render for JobDetail {
             .children(self.render_conflicts(&job, cx))
             .children(self.render_files("failed", "Failed", failed, cx))
             .children(self.render_files("flagged", "Changed during the copy", flagged, cx))
+            .children(self.render_first_files(
+                "left-out",
+                crate::model::LEFT_OUT,
+                notes(&job.left_out),
+                job.sender_skipped,
+                cx,
+            ))
+            .children(self.render_first_files(
+                "name-warnings",
+                crate::model::NAME_WARNINGS,
+                notes(&job.name_warnings),
+                job.name_warnings_total,
+                cx,
+            ))
+            .children(self.render_first_files(
+                "missing-frames",
+                crate::model::MISSING_FRAMES,
+                notes(&job.missing_frames),
+                job.incomplete_sequences,
+                cx,
+            ))
             // What the job did.
             .child(fact_rows("facts", facts, cx))
             .children(self.render_files("renamed", "Renamed", renamed, cx))

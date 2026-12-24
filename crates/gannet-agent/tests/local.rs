@@ -689,3 +689,100 @@ async fn empty_folders_are_copied_and_moved() {
     assert_eq!(s.state, JobState::Done as i32, "{s:?}");
     assert!(tmp.path().join("one/bare").is_dir() && !src.join("bare").exists());
 }
+
+/// What can't be copied is named in the status, the log and the report, also
+/// after the agent starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_left_out_is_named() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let reel = tmp.path().join("src/reel1");
+    std::fs::create_dir_all(reel.join("sub")).unwrap();
+    std::fs::write(reel.join("a.dpx"), vec![1u8; 3000]).unwrap();
+    for n in 0..150 {
+        std::fs::write(reel.join(format!("sub/b_{n:03}.dpx.partial")), b"x").unwrap();
+    }
+    let mut c = agent(tmp.path()).await;
+    let s = run(&mut c, &reel, &tmp.path().join("copy")).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!((s.verified, s.sender_skipped), (1, 150), "{s:?}");
+    // The status names the first ones, the report more of them.
+    assert_eq!((s.left_out.len(), s.name_warnings_total), (100, 0));
+    assert_eq!(s.left_out[0].path, "sub/b_000.dpx.partial");
+    assert!(s.left_out[0].reason.contains(".partial"), "{s:?}");
+    let told: Vec<&str> = (s.log.iter().map(|l| l.text.as_str()))
+        .filter(|t| t.starts_with("Left out at the source: "))
+        .collect();
+    assert_eq!(told.len(), 21, "{told:?}");
+    assert!(told[0].contains("sub/b_000.dpx.partial"), "{told:?}");
+    assert_eq!(told[20], "Left out at the source: 130 more");
+    let report = c.get_job_report(JobRef { id: s.id }).await.unwrap();
+    let json: serde_json::Value = serde_json::from_str(&report.into_inner().json).unwrap();
+    assert_eq!(json["sender_skipped"], 150);
+    assert_eq!(json["left_out"].as_array().unwrap().len(), 150);
+    assert_eq!(json["left_out"][149]["path"], "sub/b_149.dpx.partial");
+}
+
+/// Frames missing at the source are named, but not those the copy leaves out,
+/// and the copy is done as ever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn missing_frames_are_named_and_stop_nothing() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let src = tmp.path().join("src");
+    for reel in ["A001/scan", "A002"] {
+        std::fs::create_dir_all(src.join(reel)).unwrap();
+        for n in (1000..1060).filter(|n| *n != 1020 && !(1040..1043).contains(n)) {
+            let name = format!("{reel}/reel_042.{n:07}.dpx");
+            std::fs::write(src.join(name), [7u8; 100]).unwrap();
+        }
+    }
+    let mut c = agent(tmp.path()).await;
+    let one = |s: &JobStatus| -> Vec<(String, String)> {
+        (s.missing_frames.iter())
+            .map(|f| (f.path.clone(), f.reason.clone()))
+            .collect()
+    };
+    let s = run(&mut c, &src.join("A001"), &tmp.path().join("copy")).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!((s.verified, s.failed.len()), (56, 0), "{s:?}");
+    assert_eq!((s.incomplete_sequences, s.missing_frames_total), (1, 4));
+    let why = "4 frames missing: 1020, 1040-1042";
+    assert_eq!(one(&s), [("scan/reel_042".to_owned(), why.to_owned())]);
+    let line = format!("scan/reel_042: {why}");
+    assert!(
+        s.log.iter().any(|l| l.level == "warn" && l.text == line),
+        "{s:?}"
+    );
+    let report = c.get_job_report(JobRef { id: s.id }).await.unwrap();
+    let json: serde_json::Value = serde_json::from_str(&report.into_inner().json).unwrap();
+    assert_eq!(json["missing_frames"][0]["path"], "scan/reel_042");
+    assert_eq!(json["missing_frames_total"], 4);
+
+    // Two at once, with a range: frames outside it are not missing.
+    let id = c
+        .submit_job(SubmitJobRequest {
+            local_sources: ["A001", "A002"]
+                .map(|r| src.join(r).display().to_string())
+                .to_vec(),
+            dest: tmp.path().join("some").display().to_string(),
+            filter: Some(gannet_api::v1::Filter {
+                frame_first: Some(1000),
+                frame_last: Some(1029),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    let s = last_status(&mut c, id).await;
+    assert_eq!((s.verified, s.missing_frames_total), (58, 2), "{s:?}");
+    let why = "1 frame missing: 1020".to_owned();
+    assert_eq!(
+        one(&s),
+        [
+            ("A001/scan/reel_042".to_owned(), why.clone()),
+            ("A002/reel_042".to_owned(), why)
+        ]
+    );
+}

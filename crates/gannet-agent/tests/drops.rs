@@ -15,9 +15,9 @@ use gannet_api::tonic::Code;
 use gannet_api::tonic::transport::Channel;
 use gannet_api::v1::agent_client::AgentClient;
 use gannet_api::v1::{
-    AcceptOfferRequest, AgentSettings, DropList, DropState, Filter, GetAgentInfoRequest,
-    IncomingOffer, JobRef, JobState, ListDropsRequest, OfferRef, OfferState, SendDropRequest,
-    SentDrop,
+    AcceptOfferRequest, AgentSettings, CopyEnd, DropList, DropState, Filter, GetAgentInfoRequest,
+    IncomingOffer, JobRef, JobState, ListDropsRequest, ListOutboundRequest, OfferRef, OfferState,
+    SendDropRequest, SentDrop,
 };
 use gannet_core::sender::{Sender, SenderConfig};
 
@@ -122,6 +122,23 @@ async fn wait_job(c: &mut AgentClient<Channel>, id: u64) {
     assert!(s.failed.is_empty(), "{:?}", s.failed);
 }
 
+/// Wait until the other PC has told how each copy it made from `c` ended,
+/// and how many files failed.
+async fn ends(c: &mut AgentClient<Channel>, want: &[(CopyEnd, u64)]) {
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        let list = c.list_outbound(ListOutboundRequest {}).await.unwrap();
+        let list = list.into_inner().outbound;
+        assert!(list.iter().all(|o| o.tells_end), "{list:?}");
+        got = list.iter().map(|o| (o.end(), o.files_bad)).collect();
+        if got == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{got:?} is not {want:?}");
+}
+
 async fn fingerprint(c: &mut AgentClient<Channel>) -> String {
     c.get_agent_info(GetAgentInfoRequest {})
         .await
@@ -193,6 +210,8 @@ async fn a_folder_sent_to_another_pc_lands_in_its_receive_folder() {
     let o = drops(&mut b).await.offers.remove(0);
     assert_eq!(o.state, OfferState::OfferAccepted as i32);
     assert_eq!(o.job, job);
+
+    ends(&mut a, &[(CopyEnd::CopyDone, 0)]).await;
 
     // A copied drop cannot be opened again.
     let again = b
@@ -490,6 +509,12 @@ async fn a_copy_that_delivers_nothing_is_a_failed_one() {
     let last = last.unwrap();
     assert_eq!(last.state, JobState::Done as i32, "{last:?}");
     assert_eq!((last.verified, last.failed.len()), (1, 1), "{last:?}");
+    // The sending PC hears of both.
+    ends(
+        &mut a,
+        &[(CopyEnd::CopyFailed, 0), (CopyEnd::CopyProblems, 1)],
+    )
+    .await;
 }
 
 /// Pair `a` with `b` (b accepts); returns a's fingerprint.
@@ -756,4 +781,46 @@ async fn files_a_filter_leaves_out_are_not_sent() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     panic!("the empty drop did not fail");
+}
+
+/// The receiver of a drop names the frames its source lacks, and not those
+/// the sender left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn frames_a_sent_folder_lacks_are_named_where_it_arrives() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let (a_dir, b_dir) = (tmp.path().join("a"), tmp.path().join("b"));
+    let (mut a, _) = agent(&a_dir).await;
+    let (mut b, b_addr) = agent(&b_dir).await;
+    let reel = a_dir.join("reel1");
+    std::fs::create_dir_all(&reel).unwrap();
+    for n in (1..=20).filter(|n| *n != 5) {
+        std::fs::write(reel.join(format!("f_{n:04}.dpx")), b"frame").unwrap();
+    }
+    a.send_drop(SendDropRequest {
+        path: reel.display().to_string(),
+        address: b_addr,
+        filter: Some(Filter {
+            exclude: vec!["f_0010.dpx".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let o = wait_offer(&mut b).await;
+    let job = b
+        .accept_offer(AcceptOfferRequest {
+            id: o.id,
+            dest: String::new(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    wait_job(&mut b, job).await;
+    let mut watch = b.watch_job(JobRef { id: job }).await.unwrap().into_inner();
+    let s = watch.message().await.unwrap().unwrap();
+    assert_eq!((s.verified, s.incomplete_sequences), (18, 1), "{s:?}");
+    assert_eq!(s.missing_frames[0].path, "f");
+    assert_eq!(s.missing_frames[0].reason, "1 frame missing: 5");
 }

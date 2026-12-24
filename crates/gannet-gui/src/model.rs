@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub use gannet_api::text::{duration, human_bytes, thousands};
 use gannet_api::v1::{
-    AgentInfo, CheckResult, DeviceList, DropList, JobState, JobStatus, PairingList, TrustedList,
+    AgentInfo, CheckResult, DeviceList, DropList, FailedFile, JobState, JobStatus, PairingList,
+    PreviewPage, TrustedList,
 };
 
 use crate::speed_graph::SpeedGraph;
@@ -63,6 +64,12 @@ pub struct Snapshot {
     pub pairings: Option<PairingList>,
     /// The PCs this one trusts; `None` from an agent before pairing.
     pub trusted: Option<TrustedList>,
+    /// Counts the times an agent was reached: after each, its jobs may be
+    /// numbered anew.
+    pub session: u64,
+    /// `outbound` and `drops` are from this session.
+    pub outbound_heard: bool,
+    pub drops_heard: bool,
     /// Bumped on every change, so the window redraws only when needed.
     pub revision: u64,
 }
@@ -82,6 +89,9 @@ impl Default for Snapshot {
             outbound: Vec::new(),
             pairings: None,
             trusted: None,
+            session: 0,
+            outbound_heard: false,
+            drops_heard: false,
             revision: 0,
         }
     }
@@ -123,16 +133,18 @@ impl Snapshot {
 
     /// Record what other PCs copy from this one.
     pub fn set_outbound(&mut self, outbound: Vec<gannet_api::v1::Outbound>) {
-        if self.outbound != outbound {
+        if self.outbound != outbound || !self.outbound_heard {
             self.outbound = outbound;
+            self.outbound_heard = true;
             self.revision += 1;
         }
     }
 
     /// Record the agent's drops and offers.
     pub fn set_drops(&mut self, drops: DropList) {
-        if self.drops.as_ref() != Some(&drops) {
+        if self.drops.as_ref() != Some(&drops) || !self.drops_heard {
             self.drops = Some(drops);
+            self.drops_heard = true;
             self.revision += 1;
         }
     }
@@ -1388,7 +1400,8 @@ pub fn detail_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
         ("Failed", job.failed.len() as u64),
         ("Changed during the copy", job.flagged.len() as u64),
         ("Left out by filter", job.filtered),
-        ("Left out by sender", job.sender_skipped),
+        ("Left out at the source", job.sender_skipped),
+        ("Missing frames", job.missing_frames_total),
     ];
     for (label, n) in counts {
         if n > 0 {
@@ -1400,6 +1413,83 @@ pub fn detail_facts(job: &JobStatus) -> Vec<(&'static str, String)> {
     }
     facts.push(("Checked", verification(job)));
     facts
+}
+
+/// Paths of the source, each with a note.
+pub type Notes = Vec<(String, String)>;
+
+/// What to know about a draft's source before it starts, whatever its
+/// filters say: a title, the first ones by name, and how many there are.
+pub fn source_notes(page: &PreviewPage) -> Vec<(&'static str, Notes, u64)> {
+    let notes = |v: &[FailedFile]| -> Notes {
+        v.iter()
+            .map(|f| (f.path.clone(), f.reason.clone()))
+            .collect()
+    };
+    [
+        (LEFT_OUT, notes(&page.left_out), page.left_out_total),
+        (
+            NAME_WARNINGS,
+            notes(&page.name_warnings),
+            page.name_warnings_total,
+        ),
+        (
+            MISSING_FRAMES,
+            notes(&page.missing_frames),
+            page.incomplete_sequences,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, _, total)| *total > 0)
+    .collect()
+}
+
+/// Titles of the lists of what a scan of the source found.
+pub const LEFT_OUT: &str = "Left out at the source";
+pub const NAME_WARNINGS: &str = "Names that differ only in upper and lower case";
+pub const MISSING_FRAMES: &str = "Sequences with missing frames";
+
+/// `source_notes` in a few words, for the draft's own line.
+pub fn source_notes_text(page: &PreviewPage) -> Option<String> {
+    let mut parts = Vec::new();
+    if page.left_out_total > 0 {
+        parts.push(format!(
+            "{} can't be copied",
+            thousands(page.left_out_total)
+        ));
+    }
+    if page.name_warnings_total > 0 {
+        parts.push(match page.name_warnings_total {
+            1 => "1 name clash".to_owned(),
+            n => format!("{} name clashes", thousands(n)),
+        });
+    }
+    if page.missing_frames_total > 0 {
+        parts.push(match page.missing_frames_total {
+            1 => "1 frame missing".to_owned(),
+            n => format!("{} frames missing", thousands(n)),
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// The first `most` of all notes, one a line, to show on hover.
+pub fn source_notes_lines(page: &PreviewPage, most: usize) -> String {
+    let mut lines = Vec::new();
+    for (title, named, total) in source_notes(page) {
+        lines.push(format!("{title} ({}):", thousands(total)));
+        let shown = named.len().min(most);
+        lines.extend(
+            named
+                .into_iter()
+                .take(most)
+                .map(|(p, why)| format!("{p}: {why}")),
+        );
+        if total > shown as u64 {
+            lines.push(format!("and {} more", thousands(total - shown as u64)));
+        }
+    }
+    lines.join("\n")
 }
 
 /// How a job checks what it copies, for people.
@@ -2173,5 +2263,51 @@ mod tests {
         assert_eq!(text(1, 1), "1 file, 1 empty folder");
         assert_eq!(text(0, 1200), "1,200 empty folders");
         assert_eq!(text(0, 0), "0 files");
+    }
+
+    #[test]
+    fn a_draft_says_what_its_source_leaves_out() {
+        assert_eq!(source_notes_text(&PreviewPage::default()), None);
+        let page = PreviewPage {
+            left_out: vec![
+                FailedFile {
+                    path: "latest".into(),
+                    reason: "a link".into(),
+                };
+                9
+            ],
+            left_out_total: 1200,
+            name_warnings: vec![FailedFile {
+                path: "a.txt".into(),
+                reason: "differs only in case".into(),
+            }],
+            name_warnings_total: 1,
+            missing_frames: vec![FailedFile {
+                path: "scan/reel_042".into(),
+                reason: "2 frames missing: 1100, 1200".into(),
+            }],
+            incomplete_sequences: 1,
+            missing_frames_total: 2,
+            ..Default::default()
+        };
+        assert_eq!(
+            source_notes_text(&page).as_deref(),
+            Some("1,200 can't be copied, 1 name clash, 2 frames missing")
+        );
+        let lines = source_notes_lines(&page, 2);
+        let lines: Vec<&str> = lines.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "Left out at the source (1,200):",
+                "latest: a link",
+                "latest: a link",
+                "and 1,198 more",
+                "Names that differ only in upper and lower case (1):",
+                "a.txt: differs only in case",
+                "Sequences with missing frames (1):",
+                "scan/reel_042: 2 frames missing: 1100, 1200",
+            ]
+        );
     }
 }

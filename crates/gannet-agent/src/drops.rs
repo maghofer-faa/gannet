@@ -18,6 +18,7 @@ use std::time::{Duration, SystemTime};
 use gannet_api::identity::{fingerprint_hex, parse_fingerprint};
 use gannet_api::v1::Filter as ApiFilter;
 use gannet_core::auth::{Expect, Fingerprint, LocalKey, random_token};
+use gannet_core::proto::CopyEnd;
 use gannet_core::receiver::browse::{self, BrowseConfig};
 use gannet_core::scan::Found;
 use gannet_core::sender::{DropExport, DropHandler, Offer, Sender};
@@ -429,6 +430,17 @@ impl Drops {
         std::thread::spawn(move || {
             if let Err(e) = browse::close_drop(from, &cfg, &token, true) {
                 eprintln!("could not tell {from} that drop {token} was copied: {e}");
+            }
+        });
+    }
+
+    /// Tell the PC at `from`, in the background, how the copy it served as
+    /// `job` ended.
+    pub fn copy_ended(&self, from: SocketAddr, job: u64, peer: Option<Fingerprint>, end: CopyEnd) {
+        let cfg = self.browse_config(peer);
+        std::thread::spawn(move || {
+            if let Err(e) = browse::copy_ended(from, &cfg, job, end) {
+                eprintln!("could not tell {from} how its copy {job} ended: {e}");
             }
         });
     }

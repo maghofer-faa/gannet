@@ -25,7 +25,7 @@ use gannet_api::v1::{
     PairingState, PauseJobResponse, RenamedFile, ResolveConflictsRequest, SubmitJobRequest,
     TrustedDevice as ApiTrusted, TrustedList, UpdateSettingsResponse, Visibility,
 };
-use gannet_api::v1::{CheckFilesRequest, CheckPlan, PlanCheckRequest};
+use gannet_api::v1::{CheckFilesRequest, CheckPlan, CopyEnd as ApiCopyEnd, PlanCheckRequest};
 use gannet_api::v1::{
     ChecksumFormat, ChecksumsPlan, PlanChecksumsRequest, SaveChecksumsRequest, SaveChecksumsUpdate,
     SavedChecksums,
@@ -36,6 +36,7 @@ use gannet_core::conflict::{Compare, ConflictPolicy};
 use gannet_core::destfs::StdFs;
 use gannet_core::filter::{Filter, FrameRange, Glob};
 use gannet_core::journal::SqliteJournal;
+use gannet_core::proto::CopyEnd;
 use gannet_core::receiver::{
     DirectSink, MetaOptions, OnFinished, Progress, ReceiveConfig, ReceiveReport, Remote, receive,
 };
@@ -237,7 +238,7 @@ struct Inner {
     retries: Mutex<HashMap<u64, Retry>>,
     /// Failed copies the user told not to try again (Cancel on a waiting
     /// copy).
-    given_up: Mutex<std::collections::HashSet<u64>>,
+    given_up: Mutex<HashMap<u64, u32>>,
     /// Files & Filters listings of files on this PC.
     previews: crate::preview::Previews,
     /// What each device exports, by its fingerprint (or address).
@@ -606,6 +607,22 @@ enum Outcome {
 }
 
 impl Outcome {
+    /// What the PC it copied from is told about it. `None` if the connection
+    /// was lost: that PC can't be reached, and the copy is tried again.
+    fn told(&self) -> Option<CopyEnd> {
+        Some(match self {
+            Outcome::Failed { lost: true, .. } => return None,
+            Outcome::Done(r) if nothing_delivered(r).is_some() => CopyEnd::Failed,
+            Outcome::Done(r) if !r.conflicts.is_empty() => CopyEnd::Unfinished,
+            Outcome::Done(r) => match (r.failed.len() + r.flagged.len()) as u64 {
+                0 => CopyEnd::Done,
+                n => CopyEnd::Problems(n),
+            },
+            Outcome::Failed { .. } => CopyEnd::Failed,
+            Outcome::Checked | Outcome::Cancelled | Outcome::Paused => CopyEnd::Unfinished,
+        })
+    }
+
     /// Why the job counts as failed, if it does: it broke off, or it ran to
     /// its end without delivering a single file. (One that delivered some
     /// is done, and names the files that failed.)
@@ -629,6 +646,9 @@ fn nothing_delivered(r: &ReceiveReport) -> Option<String> {
         n => format!("none of the {n} files could be copied; the first, {path}: {why}"),
     })
 }
+
+/// How the log starts a line about an entry that the scan left out.
+const LEFT_OUT: &str = "Left out at the source";
 
 /// Most log lines kept for one job. Lines about its files stay well below
 /// (see [`FileLog`]), so that its end is always told.
@@ -669,6 +689,7 @@ impl Job {
                 for (path, why) in r.flagged.iter().take(50) {
                     self.note("warn", format!("{path} changed during the copy: {why}"));
                 }
+                self.note_issues(r);
                 if !r.conflicts.is_empty() {
                     self.note(
                         "warn",
@@ -736,6 +757,52 @@ impl Job {
         }
     }
 
+    /// Note what the source has but the copy left out, names that may not get
+    /// along, and frames the source lacks.
+    fn note_issues(&self, r: &ReceiveReport) {
+        let i = &r.issues;
+        for i in i.left_out.iter().take(20) {
+            self.note("warn", format!("{LEFT_OUT}: {} ({})", i.path, i.reason));
+        }
+        let more = r.sender_skipped.saturating_sub(20);
+        if more > 0 && !i.left_out.is_empty() {
+            self.note("warn", format!("{LEFT_OUT}: {} more", thousands(more)));
+        }
+        for i in i.warnings.iter().take(10) {
+            self.note("warn", format!("{} {}", i.path, i.reason));
+        }
+        let more = i.warnings_total.saturating_sub(10);
+        if more > 0 {
+            self.note(
+                "warn",
+                format!(
+                    "{} more names that differ only in upper and lower case",
+                    thousands(more)
+                ),
+            );
+        }
+        for i in r.missing_frames.named.iter().take(20) {
+            self.note("warn", format!("{}: {}", i.path, i.reason));
+        }
+        let more = r.missing_frames.sequences.saturating_sub(20);
+        if more > 0 {
+            self.note(
+                "warn",
+                format!("{} more sequences lack frames", thousands(more)),
+            );
+        }
+        if r.sender_skipped > 0 && i.left_out.is_empty() {
+            self.note(
+                "warn",
+                format!(
+                    "{LEFT_OUT}: {} entries (links, unreadable files or names that do not work \
+                     everywhere). The other PC has an older gannet, which does not name them",
+                    thousands(r.sender_skipped)
+                ),
+            );
+        }
+    }
+
     /// Note what a check found.
     fn note_checked(&self, took: &str, elapsed: u64) {
         let Some(check) = &self.check else { return };
@@ -770,6 +837,17 @@ impl Job {
             );
         }
         self.note(if n.problems() == 0 { "info" } else { "error" }, end);
+    }
+
+    /// It broke off because the other PC went away, and is to be tried again
+    /// by itself (unless it was given up).
+    fn was_lost(&self) -> bool {
+        !self.from.is_empty()
+            && self.request.auto_resume != Some(false)
+            && matches!(
+                &*lock(&self.outcome),
+                Some(Outcome::Failed { lost: true, .. })
+            )
     }
 
     /// Not ended yet: running or queued.
@@ -840,6 +918,12 @@ impl Job {
                 s.skipped = r.skipped;
                 s.empty_folders = r.empty_dirs.len() as u64;
                 s.sender_skipped = r.sender_skipped;
+                s.left_out = report::named(&r.issues.left_out);
+                s.name_warnings = report::named(&r.issues.warnings);
+                s.name_warnings_total = r.issues.warnings_total;
+                s.missing_frames = report::named(&r.missing_frames.named);
+                s.incomplete_sequences = r.missing_frames.sequences;
+                s.missing_frames_total = r.missing_frames.frames;
                 s.filtered = r.filtered;
                 s.identical = r.identical;
                 s.conflict_files = r
@@ -910,6 +994,12 @@ impl Job {
             failed: Vec::new(),
             empty_folders: 0,
             sender_skipped: 0,
+            left_out: Vec::new(),
+            name_warnings: Vec::new(),
+            name_warnings_total: 0,
+            missing_frames: Vec::new(),
+            incomplete_sequences: 0,
+            missing_frames_total: 0,
             filtered: 0,
             filter: self.filter.clone(),
             on_conflict: self.on_conflict.name(),
@@ -966,6 +1056,12 @@ impl Job {
                 r.failed = notes(&d.failed);
                 r.empty_folders = d.empty_dirs.len() as u64;
                 r.sender_skipped = d.sender_skipped;
+                r.left_out = d.issues.left_out.iter().map(Into::into).collect();
+                r.name_warnings = d.issues.warnings.iter().map(Into::into).collect();
+                r.name_warnings_total = d.issues.warnings_total;
+                r.missing_frames = d.missing_frames.named.iter().map(Into::into).collect();
+                r.incomplete_sequences = d.missing_frames.sequences;
+                r.missing_frames_total = d.missing_frames.frames;
                 r.filtered = d.filtered;
                 r.identical = d.identical;
                 r.conflicts = d.conflicts.clone();
@@ -1418,6 +1514,18 @@ impl AgentService {
                     stopped: j.stopped,
                     ended: j.ended,
                     wanted_known: j.wanted_known,
+                    tells_end: j.tells_end,
+                    end: match j.end {
+                        None => ApiCopyEnd::Unspecified,
+                        Some(CopyEnd::Done) => ApiCopyEnd::CopyDone,
+                        Some(CopyEnd::Problems(_)) => ApiCopyEnd::CopyProblems,
+                        Some(CopyEnd::Failed) => ApiCopyEnd::CopyFailed,
+                        Some(CopyEnd::Unfinished) => ApiCopyEnd::CopyUnfinished,
+                    } as i32,
+                    files_bad: match j.end {
+                        Some(CopyEnd::Problems(n)) => n,
+                        _ => 0,
+                    },
                 }
             })
             .collect();
@@ -1903,6 +2011,7 @@ impl AgentService {
                 let peer = gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint);
                 drops.copied(addr, token, peer);
             }
+            tell_the_sender(&inner, &job, &outcome);
             {
                 let mut slot = lock(&job.outcome);
                 job.ended_ms.store(elapsed, Ordering::Relaxed);
@@ -2089,12 +2198,7 @@ impl AgentService {
         let given_up = lock(&self.inner.given_up).clone();
         let failed: Vec<u64> = lock(&self.inner.jobs)
             .values()
-            .filter(|j| {
-                !given_up.contains(&j.id)
-                    && !j.from.is_empty()
-                    && j.request.auto_resume != Some(false)
-                    && matches!(&*lock(&j.outcome), Some(Outcome::Failed { lost: true, .. }))
-            })
+            .filter(|j| !given_up.contains_key(&j.id) && j.was_lost())
             .map(|j| j.id)
             .collect();
         let running: Vec<u64> = lock(&self.inner.jobs)
@@ -2127,6 +2231,7 @@ impl AgentService {
         for (id, tries) in due {
             lock(&self.inner.retries).remove(&id);
             if tries >= RETRY_LIMIT {
+                lock(&self.inner.given_up).insert(id, tries);
                 if let Ok(job) = self.job(id) {
                     job.note(
                         "error",
@@ -2153,6 +2258,20 @@ impl AgentService {
                 Err(e) => eprintln!("cannot try job {id} again: {}", e.message()),
             }
         }
+    }
+
+    /// The status of `job`. One that just lost its connection says at once
+    /// that it is tried again, before [`Self::retry_lost_copies`] sets the
+    /// time: it has not failed for good.
+    fn status_of(&self, job: &Job) -> JobStatus {
+        let mut status = job.status();
+        if job.was_lost() {
+            match lock(&self.inner.given_up).get(&job.id) {
+                Some(tries) => status.retries = *tries,
+                None => status.retry_in_ms = RETRY_FIRST.as_millis() as u64,
+            }
+        }
+        status
     }
 
     fn resume_job(&self, id: u64) -> Result<u64, Status> {
@@ -2718,12 +2837,13 @@ impl Agent for AgentService {
                 return Ok(Response::new(ReceiverStream::new(rx)));
             }
         };
+        let service = self.clone();
         tokio::spawn(async move {
             loop {
                 // Read the state before the snapshot, so the last one sent is
                 // taken after the job ended.
                 let running = job.is_running();
-                let status = job.status();
+                let status = service.status_of(&job);
                 if running {
                     // A reader that has not taken the last snapshots misses
                     // this one; the copy never waits for a watcher.
@@ -2751,7 +2871,7 @@ impl Agent for AgentService {
             .values()
             .map(|p| p.status.clone())
             .collect();
-        jobs.extend(lock(&self.inner.jobs).values().map(|j| j.status()));
+        jobs.extend(lock(&self.inner.jobs).values().map(|j| self.status_of(j)));
         let now = Instant::now();
         for (id, r) in lock(&self.inner.retries).iter() {
             if let Some(s) = jobs
@@ -2777,7 +2897,7 @@ impl Agent for AgentService {
         if !job.is_running() {
             // A copy waiting to try again: stop trying.
             lock(&self.inner.retries).remove(&job.id);
-            lock(&self.inner.given_up).insert(job.id);
+            lock(&self.inner.given_up).insert(job.id, 0);
             job.note("info", "Stopped trying again");
             return Ok(Response::new(CancelJobResponse {}));
         }
@@ -3750,6 +3870,21 @@ pub(crate) fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
     })
 }
 
+/// Tell the PC that `job` copied from how it ended, in the background: only
+/// this one knows whether what was sent is in place.
+fn tell_the_sender(inner: &Inner, job: &Job, outcome: &Outcome) {
+    let id = job.progress.sender_job.load(Ordering::Relaxed);
+    let (Some(end), Some(drops), None, true) = (outcome.told(), &inner.drops, &job.served, id > 0)
+    else {
+        return;
+    };
+    let Ok(addr) = resolve(&job.from) else {
+        return;
+    };
+    let peer = gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint);
+    drops.copy_ended(addr, id, peer, end);
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_job(
     job: &Arc<Job>,
@@ -3780,6 +3915,7 @@ fn run_job(
         };
         let network_dest = gannet_core::sender::is_network_path(dest);
         let cfg = ReceiveConfig {
+            whole_drop: job.served.is_some(),
             progress: Some(Arc::clone(&job.progress)),
             streams,
             filter,

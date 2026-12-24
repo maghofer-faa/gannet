@@ -29,6 +29,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::hash::Digest;
+use crate::issues::{Issue, Issues};
 use crate::manifest::{FileId, FileMeta, ManifestEntry, UnixNanos};
 use crate::scan::{PathProblem, validate_rel_dir, validate_rel_path};
 
@@ -42,9 +43,18 @@ use crate::scan::{PathProblem, validate_rel_dir, validate_rel_path};
 /// version 8 adds drops ([`Msg::Offer`], [`Msg::DropClosed`]); version 9
 /// adds [`Msg::ListFiles`] (every file of a folder, for Files & Filters);
 /// version 10 adds [`Msg::Wanted`] (how much of the manifest the receiver
-/// fetches) and [`Msg::EmptyDirs`]. Everything else is unchanged, so protocol 2 to 9 peers still
-/// work except for those features.
-pub const PROTO_VERSION: u32 = 10;
+/// fetches) and [`Msg::EmptyDirs`]; version 11 adds [`Msg::Issues`] (what
+/// the scan left out, by name); version 12 adds [`Msg::MissingFrames`];
+/// version 13 adds [`Msg::CopyEnded`] (how a copy ended, for the sender).
+/// Everything else is unchanged, so protocol 2 to 12 peers still work except
+/// for those features.
+pub const PROTO_VERSION: u32 = 13;
+/// First protocol version whose receivers say how a copy ended.
+pub const ENDED_VERSION: u32 = 13;
+/// First protocol version whose senders name what they leave out.
+pub const ISSUES_VERSION: u32 = 11;
+/// First protocol version whose senders tell the frames a drop lacks.
+pub const FRAMES_VERSION: u32 = 12;
 /// First protocol version whose receivers say how much they will fetch.
 pub const WANTED_VERSION: u32 = 10;
 /// First protocol version whose senders name the empty folders.
@@ -287,8 +297,8 @@ pub enum Msg {
         entries: Vec<WireEntry>,
         /// Whether this is the final batch.
         last: bool,
-        /// On the final batch: entries the sender's scan left out (bad
-        /// names, unreadable, links). Zero on earlier batches.
+        /// On the final batch: how many entries the sender's scan left out
+        /// (bad names, unreadable, links). Zero on earlier batches.
         skipped: u64,
     },
     /// Receiver → sender: permission to send this many more payload bytes.
@@ -526,6 +536,78 @@ pub enum Msg {
         /// `/`-separated paths, relative like those of the files.
         paths: Vec<String>,
     },
+    /// Sender → receiver (protocol 11), once before the last
+    /// [`Msg::ManifestBatch`] or [`Msg::FileList`] if there is anything to
+    /// tell: what the scan left out, and what it warns about. Older
+    /// receivers only get the count, as `skipped`.
+    Issues {
+        /// The first ones by name. For showing only: the paths are those of
+        /// entries that can't be copied, and are not checked.
+        named: Vec<WireIssue>,
+        /// How many there are in all of those left out.
+        left_out: u64,
+        /// And of those copied that need a look.
+        warnings: u64,
+    },
+    /// Sender → receiver (protocol 12), at most once before the last
+    /// [`Msg::ManifestBatch`] of a drop: the frames its sequences lack. A
+    /// drop can leave files out, which the receiver would take for missing;
+    /// of an export, it sees every file and finds the gaps itself.
+    MissingFrames {
+        /// The first sequences, each with what it lacks. For showing only.
+        named: Vec<Issue>,
+        /// How many sequences lack frames, and how many frames.
+        sequences: u64,
+        frames: u64,
+    },
+    /// Receiver → sender (protocol 13), on a connection of its own once the
+    /// copy has ended: how. The sender only sees that nothing is asked for
+    /// any more, not whether what it sent was written and verified.
+    /// Answered with [`Msg::Ack`].
+    CopyEnded {
+        /// The job, from [`Msg::JobOpened`].
+        job: u64,
+        end: CopyEnd,
+    },
+}
+
+/// How a copy ended, as its receiver tells the sender.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CopyEnd {
+    /// Everything is in place and verified.
+    Done,
+    /// It came to its end, but this many files failed or changed.
+    Problems(u64),
+    /// It broke off.
+    Failed,
+    /// Stopped by the receiving PC's user, or waiting for a decision there.
+    Unfinished,
+}
+
+/// One entry of [`Msg::Issues`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireIssue {
+    /// Path and reason, for people.
+    pub issue: Issue,
+    /// It is not copied; otherwise it is, and this is only a warning.
+    pub left_out: bool,
+}
+
+impl From<Issues> for Msg {
+    fn from(all: Issues) -> Self {
+        let named = |issues: Vec<Issue>, left_out| {
+            issues
+                .into_iter()
+                .map(move |issue| WireIssue { issue, left_out })
+        };
+        Self::Issues {
+            left_out: all.left_out_total,
+            warnings: all.warnings_total,
+            named: named(all.left_out, true)
+                .chain(named(all.warnings, false))
+                .collect(),
+        }
+    }
 }
 
 impl Msg {
@@ -845,6 +927,29 @@ mod tests {
             },
             Msg::EmptyDirs {
                 paths: vec!["reel1/sound".into(), "old.partial".into()],
+            },
+            Msg::Issues {
+                named: vec![WireIssue {
+                    issue: Issue {
+                        path: "../a:b\n".into(),
+                        reason: "a link".into(),
+                    },
+                    left_out: true,
+                }],
+                left_out: 3,
+                warnings: 0,
+            },
+            Msg::CopyEnded {
+                job: 7,
+                end: CopyEnd::Problems(2),
+            },
+            Msg::MissingFrames {
+                named: vec![Issue {
+                    path: "reel".into(),
+                    reason: "1 frame missing: 7".into(),
+                }],
+                sequences: 2,
+                frames: 9,
             },
             Msg::HashFile { req: 3, file: 7 },
             Msg::FileHash {

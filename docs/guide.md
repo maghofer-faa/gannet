@@ -51,6 +51,26 @@ but none that the filters keep is not created. Between two PCs, both need protoc
 receiver counts them as left out by the sender, and a newer one says in its log
 that the sender could not tell about them.
 
+What the source has but no copy can take is left out: links, files and folders
+that can't be read, and names that do not work everywhere (`gannet copy` prints
+`LEFT OUT path: reason`). A new transfer in the window says so before it starts,
+**Files & Filters…** lists the entries, and afterwards they are in the job's
+status and log. The report file has up to 1,000 of them by name (`left_out`), and
+how many there were in all (`sender_skipped`). What the filters leave out anyway,
+or what is unticked, is not among them. Files whose names differ only in upper
+and lower case are copied, but named as a warning, since Windows and macOS can't
+keep both. Between two PCs, both need protocol 11; with an older one, there is
+only the number.
+
+Image sequences that lack frames are named in the same places, for each folder:
+`WARNING scan/reel_042: 2 frames missing: 1100, 1200`. This is only a warning and
+stops nothing. A sequence is ten or more image files (`.dpx`, `.exr`, `.tif` and
+others) that differ only in their number and have no more gaps than frames. What
+counts is the source: frames that a filter leaves out or that are unticked are not
+missing. With a frame range, only the frames in it count, and files added one by
+one are not looked at. Frames missing before the first or after the last one can't
+be known. For what another PC sent with `gannet send`, both need protocol 12.
+
 `gannet checksums <id>` saves a list of what a finished job copied, with the
 XXH3-128 hash of each file: a text file in the format of `xxh128sum`, named after
 what was copied (`reel1.xxh128`), in the target folder. `xxh128sum -c
@@ -105,6 +125,15 @@ While a copy runs, each file on its way has a bar of its own; with
 target, and so does the row's own once everything has arrived. The buttons above the table (**Pause**, **Resume**, **Cancel**, **Open
 folder**) are about the selected row. Escape closes the lower part; Enter, a
 double click or Ctrl+\ opens it again.
+
+The window says when a copy has ended, and the system does too while the window is not
+in front. That goes for copies on this PC, for those from another PC and for what
+another PC copied from this one, and it names that PC. Copies of one kind that run at the
+same time give one notice, once the last of them has ended. There is none for a copy that
+was cancelled or paused, on either PC, and none while gannet still tries to get a lost
+connection back. Whether everything is in place is for the PC that receives to say, so
+this one tells of a copy to an older gannet (0.7 or before) only when all was sent, not
+when it failed there.
 
 **Save checksums…**, in the menu of a finished transfer and in the lower part,
 saves the same list as `gannet checksums`. It says first where the list goes

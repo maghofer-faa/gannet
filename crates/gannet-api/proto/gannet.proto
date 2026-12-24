@@ -204,6 +204,21 @@ message PreviewPage {
   // Folders with nothing in them, and those of them copied.
   uint64 empty_folders = 12;
   uint64 included_empty_folders = 13;
+  // What the filters would copy but the scan can't: links, unreadable files,
+  // names that do not work everywhere. The first ones, as they would be
+  // called (for showing only), and how many in all.
+  repeated FailedFile left_out = 14;
+  uint64 left_out_total = 15;
+  // Files that are copied but may not get along: names that differ only in
+  // upper and lower case.
+  repeated FailedFile name_warnings = 16;
+  uint64 name_warnings_total = 17;
+  // Frames that image sequences lack at the source, of those that would be
+  // copied: the first sequences with what is missing, how many sequences,
+  // and how many frames. Set once the listing is complete.
+  repeated FailedFile missing_frames = 18;
+  uint64 incomplete_sequences = 19;
+  uint64 missing_frames_total = 20;
 }
 
 message TreeFolderPage {
@@ -302,6 +317,26 @@ message Outbound {
   // already, did not pick or filters out (both need protocol 10). Otherwise
   // they are all that is in the folder.
   bool wanted_known = 15;
+  // The other PC says how the copy ended (needs protocol 13): in `end`, a
+  // little after `ended`. It says nothing if it lost the connection, which
+  // it then tries again.
+  bool tells_end = 16;
+  CopyEnd end = 17;
+  // With COPY_PROBLEMS: how many files failed or changed.
+  uint64 files_bad = 18;
+}
+
+enum CopyEnd {
+  // Not told (yet).
+  COPY_END_UNSPECIFIED = 0;
+  // Everything arrived and is verified.
+  COPY_DONE = 1;
+  // It came to its end, but some files failed.
+  COPY_PROBLEMS = 2;
+  // It broke off.
+  COPY_FAILED = 3;
+  // Stopped on the other PC, or waiting for a decision there.
+  COPY_UNFINISHED = 4;
 }
 
 message OutboundList {
@@ -818,7 +853,8 @@ message JobStatus {
   string source = 4;
   string dest = 5;
   // The other PC went away: the agent tries again in this many
-  // milliseconds (0: not waiting), for the `retries`th time.
+  // milliseconds (0: not waiting), for the `retries`th time. A failed copy
+  // that is not waiting but has `retries` was given up after so many.
   uint64 retry_in_ms = 34;
   uint32 retries = 35;
   uint64 files_total = 6;
@@ -830,6 +866,7 @@ message JobStatus {
   uint64 verified = 11;
   uint64 skipped = 12;
   repeated FailedFile failed = 13;
+  // Entries the source has but the scan left out.
   uint64 sender_skipped = 14;
   // Why the job failed (state FAILED).
   string error = 15;
@@ -883,6 +920,20 @@ message JobStatus {
   // so far, or in all once it is done. `source` is the list, `dest` the
   // folder; `failed` names the first files with a problem.
   CheckResult check = 39;
+  // The first of the `sender_skipped` entries by name, with why (for showing
+  // only). None if the sending PC has a gannet too old to name them; the
+  // report lists more.
+  repeated FailedFile left_out = 40;
+  // Files that were copied but may not get along: names that differ only in
+  // upper and lower case. The first ones, and how many in all.
+  repeated FailedFile name_warnings = 41;
+  uint64 name_warnings_total = 42;
+  // Frames that image sequences lack at the source (not those a filter left
+  // out): the first sequences with what is missing, how many sequences, and
+  // how many frames.
+  repeated FailedFile missing_frames = 43;
+  uint64 incomplete_sequences = 44;
+  uint64 missing_frames_total = 45;
 }
 
 // Only if `changed`, `missing`, `unreadable` and `not_checked` are all 0

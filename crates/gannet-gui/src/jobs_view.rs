@@ -9,6 +9,7 @@
 use std::time::Duration;
 
 mod cards;
+mod finished;
 mod pane;
 mod selection;
 mod table;
@@ -49,7 +50,6 @@ use crate::recent::{self, RecentPeers};
 use crate::remote_view::RemoteView;
 use crate::settings_view::{self, SettingsPanel};
 use crate::updates::{Finder, Updater, Updates};
-use gannet_api::v1::JobStatus;
 
 /// How often the window looks for news from the agent link: at most about
 /// ten redraws a second, however often the agent reports.
@@ -231,9 +231,8 @@ pub struct JobsView {
     host: Option<SharedString>,
     has_jobs: bool,
     seen_revision: Option<u64>,
-    /// Copies on this PC that run or wait now, and those that ended since
-    /// the last time none did: when the last one ends, one notice tells.
-    local_active: std::collections::BTreeSet<u64>,
+    /// Follows the copies, to say when they end.
+    finishes: finished::Finishes,
     /// Which jobs the list shows, how many each filter has, and the live
     /// total while copies run.
     filter: JobFilter,
@@ -262,9 +261,8 @@ pub struct JobsView {
     /// It has been in the list, at this place: once it is gone, the row
     /// there is selected. (A job just started is not listed yet.)
     selected_at: Option<usize>,
-    local_ended: Vec<JobStatus>,
-    /// The notice to show, once the window can.
-    finished_notice: Option<(&'static str, String, bool, Option<String>)>,
+    /// What to say about those that ended, once the window can.
+    notices: Vec<finished::Notice>,
     /// The pane below the table is open.
     detail_open: bool,
     /// Saves the window's place once it stops moving.
@@ -524,7 +522,7 @@ impl JobsView {
             host: None,
             has_jobs: false,
             seen_revision: None,
-            local_active: Default::default(),
+            finishes: Default::default(),
             filter: JobFilter::All,
             filter_counts: [0; 4],
             summary: None,
@@ -537,8 +535,7 @@ impl JobsView {
             anchor: None,
             shown: None,
             selected_at: None,
-            local_ended: Vec::new(),
-            finished_notice: None,
+            notices: Vec::new(),
             detail_open: true,
             save_place: None,
             _refresh: refresh,
@@ -1321,7 +1318,9 @@ impl JobsView {
         let kept = prefs::current(cx);
         let cleared = kept.cleared_before.unwrap_or(0);
         let removed: std::collections::HashSet<String> = kept.removed.into_iter().collect();
-        self.track_local(&snapshot, &removed);
+        if let Some(notice) = self.finishes.look(&snapshot, &removed) {
+            self.notices.push(notice);
+        }
         // Offers waiting for an answer first, then drafts, what this PC sent
         // and what other PCs copy from it (newest first), then the jobs.
         let now = std::time::SystemTime::now()
@@ -1801,50 +1800,23 @@ impl JobsView {
                 .is_none_or(str::is_empty)
     }
 
-    /// Follow the copies on this PC; when the last running or waiting one
-    /// ends, prepare one notice for all that ended meanwhile.
-    fn track_local(
-        &mut self,
-        snapshot: &crate::model::Snapshot,
-        removed: &std::collections::HashSet<String>,
-    ) {
-        let local = || snapshot.jobs.values().filter(|j| j.from == "local");
-        let active: std::collections::BTreeSet<u64> =
-            local().filter(|j| is_running(j)).map(|j| j.id).collect();
-        for id in self.local_active.difference(&active) {
-            // Gone from the list (resumed as a new job, or deleted here):
-            // not an end.
-            if let Some(job) = snapshot.jobs.get(id)
-                && !removed.contains(&selection::job_key(job))
-            {
-                self.local_ended.push(job.clone());
-            }
-        }
-        self.local_active = active;
-        if self.local_active.is_empty() && !self.local_ended.is_empty() {
-            let (title, text, ok) = finished_text(&self.local_ended);
-            // One destination for all of them: offer to open it.
-            let first = self.local_ended.first().map(|j| j.dest.clone());
-            let one_dest = first.filter(|d| self.local_ended.iter().all(|j| j.dest == *d));
-            self.finished_notice = Some((title, text, ok, one_dest));
-            self.local_ended.clear();
+    /// Show the prepared notices: in the window, and from the system too
+    /// when the window is not in front.
+    fn show_finished(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        for notice in std::mem::take(&mut self.notices) {
+            Self::show_notice(notice, window, cx);
         }
     }
 
-    /// Show the prepared notice: in the window, and from the system too
-    /// when the window is not in front.
-    fn show_finished(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+    fn show_notice(notice: finished::Notice, window: &mut Window, cx: &mut Context<'_, Self>) {
         use gpui_kit::component::WindowExt as _;
         use gpui_kit::component::notification::{Notification, NotificationDelivery};
-        let Some((title, text, ok, dest)) = self.finished_notice.take() else {
-            return;
-        };
-        let note = if ok {
-            Notification::success(text)
+        let note = if notice.ok {
+            Notification::success(notice.text)
         } else {
-            Notification::warning(text)
+            Notification::warning(notice.text)
         };
-        let note = match dest {
+        let note = match notice.dest {
             Some(dest) => note
                 .action(move |_, _, _| {
                     let dest = dest.clone();
@@ -1865,7 +1837,9 @@ impl JobsView {
             NotificationDelivery::InAppAndSystem
         };
         window.push_notification(
-            note.title(title).id::<CopiesFinished>().delivery(delivery),
+            note.title(notice.title)
+                .id1::<finished::CopiesFinished>(SharedString::from(notice.about))
+                .delivery(delivery),
             cx,
         );
     }
@@ -2634,126 +2608,6 @@ const ADDED_TITLE_BAR: gpui_kit::Pixels = gpui_kit::px(48.);
 
 /// How long the window must rest before its place is saved.
 const SAVE_PLACE_AFTER: Duration = Duration::from_millis(500);
-
-/// Identifies the notice about what finished, so a new one replaces it.
-struct CopiesFinished;
-
-/// What the notice says about `ended`: its title, its text, and whether all
-/// went well.
-fn finished_text(ended: &[JobStatus]) -> (&'static str, String, bool) {
-    let (checks, copies): (Vec<JobStatus>, Vec<JobStatus>) =
-        ended.iter().cloned().partition(crate::model::is_check);
-    match (&checks[..], &copies[..]) {
-        ([], _) => {
-            let (text, ok) = copies_text(&copies);
-            ("Copies finished", text, ok)
-        }
-        (_, []) => {
-            let (text, ok) = checks_text(&checks);
-            let title = match checks.len() {
-                1 => "Check finished",
-                _ => "Checks finished",
-            };
-            (title, text, ok)
-        }
-        _ => {
-            let (copied, copies_ok) = copies_text(&copies);
-            let (checked, checks_ok) = checks_text(&checks);
-            let text = format!("{copied} {checked}");
-            ("Transfers finished", text, copies_ok && checks_ok)
-        }
-    }
-}
-
-/// What came out of the checks `ended`, and whether all were good.
-fn checks_text(ended: &[JobStatus]) -> (String, bool) {
-    if let [one] = ended {
-        let row = JobRow::new(one, false);
-        let text = format!("{}: {}.", crate::model::detail_title(one).0, row.progress);
-        return (text, row.status == RowStatus::Done);
-    }
-    let count = |s: RowStatus| {
-        (ended.iter())
-            .filter(|j| RowStatus::of(j, false) == s)
-            .count()
-    };
-    let good = count(RowStatus::Done);
-    let bad = count(RowStatus::DoneWithErrors);
-    let other = ended.len() - good - bad;
-    let text = [
-        (good, "with all files OK"),
-        (bad, "with problems"),
-        (other, "without a result"),
-    ]
-    .into_iter()
-    .filter(|(n, _)| *n > 0)
-    .map(|(n, how)| format!("{n} check{} {how}", if n == 1 { "" } else { "s" }))
-    .collect::<Vec<_>>()
-    .join(", ");
-    (format!("{text}."), good == ended.len())
-}
-
-/// The same for copies.
-fn copies_text(ended: &[JobStatus]) -> (String, bool) {
-    let rows: Vec<RowStatus> = ended.iter().map(|j| RowStatus::of(j, false)).collect();
-    let count = |s: RowStatus| rows.iter().filter(|&&r| r == s).count();
-    let done = count(RowStatus::Done);
-    let files: u64 = ended
-        .iter()
-        .filter(|j| RowStatus::of(j, false) == RowStatus::Done)
-        .map(|j| j.files_total)
-        .sum();
-    let bytes: u64 = ended
-        .iter()
-        .filter(|j| RowStatus::of(j, false) == RowStatus::Done)
-        .map(|j| j.bytes_total)
-        .sum();
-    let plural = |n: usize, one: &str, many: &str| {
-        if n == 1 {
-            format!("1 {one}")
-        } else {
-            format!("{n} {many}")
-        }
-    };
-    let mut parts = Vec::new();
-    if done > 0 {
-        let took = match ended {
-            [one] => crate::model::took(one).map(|t| format!(" in {t}")),
-            _ => None,
-        };
-        parts.push(format!(
-            "{} done{} ({}, {} verified)",
-            plural(done, "copy", "copies"),
-            took.unwrap_or_default(),
-            plural(
-                usize::try_from(files).unwrap_or(usize::MAX),
-                "file",
-                "files"
-            ),
-            crate::model::human_bytes(bytes)
-        ));
-    }
-    let problems = count(RowStatus::DoneWithErrors) + count(RowStatus::Failed);
-    if problems > 0 {
-        parts.push(format!(
-            "{} with problems",
-            plural(problems, "copy", "copies")
-        ));
-    }
-    let decide = count(RowStatus::NeedsDecision);
-    if decide > 0 {
-        parts.push(format!(
-            "{} waiting for a decision",
-            plural(decide, "copy", "copies")
-        ));
-    }
-    let stopped = count(RowStatus::Paused) + count(RowStatus::Cancelled);
-    if stopped > 0 {
-        parts.push(format!("{} stopped", plural(stopped, "copy", "copies")));
-    }
-    let ok = problems == 0 && decide == 0;
-    (format!("{}.", parts.join(", ")), ok)
-}
 
 /// The app's icon for the title bar; replace `assets/icon/gannet-64.png`
 /// (and `gannet.ico` for the window and taskbar) to change it.

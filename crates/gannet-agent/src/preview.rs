@@ -10,11 +10,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gannet_api::v1::{
-    ExtensionCount, PreviewFile, PreviewPage, TreeEntry, TreeFolder, TreeFolderPage,
+    ExtensionCount, FailedFile, PreviewFile, PreviewPage, TreeEntry, TreeFolder, TreeFolderPage,
 };
 use gannet_core::filter::{Filter, extension};
+use gannet_core::frames::GapFinder;
+use gannet_core::issues::{Issue, Issues};
 use gannet_core::receiver::browse::BrowseConfig;
-use gannet_core::scan::Found;
+use gannet_core::scan::{Found, ScanIssue};
+
+use crate::report;
 
 /// What a preview lists.
 #[derive(Debug, Clone)]
@@ -82,11 +86,35 @@ pub struct Listing {
     /// Folders with nothing in them: the source, and the path inside it
     /// ("" for the source itself).
     empty_dirs: Mutex<Vec<(usize, String)>>,
+    /// What the scan of each source could not list, or warns about.
+    issues: Mutex<Vec<(usize, Unlisted)>>,
     /// The sources, once looked at.
     roots: Mutex<Vec<Root>>,
     done: AtomicBool,
     stop: AtomicBool,
     error: Mutex<Option<String>>,
+}
+
+#[derive(Debug)]
+enum Unlisted {
+    /// By a scan on this PC.
+    Here(Vec<ScanIssue>),
+    /// By the other PC, which names only the first ones.
+    There(Issues),
+}
+
+impl Unlisted {
+    /// Of those, what `filter` would have copied.
+    fn wanted(&self, filter: &Filter) -> Issues {
+        match self {
+            Self::Here(found) => Issues::of(found, |path| filter.wants(path)),
+            Self::There(told) => {
+                let mut told = told.clone();
+                told.retain(|path| filter.wants(path));
+                told
+            }
+        }
+    }
 }
 
 /// One source.
@@ -113,6 +141,24 @@ fn count(entry: &mut TreeEntry, size: u64, included: bool) {
         entry.included += 1;
         entry.included_bytes += size;
     }
+}
+
+/// Add the first of `named` to `to`, each inside the source shown as `prefix`.
+fn add_named(to: &mut Vec<FailedFile>, prefix: &str, named: &[Issue]) {
+    let mut named = report::named(named);
+    named.truncate(report::NAMED.saturating_sub(to.len()));
+    for f in &mut named {
+        f.path.insert_str(0, prefix);
+    }
+    to.append(&mut named);
+}
+
+/// Add the frames that `gaps` found missing in one source.
+fn add_missing(page: &mut PreviewPage, prefix: &str, gaps: GapFinder) {
+    let found = gaps.finish();
+    add_named(&mut page.missing_frames, prefix, &found.named);
+    page.incomplete_sequences += found.sequences;
+    page.missing_frames_total += found.frames;
 }
 
 /// Count an empty folder in `entry`.
@@ -149,6 +195,7 @@ impl Previews {
             source,
             files: Mutex::new(Vec::new()),
             empty_dirs: Mutex::new(Vec::new()),
+            issues: Mutex::new(Vec::new()),
             roots: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -224,8 +271,9 @@ impl Listing {
                         }));
                     },
                 );
-                if let Err(e) = result {
-                    *lock(&self.error) = Some(e.to_string());
+                match result {
+                    Ok(told) => lock(&self.issues).push((0, Unlisted::There(told))),
+                    Err(e) => *lock(&self.error) = Some(e.to_string()),
                 }
                 self.done.store(true, Ordering::Relaxed);
                 return;
@@ -279,6 +327,9 @@ impl Listing {
                         && path.is_dir()
                     {
                         lock(&self.empty_dirs).push((ix, String::new()));
+                    }
+                    if !issues.is_empty() {
+                        lock(&self.issues).push((ix, Unlisted::Here(issues)));
                     }
                 }
                 Err(e) => *lock(&self.error) = Some(format!("{source}: {e}")),
@@ -334,9 +385,26 @@ impl Listing {
         let mut children: Vec<Children<'_>> = Vec::new();
         children.resize_with(ask.folders.len(), Children::default);
         let mut by_ext: HashMap<String, (u64, u64)> = HashMap::new();
+        // Told once all is listed; before, frames only seem to be missing.
+        let whole = complete && page.error.is_empty();
+        let mut gaps: Option<(usize, GapFinder)> = None;
         for f in files.iter() {
             let why = filter_of(f.source).left_out(&f.rel, f.size, f.mtime);
             let included = why.is_none();
+            // A file added by itself says nothing about those beside it.
+            if whole && roots.get(f.source).is_some_and(|r| r.dir) {
+                if gaps.as_ref().is_some_and(|(source, _)| *source != f.source)
+                    && let Some((source, gaps)) = gaps.take()
+                {
+                    add_missing(&mut page, &roots[source].prefix, gaps);
+                }
+                gaps.get_or_insert_with(|| {
+                    let range = filter_of(f.source).frames;
+                    (f.source, GapFinder::new(range, false))
+                })
+                .1
+                .add(&f.rel, included);
+            }
             page.files += 1;
             page.bytes += f.size;
             let ext = by_ext
@@ -397,6 +465,9 @@ impl Listing {
             }
             page.shown += 1;
         }
+        if let Some((source, gaps)) = gaps {
+            add_missing(&mut page, &roots[source].prefix, gaps);
+        }
         let empty_dirs = lock(&self.empty_dirs);
         for (source, rel) in empty_dirs.iter() {
             let included = filter_of(*source).keeps_empty_dir(rel);
@@ -415,6 +486,14 @@ impl Listing {
                 }
                 folder = &rel[..end];
             }
+        }
+        for (source, unlisted) in lock(&self.issues).iter() {
+            let prefix = roots.get(*source).map_or("", |r| r.prefix.as_str());
+            let found = unlisted.wanted(filter_of(*source));
+            add_named(&mut page.left_out, prefix, &found.left_out);
+            page.left_out_total += found.left_out_total;
+            add_named(&mut page.name_warnings, prefix, &found.warnings);
+            page.name_warnings_total += found.warnings_total;
         }
         let mut exts: Vec<ExtensionCount> = by_ext
             .into_iter()
@@ -590,6 +669,76 @@ mod tests {
             short(&p.folders[1].entries),
             [row("one", true, 0, 1, 1), row("two", true, 0, 1, 0)]
         );
+    }
+
+    #[test]
+    fn what_a_copy_would_leave_out_is_named_as_far_as_it_is_ticked() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in [
+            "a/x.mov",
+            "a/x.mov.partial",
+            "a/old/y.mov.partial",
+            "b/z.partial",
+        ] {
+            let path = dir.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"xy").unwrap();
+        }
+        let source = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+        let l = wait(Source::Local(vec![source("a"), source("b")]));
+        let named = |filters: &[Filter]| {
+            let p = l.page(filters, &Ask::default());
+            assert_eq!(p.left_out_total, p.left_out.len() as u64);
+            assert_eq!(p.name_warnings_total, 0);
+            let paths = p.left_out.into_iter().map(|f| f.path);
+            paths.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(&[]),
+            ["a/old/y.mov.partial", "a/x.mov.partial", "b/z.partial"]
+        );
+        let without = |path: &str| Filter {
+            picks: gannet_core::filter::Picks::new([(path.to_owned(), false)]),
+            ..Default::default()
+        };
+        assert_eq!(named(&[without("old"), without("")]), ["a/x.mov.partial"]);
+    }
+
+    #[test]
+    fn missing_frames_are_told_for_what_is_ticked() {
+        let dir = tempfile::tempdir().unwrap();
+        for reel in ["a/r1", "b/r2"] {
+            let folder = dir.path().join(reel);
+            std::fs::create_dir_all(&folder).unwrap();
+            for n in (1..=20).filter(|n| *n != 5) {
+                std::fs::write(folder.join(format!("f_{n:04}.dpx")), b"x").unwrap();
+            }
+        }
+        let source = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+        let all = Ask::default();
+        let named = |p: &PreviewPage| -> Vec<String> {
+            let paths = p.missing_frames.iter().map(|f| f.path.clone());
+            paths.collect()
+        };
+        let l = wait(Source::Local(vec![source("a"), source("b")]));
+        let p = l.page(&[], &all);
+        assert_eq!(named(&p), ["a/r1/f", "b/r2/f"]);
+        assert_eq!((p.incomplete_sequences, p.missing_frames_total), (2, 2));
+        assert_eq!(p.missing_frames[0].reason, "1 frame missing: 5");
+        let without = |path: &str| Filter {
+            picks: gannet_core::filter::Picks::new([(path.to_owned(), false)]),
+            ..Default::default()
+        };
+        let p = l.page(&[without("r1"), without("r2/f_0009.dpx")], &all);
+        assert_eq!(named(&p), ["b/r2/f"]);
+        assert_eq!(p.missing_frames_total, 1);
+
+        // Frames added one by one: the others were left out on purpose.
+        let some = (1..=20)
+            .filter(|n| ![5, 9].contains(n))
+            .map(|n| source(&format!("a/r1/f_{n:04}.dpx")));
+        let p = wait(Source::Local(some.collect())).page(&[], &all);
+        assert_eq!((p.files, p.incomplete_sequences), (18, 0));
     }
 
     #[test]

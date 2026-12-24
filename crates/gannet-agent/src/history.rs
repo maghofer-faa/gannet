@@ -91,6 +91,12 @@ struct StoredReport {
     failed: Vec<FileNote>,
     empty_folders: u64,
     sender_skipped: u64,
+    left_out: Vec<FileNote>,
+    name_warnings: Vec<FileNote>,
+    name_warnings_total: u64,
+    missing_frames: Vec<FileNote>,
+    incomplete_sequences: u64,
+    missing_frames_total: u64,
     filtered: u64,
     identical: u64,
     kept: Vec<String>,
@@ -238,13 +244,10 @@ fn status_from_report(r: StoredReport, path: &Path) -> JobStatus {
         "paused" => JobState::Paused,
         _ => JobState::Unspecified,
     };
-    let notes = |v: Vec<FileNote>| {
-        v.into_iter()
-            .map(|n| FailedFile {
-                path: n.path,
-                reason: n.reason,
-            })
-            .collect()
+    let notes = |v: Vec<FileNote>| v.into_iter().map(FailedFile::from).collect();
+    let first = |v: Vec<FileNote>| {
+        let named = v.into_iter().take(crate::report::NAMED);
+        named.map(FailedFile::from).collect()
     };
     JobStatus {
         state: state as i32,
@@ -264,6 +267,12 @@ fn status_from_report(r: StoredReport, path: &Path) -> JobStatus {
         flagged: notes(r.flagged),
         empty_folders: r.empty_folders,
         sender_skipped: r.sender_skipped,
+        left_out: first(r.left_out),
+        name_warnings: first(r.name_warnings),
+        name_warnings_total: r.name_warnings_total,
+        missing_frames: first(r.missing_frames),
+        incomplete_sequences: r.incomplete_sequences,
+        missing_frames_total: r.missing_frames_total,
         error: r.error,
         elapsed_ms: r.elapsed_ms,
         report_path: path.display().to_string(),
@@ -313,6 +322,7 @@ mod tests {
             "dest": "/d", "state": state, "started_unix": at, "elapsed_ms": 2000,
             "files_done": 10, "files_total": 10, "verified": 4, "skipped": 6,
             "bytes": 400, "bytes_total": 1000, "bytes_done": 1000,
+            "sender_skipped": 2, "left_out": [{"path": "l", "reason": "a link"}],
             "failed": [], "flagged": [], "kept": [], "renamed": [], "conflicts": []
         });
         std::fs::write(
@@ -361,6 +371,9 @@ mod tests {
         );
         assert!(jobs[1].report.is_some());
         assert!(jobs[2].report.is_none());
+        let ended = &jobs[1].status;
+        assert_eq!((ended.sender_skipped, ended.left_out.len()), (2, 1));
+        assert_eq!(ended.left_out[0].reason, "a link");
         assert_eq!(jobs[3].status.source, "scans/reel1");
         // Only the newest are kept.
         let newest: Vec<String> = load(d, 2).into_iter().map(|j| j.key).collect();
