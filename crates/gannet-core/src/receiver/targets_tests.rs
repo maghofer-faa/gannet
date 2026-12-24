@@ -115,6 +115,8 @@ struct Fault {
     bad: Option<(&'static str, MakeError)>,
     /// Writing hangs while set.
     hang: AtomicBool,
+    /// How long each write takes.
+    slow: Duration,
     /// The target is no longer there.
     unplugged: AtomicBool,
 }
@@ -144,6 +146,7 @@ impl PartialWriter for FaultyWriter {
         while self.fault.hang.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(5));
         }
+        std::thread::sleep(self.fault.slow);
         if self.fault.unplugged.load(Ordering::Relaxed) {
             return Err(io::Error::other("no such device (test)"));
         }
@@ -619,30 +622,22 @@ fn a_target_that_hangs_leaves_and_the_others_go_on() {
 #[test]
 fn a_slow_target_is_waited_for() {
     let src = Source::new(&[("big.mov", 600_000)]);
-    let (mut a, mut b) = (Folder::new(&src, "a"), Folder::new(&src, "b"));
-    let fault = Arc::clone(&b.sink.fault);
-    let done = AtomicBool::new(false);
+    // Every write takes a while, far less than the limit; all together take
+    // longer than that.
+    let slow = Fault {
+        slow: Duration::from_millis(50),
+        ..Default::default()
+    };
+    let (mut a, mut b) = (Folder::new(&src, "a"), Folder::faulty(&src, "b", slow));
     let cfg = ReceiveConfig {
-        target_timeout: Duration::from_millis(400),
+        target_timeout: Duration::from_millis(1500),
         ..config()
     };
-    std::thread::scope(|s| {
-        // Hangs again and again, for less than the limit each time.
-        s.spawn(|| {
-            while !done.load(Ordering::Relaxed) {
-                fault.hang.store(true, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(100));
-                fault.hang.store(false, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(6));
-            }
-            fault.hang.store(false, Ordering::Relaxed);
-        });
-        let r = run(&src, &mut [&mut a, &mut b], &cfg);
-        done.store(true, Ordering::Relaxed);
-        for r in r {
-            assert_eq!(r.unwrap().verified, 1);
-        }
-    });
+    let began = Instant::now();
+    for r in run(&src, &mut [&mut a, &mut b], &cfg) {
+        assert_eq!(r.unwrap().verified, 1);
+    }
+    assert!(began.elapsed() > cfg.target_timeout, "it was not slow");
     assert_eq!(b.files(), src.files);
 }
 
