@@ -15,9 +15,9 @@ use gannet_api::tonic::Code;
 use gannet_api::tonic::transport::Channel;
 use gannet_api::v1::agent_client::AgentClient;
 use gannet_api::v1::{
-    AcceptOfferRequest, AgentSettings, DropList, DropState, Filter, GetAgentInfoRequest,
-    IncomingOffer, JobRef, JobState, ListDropsRequest, OfferRef, OfferState, SendDropRequest,
-    SentDrop,
+    AcceptOfferRequest, AgentSettings, CopyEnd, DropList, DropState, Filter, GetAgentInfoRequest,
+    IncomingOffer, JobRef, JobState, ListDropsRequest, ListOutboundRequest, OfferRef, OfferState,
+    SendDropRequest, SentDrop,
 };
 use gannet_core::sender::{Sender, SenderConfig};
 
@@ -122,6 +122,23 @@ async fn wait_job(c: &mut AgentClient<Channel>, id: u64) {
     assert!(s.failed.is_empty(), "{:?}", s.failed);
 }
 
+/// Wait until the other PC has told how each copy it made from `c` ended,
+/// and how many files failed.
+async fn ends(c: &mut AgentClient<Channel>, want: &[(CopyEnd, u64)]) {
+    let mut got = Vec::new();
+    for _ in 0..200 {
+        let list = c.list_outbound(ListOutboundRequest {}).await.unwrap();
+        let list = list.into_inner().outbound;
+        assert!(list.iter().all(|o| o.tells_end), "{list:?}");
+        got = list.iter().map(|o| (o.end(), o.files_bad)).collect();
+        if got == want {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("{got:?} is not {want:?}");
+}
+
 async fn fingerprint(c: &mut AgentClient<Channel>) -> String {
     c.get_agent_info(GetAgentInfoRequest {})
         .await
@@ -193,6 +210,8 @@ async fn a_folder_sent_to_another_pc_lands_in_its_receive_folder() {
     let o = drops(&mut b).await.offers.remove(0);
     assert_eq!(o.state, OfferState::OfferAccepted as i32);
     assert_eq!(o.job, job);
+
+    ends(&mut a, &[(CopyEnd::CopyDone, 0)]).await;
 
     // A copied drop cannot be opened again.
     let again = b
@@ -490,6 +509,12 @@ async fn a_copy_that_delivers_nothing_is_a_failed_one() {
     let last = last.unwrap();
     assert_eq!(last.state, JobState::Done as i32, "{last:?}");
     assert_eq!((last.verified, last.failed.len()), (1, 1), "{last:?}");
+    // The sending PC hears of both.
+    ends(
+        &mut a,
+        &[(CopyEnd::CopyFailed, 0), (CopyEnd::CopyProblems, 1)],
+    )
+    .await;
 }
 
 /// Pair `a` with `b` (b accepts); returns a's fingerprint.

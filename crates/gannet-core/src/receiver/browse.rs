@@ -246,6 +246,19 @@ pub fn close_drop(addr: SocketAddr, cfg: &BrowseConfig, token: &str, done: bool)
     }
 }
 
+/// Tell the PC at `addr` how the copy it served as `job` ended.
+pub fn copy_ended(
+    addr: SocketAddr,
+    cfg: &BrowseConfig,
+    job: u64,
+    end: proto::CopyEnd,
+) -> Result<()> {
+    match ask_peer(addr, cfg, &Msg::CopyEnded { job, end }, "copies")?.1 {
+        Msg::Ack => Ok(()),
+        other => Err(unexpected(&other)),
+    }
+}
+
 /// Connect to the PC at `addr` only to learn its fingerprint (`None`: it
 /// proves no key, or speaks protocol 6 or older).
 pub fn identify(addr: SocketAddr, cfg: &BrowseConfig) -> Result<Option<Fingerprint>> {

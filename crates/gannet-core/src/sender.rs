@@ -255,6 +255,8 @@ struct JobStats {
     wanted: std::sync::OnceLock<(u64, u64)>,
     /// Stopped on this PC: every read is refused from now on.
     stopped: AtomicBool,
+    /// How it ended, once the receiver said so.
+    end: std::sync::OnceLock<proto::CopyEnd>,
 }
 
 /// Ended jobs [`Sender::outbound`] keeps listing.
@@ -285,6 +287,11 @@ pub struct OutboundJob {
     pub stopped: bool,
     /// The receiver is done with it (finished, stopped or gone).
     pub ended: bool,
+    /// The receiver says how it ended (protocol 13, with a key), and what
+    /// it said. It says so a little after `ended`, and not at all if it
+    /// lost the connection.
+    pub tells_end: bool,
+    pub end: Option<proto::CopyEnd>,
 }
 
 /// Why a read of a stopped job is refused.
@@ -629,6 +636,10 @@ impl Sender {
                         }
                         write_msg(&mut conn, &Msg::Ack)?;
                     }
+                    Msg::CopyEnded { job, end } if version >= proto::ENDED_VERSION => {
+                        self.copy_ended(job, peer, end);
+                        write_msg(&mut conn, &Msg::Ack)?;
+                    }
                     _ => break,
                 }
                 next = match fr.read(&mut conn) {
@@ -647,7 +658,7 @@ impl Sender {
 
         let job = match next {
             Msg::OpenJob { root, sub_path } => {
-                match self.open_job(&root, sub_path.as_deref(), peer, from) {
+                match self.open_job(&root, sub_path.as_deref(), peer, from, version) {
                     Ok((job, target)) => {
                         if let (Some(token), Some(peer), Some(h)) =
                             (proto::drop_token(&root), peer, &self.cfg.drops)
@@ -913,6 +924,7 @@ impl Sender {
         sub: Option<&str>,
         peer: Option<Fingerprint>,
         from: Option<SocketAddr>,
+        version: u32,
     ) -> Result<(Arc<Job>, Source), (ErrorCode, String)> {
         let no_scan = |why: String| {
             (
@@ -978,6 +990,8 @@ impl Sender {
                     started_unix: job.started_unix,
                     stopped: false,
                     ended: false,
+                    tells_end: peer.is_some() && version >= proto::ENDED_VERSION,
+                    end: None,
                 },
             });
             // Keep the running ones and the last few that ended.
@@ -1034,10 +1048,22 @@ impl Sender {
                     bytes_sent: e.stats.bytes_sent.load(Ordering::Relaxed),
                     stopped: e.stats.stopped.load(Ordering::Relaxed),
                     ended: e.job.strong_count() == 0,
+                    end: e.stats.end.get().copied(),
                     ..e.info.clone()
                 }
             })
             .collect()
+    }
+
+    /// `peer` says how its copy `id` ended. One that is not its own, or no
+    /// longer listed, is ignored.
+    fn copy_ended(&self, id: u64, peer: Option<Fingerprint>, end: proto::CopyEnd) {
+        let outbound = self.outbound.lock().unwrap_or_else(|p| p.into_inner());
+        let own = |e: &&OutboundEntry| e.info.id == id && peer.is_some() && e.info.peer == peer;
+        if let Some(e) = outbound.iter().find(own) {
+            // Said once.
+            let _ = e.stats.end.set(end);
+        }
     }
 
     /// Stop job `id`: every read of it is refused from now on (the
@@ -2927,6 +2953,41 @@ mod tests {
                 format!("closed {code} abc false"),
             ]
         );
+    }
+
+    /// Only the device that made a copy says how it ended, and only once.
+    #[test]
+    fn a_receiver_says_how_its_own_copy_ended() {
+        use crate::receiver::browse::{BrowseConfig, copy_ended};
+        use proto::CopyEnd;
+        let f = fixture_cfg(|cfg| {
+            cfg.key = Some(Arc::new(LocalKey::generate()));
+        });
+        let me = Arc::new(LocalKey::generate());
+        let mut c = Client::connect_keyed(f.addr, PROTO_VERSION, Some(&me));
+        c.send(&Msg::OpenJob {
+            root: "scans".into(),
+            sub_path: None,
+        });
+        let Got::Msg(Msg::JobOpened { job, .. }) = c.recv() else {
+            panic!("not opened");
+        };
+        let as_device = |key: &Arc<LocalKey>| BrowseConfig {
+            key: Some(Arc::clone(key)),
+            ..Default::default()
+        };
+        let end = || {
+            let o = f.sender.outbound().remove(0);
+            assert!(o.tells_end);
+            o.end
+        };
+        let other = as_device(&Arc::new(LocalKey::generate()));
+        copy_ended(f.addr, &other, job, CopyEnd::Failed).unwrap();
+        copy_ended(f.addr, &as_device(&me), job + 1, CopyEnd::Failed).unwrap();
+        assert_eq!(end(), None);
+        copy_ended(f.addr, &as_device(&me), job, CopyEnd::Problems(3)).unwrap();
+        copy_ended(f.addr, &as_device(&me), job, CopyEnd::Done).unwrap();
+        assert_eq!(end(), Some(CopyEnd::Problems(3)));
     }
 
     /// A folder link to `target` at `link` (a junction on Windows, which

@@ -588,6 +588,9 @@ async fn serve(
         let mut s = lock(snapshot);
         s.jobs.clear();
         s.cancelling.clear();
+        s.session += 1;
+        s.outbound_heard = false;
+        s.drops_heard = false;
         // It may also be another version.
         s.info = None;
         s.revision += 1;
