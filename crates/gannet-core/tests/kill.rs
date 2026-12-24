@@ -255,7 +255,7 @@ fn kill_then_resume(two: bool) {
     let idle = timed(calib.path());
     // Each round gets at most a tenth of the work window, so a job takes
     // many killed rounds to finish and kills land at all stages.
-    let (idle_ms, work_ms) = if two {
+    let (idle_ms, mut work_ms) = if two {
         // Here also a run with nothing left waits for the slow listing, and
         // files are copied from its start: any moment will do.
         (10, (full.as_millis() as u64 * 9 / 10).max(2))
@@ -286,8 +286,17 @@ fn kill_then_resume(two: bool) {
         for (dest, _) in targets(two) {
             assert_final_names_complete(&dir.path().join(dest), &format!("{dest}, round {round}"));
         }
-        if finished {
+        if finished && killed > 0 {
             break;
+        }
+        if finished {
+            // Faster than when it was timed (a busy machine): once more, and
+            // killed sooner.
+            work_ms = (work_ms / 2).max(1);
+            for (dest, db) in targets(two) {
+                let _ = std::fs::remove_dir_all(dir.path().join(dest));
+                let _ = std::fs::remove_file(dir.path().join(db));
+            }
         }
     }
     assert!(
