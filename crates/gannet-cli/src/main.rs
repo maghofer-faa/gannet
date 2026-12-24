@@ -21,7 +21,7 @@ use gannet_api::v1::{
 };
 use gannet_api::v1::{
     AgentInfo, ConflictPolicy as ApiConflict, DeviceAddress, DeviceList, DeviceRef,
-    GetAgentInfoRequest, JobRef, JobState, JobStatus, ListDevicesRequest, ListJobsRequest,
+    GetAgentInfoRequest, JobRef, JobRefs, JobState, JobStatus, ListDevicesRequest, ListJobsRequest,
     ListPairingsRequest, ListTrustedRequest, PairTarget, Pairing, PairingAnswer, PairingList,
     PairingState, PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, TrustedList,
 };
@@ -167,8 +167,10 @@ enum Cmd {
     /// Run a paused, cancelled, failed or interrupted job again; only what
     /// is not verified yet is copied. A check starts over.
     Resume {
-        /// Job ID.
-        id: u64,
+        /// Job ID. Several targets of one copy go on together (what they lack
+        /// is read once) if all their jobs are given.
+        #[arg(required = true, value_name = "ID")]
+        ids: Vec<u64>,
         /// Print the new job ID and return instead of following the job.
         #[arg(long)]
         detach: bool,
@@ -1349,25 +1351,39 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
                 } else {
                     request.local_source.clone()
                 };
-                let id = client
+                let started = client
                     .submit_job(request)
                     .await
                     .map_err(|s| anyhow::anyhow!(gannet_api::status_text(&s)))?
-                    .into_inner()
-                    .id;
-                if detach {
-                    println!("{id}");
-                } else {
-                    eprintln!("job {id}: {what} -> {}", spec.dest.display());
+                    .into_inner();
+                let dests = std::iter::once(&spec.dest).chain(&spec.more_dests);
+                let started_ids = std::iter::once(started.id).chain(started.more);
+                let before = ids.len();
+                for (id, dest) in started_ids.zip(dests) {
+                    if detach {
+                        println!("{id}");
+                    } else {
+                        eprintln!("job {id}: {what} -> {}", dest.display());
+                    }
+                    ids.push(id);
                 }
-                ids.push(id);
+                anyhow::ensure!(
+                    ids.len() - before > spec.more_dests.len(),
+                    "the agent is older than this program and copies to {} only; restart it to \
+                     copy to several targets",
+                    spec.dest.display()
+                );
             }
             if detach {
                 return Ok(ExitCode::SUCCESS);
             }
             // One after another; the worst result is the exit code.
             let mut code = ExitCode::SUCCESS;
+            let several = ids.len() > 1;
             for id in ids {
+                if several {
+                    eprintln!("job {id}:");
+                }
                 let c = watch(&mut client, id).await?;
                 if c != ExitCode::SUCCESS {
                     code = c;
@@ -1601,14 +1617,33 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
             println!("pause requested for job {id}; continue with: gannet resume {id}");
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Resume { id, detach } => {
-            let new = client.resume_job(JobRef { id }).await?.into_inner().id;
+        Cmd::Resume { ids, detach } => {
+            let new = match ids[..] {
+                [id] => vec![client.resume_job(JobRef { id }).await?.into_inner().id],
+                _ => {
+                    let ids = ids.clone();
+                    client.resume_jobs(JobRefs { ids }).await?.into_inner().ids
+                }
+            };
+            for (new, id) in new.iter().zip(&ids) {
+                if detach {
+                    println!("{new}");
+                } else {
+                    eprintln!("job {new}: job {id} resumed");
+                }
+            }
             if detach {
-                println!("{new}");
                 return Ok(ExitCode::SUCCESS);
             }
-            eprintln!("job {new}: job {id} resumed");
-            watch(&mut client, new).await
+            // One after another; the worst result is the exit code.
+            let mut code = ExitCode::SUCCESS;
+            for id in new {
+                let c = watch(&mut client, id).await?;
+                if c != ExitCode::SUCCESS {
+                    code = c;
+                }
+            }
+            Ok(code)
         }
     }
 }

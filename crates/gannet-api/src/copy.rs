@@ -13,7 +13,7 @@ use gannet_core::filter::{self, Glob};
 pub use gannet_core::filter::{FrameRange, Picks};
 pub use gannet_core::frames::{Frames, sequences};
 
-use crate::v1::{ConflictPolicy as ApiConflict, Filter, Pick, SubmitJobRequest};
+use crate::v1::{ConflictPolicy as ApiConflict, Filter, MoreTarget, Pick, SubmitJobRequest};
 
 /// Everything a copy is started with.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -32,6 +32,12 @@ pub struct CopySpec {
     pub src: String,
     /// Destination folder; must be absolute.
     pub dest: PathBuf,
+    /// Further ones: the files are read once and copied to all.
+    pub more_dests: Vec<PathBuf>,
+    /// Bytes that must be free at `dest` and at each of `more_dests` for the
+    /// copy to start there (missing: 0). Where they are not, it starts once
+    /// there is room.
+    pub wait_for_free: Vec<u64>,
     /// Parallel TCP streams; `None` lets the agent pick while copying.
     pub streams: Option<u32>,
     /// What to do with files that already exist at the destination.
@@ -162,6 +168,18 @@ impl CopySpec {
             sent_by: String::new(),
             save_checksums: self.save_checksums,
             device: self.device.clone(),
+            more_targets: self
+                .more_dests
+                .iter()
+                .enumerate()
+                .map(|(i, dest)| MoreTarget {
+                    dest: dest.to_string_lossy().into_owned(),
+                    wait_for_free: self.wait_for_free.get(i + 1).copied().unwrap_or(0),
+                })
+                .collect(),
+            group: String::new(),
+            place: 0,
+            wait_for_free: self.wait_for_free.first().copied().unwrap_or(0),
         }
     }
 }

@@ -13,7 +13,7 @@ mod write;
 
 pub use commit::{FileOutcome, JobReport, Source, recover, run_job, transfer_file};
 pub use net::{
-    Activity, Amount, ConflictDetail, FinishedFile, MetaOptions, OnFinished, Progress,
+    Activity, Amount, ConflictDetail, FinishedFile, MetaOptions, OnEnded, OnFinished, Progress,
     ReceiveConfig, ReceiveReport, Remote, Target, TargetOptions, receive, receive_all,
 };
 pub use sink::{DirectSink, PartialSink, PartialWriter};

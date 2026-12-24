@@ -19,11 +19,11 @@ use gannet_api::v1::{
 use gannet_api::v1::{
     AgentInfo, AgentSettings, CancelJobResponse, ConflictPolicy as ApiConflict,
     Device as ApiDevice, DeviceAddress, DeviceList, DeviceRef, Export, ExportAudience, FailedFile,
-    GetAgentInfoRequest, GetSettingsRequest, JobRef, JobReport as ApiJobReport, JobState,
+    GetAgentInfoRequest, GetSettingsRequest, JobRef, JobRefs, JobReport as ApiJobReport, JobState,
     JobStatus, ListDevicesRequest, ListJobsRequest, ListJobsResponse, ListPairingsRequest,
     ListTrustedRequest, PairTarget, Pairing as ApiPairing, PairingAnswer, PairingList,
-    PairingState, PauseJobResponse, RenamedFile, ResolveConflictsRequest, SubmitJobRequest,
-    TrustedDevice as ApiTrusted, TrustedList, UpdateSettingsResponse, Visibility,
+    PairingState, PauseJobResponse, RenamedFile, ResolveConflictsRequest, StartedJobs,
+    SubmitJobRequest, TrustedDevice as ApiTrusted, TrustedList, UpdateSettingsResponse, Visibility,
 };
 use gannet_api::v1::{CheckFilesRequest, CheckPlan, CopyEnd as ApiCopyEnd, PlanCheckRequest};
 use gannet_api::v1::{
@@ -38,7 +38,7 @@ use gannet_core::filter::{Filter, FrameRange, Glob};
 use gannet_core::journal::SqliteJournal;
 use gannet_core::proto::CopyEnd;
 use gannet_core::receiver::{
-    DirectSink, MetaOptions, OnFinished, Progress, ReceiveConfig, ReceiveReport, Remote, receive,
+    DirectSink, MetaOptions, OnFinished, Progress, ReceiveConfig, ReceiveReport, Remote,
 };
 use gannet_core::sender::{Sender, StopListening};
 use gannet_core::sources::{Several, Source};
@@ -57,6 +57,11 @@ use crate::report::{self, FileNote, JobReport};
 use crate::route;
 use crate::settings::{self, AudienceGroup, AudienceSetting, Settings};
 use crate::trust::{PairState, Trust};
+
+mod queue;
+mod run;
+
+use run::{Again, Copying, StateFiles};
 
 /// How often `WatchJob` sends a snapshot.
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
@@ -248,6 +253,8 @@ struct Inner {
     state_dir: PathBuf,
     /// This run's jobs.
     jobs: Mutex<BTreeMap<u64, Arc<Job>>>,
+    /// The jobs that wait for their disk. Locked before `jobs`.
+    queue: Mutex<queue::Queue>,
     /// Jobs of earlier runs, read from the state directory at start.
     history: Mutex<BTreeMap<u64, PastJob>>,
     next_id: AtomicU64,
@@ -450,6 +457,7 @@ impl AgentBuilder {
                     .unwrap_or_else(|| self.state_dir.join(settings::FILE_NAME)),
                 state_dir: self.state_dir,
                 jobs: Mutex::new(BTreeMap::new()),
+                queue: Mutex::default(),
                 exports_index: Mutex::new(HashMap::new()),
                 previews: Default::default(),
                 retries: Mutex::new(HashMap::new()),
@@ -562,6 +570,8 @@ struct Job {
     from: String,
     source: String,
     dest: String,
+    /// The folder the files land in (that of the files, for a check).
+    folder: PathBuf,
     /// When the copy started running (when it was submitted, while queued).
     started: Mutex<Instant>,
     started_at: SystemTime,
@@ -575,8 +585,8 @@ struct Job {
     check: Option<Checking>,
     /// The first files a check found something wrong with.
     check_failed: Mutex<Vec<FailedFile>>,
-    /// The run, while the job waits in its disk's queue.
-    queued: Mutex<Option<Launch>>,
+    /// It waits in the queue for its disk.
+    queued: std::sync::atomic::AtomicBool,
     /// Pause was asked: the job ends as paused, not cancelled.
     pausing: std::sync::atomic::AtomicBool,
     /// A move, once its originals were dealt with.
@@ -601,15 +611,6 @@ struct Job {
     ended_ms: AtomicU64,
 }
 
-/// A queued job's run, started when its disk is free.
-struct Launch(Box<dyn FnOnce() + Send>);
-
-impl std::fmt::Debug for Launch {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Launch")
-    }
-}
-
 #[derive(Debug, Clone)]
 enum Outcome {
     Done(Box<ReceiveReport>),
@@ -617,9 +618,8 @@ enum Outcome {
     Checked,
     Failed {
         why: String,
-        /// The other PC could not be reached or the connection to it was
-        /// lost, so trying again later can help.
-        lost: bool,
+        /// Whether trying again later can help.
+        again: Again,
     },
     Cancelled,
     /// Stopped by Pause; Resume continues it. Never resumed by itself.
@@ -631,7 +631,10 @@ impl Outcome {
     /// was lost: that PC can't be reached, and the copy is tried again.
     fn told(&self) -> Option<CopyEnd> {
         Some(match self {
-            Outcome::Failed { lost: true, .. } => return None,
+            Outcome::Failed {
+                again: Again::Sender,
+                ..
+            } => return None,
             Outcome::Done(r) if nothing_delivered(r).is_some() => CopyEnd::Failed,
             Outcome::Done(r) if !r.conflicts.is_empty() => CopyEnd::Unfinished,
             Outcome::Done(r) => match (r.failed.len() + r.flagged.len()) as u64 {
@@ -868,15 +871,20 @@ impl Job {
         self.note(if n.problems() == 0 { "info" } else { "error" }, end);
     }
 
-    /// It broke off because the other PC went away, and is to be tried again
-    /// by itself (unless it was given up).
-    fn was_lost(&self) -> bool {
-        !self.from.is_empty()
-            && self.request.auto_resume != Some(false)
-            && matches!(
-                &*lock(&self.outcome),
-                Some(Outcome::Failed { lost: true, .. })
-            )
+    /// It broke off because the other PC went away, or one target of several
+    /// did or is full, and is to be tried again by itself (unless it was
+    /// given up). `None` if not.
+    fn was_lost(&self) -> Option<Again> {
+        let Some(Outcome::Failed { again, .. }) = &*lock(&self.outcome) else {
+            return None;
+        };
+        let can_help = match again {
+            Again::No => false,
+            Again::Sender => !self.from.is_empty(),
+            // The user sees to the only target of a copy.
+            Again::Target | Again::Room(_) => !self.request.group.is_empty(),
+        };
+        (can_help && self.request.auto_resume != Some(false)).then_some(*again)
     }
 
     /// Not ended yet: running or queued.
@@ -885,7 +893,7 @@ impl Job {
     }
 
     fn is_queued(&self) -> bool {
-        lock(&self.queued).is_some()
+        self.queued.load(Ordering::Relaxed)
     }
 
     fn elapsed_ms(&self) -> u64 {
@@ -1625,7 +1633,7 @@ impl AgentService {
             }
             None => self.default_dest(&o),
         };
-        let job = self.start_job(SubmitJobRequest {
+        let job = self.start_one(SubmitJobRequest {
             from: o.address.to_string(),
             root: gannet_core::proto::drop_root(&o.offer.token),
             dest: dest.display().to_string(),
@@ -1930,14 +1938,13 @@ fn resolve(from: &str) -> Result<SocketAddr, String> {
 }
 
 impl AgentService {
-    fn decisions_path(&self, key: &str) -> PathBuf {
-        self.inner
+    fn decisions_path(inner: &Inner, key: &str) -> PathBuf {
+        inner
             .state_dir
             .join("jobs")
             .join(format!("{key}.decisions.json"))
     }
 
-    /// Validate `r`, register the job and start it on its own thread.
     /// Serve `source` to local jobs; returns where to copy it from, the
     /// drop root and the key to prove.
     fn serve_local(&self, source: &Source) -> Result<(String, String, Arc<LocalKey>), Status> {
@@ -1986,22 +1993,25 @@ impl AgentService {
         }
     }
 
-    /// Where `job` copies from: chosen anew for each run, so one that lost
-    /// its connection goes on over another when the first one is gone.
-    fn reach_sender(&self, job: &Job, from: &str) -> Result<SocketAddr, String> {
-        let device = &job.request.device;
+    /// Where `jobs`, the targets of one copy, copy from: chosen anew for each
+    /// run, so one that lost its connection goes on over another when the
+    /// first one is gone.
+    fn reach_sender(&self, jobs: &[Arc<Job>], from: &str) -> Result<SocketAddr, String> {
+        let device = &jobs[0].request.device;
+        let cancelled = || jobs.iter().all(|j| j.progress.is_cancelled());
         if !device.is_empty() {
-            self.wait_to_find(job, device);
+            self.wait_to_find(&cancelled, device);
         }
-        let addr = self.reach(from, device, &|text| job.note("info", text), &|| {
-            job.progress.is_cancelled()
-        })?;
-        *lock(&job.reached) = Some(addr);
+        let note = |text: String| jobs.iter().for_each(|j| j.note("info", text.clone()));
+        let addr = self.reach(from, device, &note, &cancelled)?;
+        for job in jobs {
+            *lock(&job.reached) = Some(addr);
+        }
         Ok(addr)
     }
 
     /// Just after the agent started, give `device` a moment to be found.
-    fn wait_to_find(&self, job: &Job, device: &str) {
+    fn wait_to_find(&self, cancelled: &dyn Fn() -> bool, device: &str) {
         let Some(discovery) = &self.inner.discovery else {
             return;
         };
@@ -2013,7 +2023,7 @@ impl AgentService {
                 .any(|d| (d.announced.as_ref()).is_some_and(|a| a.fingerprint == device))
         };
         let mut waited = false;
-        while self.inner.started.elapsed() < FIND_FOR && !job.progress.is_cancelled() {
+        while self.inner.started.elapsed() < FIND_FOR && !cancelled() {
             if found() {
                 if waited {
                     // Its other addresses follow the first.
@@ -2026,11 +2036,149 @@ impl AgentService {
         }
     }
 
-    fn start_job(&self, mut r: SubmitJobRequest) -> Result<u64, Status> {
+    /// Start the copy `r` asks for, to one target. Returns its job.
+    fn start_one(&self, r: SubmitJobRequest) -> Result<u64, Status> {
+        let ids = self.start_copies(vec![r])?;
+        ids.first()
+            .copied()
+            .ok_or_else(|| Status::internal("no job was started"))
+    }
+
+    /// Start the copy `r` asks for, to one or several targets. Returns the
+    /// job of each, in their order.
+    fn submit(&self, mut r: SubmitJobRequest) -> Result<Vec<u64>, Status> {
+        let more = std::mem::take(&mut r.more_targets);
+        r.group = String::new();
+        r.place = 0;
+        if !more.is_empty() {
+            if r.r#move {
+                return Err(Status::invalid_argument(
+                    "a move to several targets is not possible; copy instead",
+                ));
+            }
+            let now = SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            r.group = format!(
+                "{:x}-{:x}",
+                now.unwrap_or_default().as_nanos(),
+                self.inner.next_id.load(Ordering::Relaxed)
+            );
+        }
+        let mut targets = vec![r.clone()];
+        targets.extend(
+            more.into_iter()
+                .zip(1..)
+                .map(|(t, place)| SubmitJobRequest {
+                    dest: t.dest,
+                    wait_for_free: t.wait_for_free,
+                    place,
+                    ..r.clone()
+                }),
+        );
+        self.start_copies(targets)
+    }
+
+    /// Validate `requests`, which differ in their targets only, register a
+    /// job for each and start them together.
+    fn start_copies(&self, requests: Vec<SubmitJobRequest>) -> Result<Vec<u64>, Status> {
+        let first = requests
+            .first()
+            .ok_or_else(|| Status::invalid_argument("no copy to start"))?;
         // A local copy: the source is a path here, read through the
         // private sender.
-        let local_source = local_source_of(&r)?;
-        if local_source.is_none() && (r.from.is_empty() || r.root.is_empty()) {
+        let source = local_source_of(first)?;
+        let filter = Filter {
+            several: matches!(source, Some(Source::Several(_))),
+            ..to_filter(first.filter.clone().unwrap_or_default())
+                .map_err(Status::invalid_argument)?
+        };
+        let streams = first.streams as usize;
+        let jobs = requests
+            .into_iter()
+            .map(|r| self.new_job(r, source.clone(), &filter))
+            .collect::<Result<Vec<_>, _>>()?;
+        if jobs.len() > 1 {
+            apart(&jobs, source.as_ref())?;
+        }
+        {
+            let mut known = lock(&self.inner.jobs);
+            let running = |key: &str| known.values().any(|j| j.key == key && j.is_running());
+            if jobs.iter().any(|j| running(&j.0.key)) {
+                return Err(Status::failed_precondition(
+                    "the same copy is already running",
+                ));
+            }
+            known.extend(jobs.iter().map(|j| (j.0.id, Arc::clone(&j.0))));
+        }
+        self.prune();
+        let (mut root, mut from) = (jobs[0].0.request.root.clone(), jobs[0].0.from.clone());
+        let mut key = self.signing_key();
+        let mut expect = None;
+        if let Some(source) = &source {
+            for _ in &jobs {
+                match self.serve_local(source) {
+                    Ok((addr, drop_root, local_key)) => {
+                        from = addr;
+                        root = drop_root;
+                        expect = Some(*local_key.fingerprint());
+                        key = Some(local_key);
+                    }
+                    Err(e) => {
+                        let mut known = lock(&self.inner.jobs);
+                        jobs.iter().for_each(|j| drop(known.remove(&j.0.id)));
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        let ids = jobs.iter().map(|j| j.0.id).collect();
+        let mut start = Vec::with_capacity(jobs.len());
+        for (job, need) in jobs {
+            self.record_start(&job);
+            let free = free_at(&job.folder);
+            if free < need {
+                let failed = Outcome::Failed {
+                    why: format!(
+                        "destination I/O error: There is not enough space on the disk: {} is \
+                         free, {} is needed",
+                        human_bytes(free),
+                        human_bytes(need)
+                    ),
+                    again: Again::Room(need),
+                };
+                job.note_end(&failed, 0);
+                self.end_unrun(&job, failed);
+            } else {
+                start.push(job);
+            }
+        }
+        if let Some(first) = start.first() {
+            let copying = Copying {
+                inner: Arc::clone(&self.inner),
+                from,
+                root,
+                sub: match source {
+                    Some(_) => String::new(),
+                    None => first.request.sub_path.trim_matches('/').to_owned(),
+                },
+                key,
+                expect,
+                streams,
+                filter,
+            };
+            self.inner.launch(start, move |jobs| copying.run(jobs));
+        }
+        Ok(ids)
+    }
+
+    /// The job for `r`, which copies `source` if that is on this PC, and how
+    /// much room it waits for.
+    fn new_job(
+        &self,
+        mut r: SubmitJobRequest,
+        source: Option<Source>,
+        filter: &Filter,
+    ) -> Result<(Arc<Job>, u64), Status> {
+        if source.is_none() && (r.from.is_empty() || r.root.is_empty()) {
             return Err(Status::invalid_argument("from and root are required"));
         }
         if !r.device.is_empty() {
@@ -2039,39 +2187,35 @@ impl AgentService {
                 r.expect_fingerprint = r.device.clone();
             }
         }
-        let dest = PathBuf::from(&r.dest);
-        if !dest.is_absolute() {
+        let mut folder = PathBuf::from(&r.dest);
+        if !folder.is_absolute() {
             return Err(Status::invalid_argument(
                 "dest must be an absolute path on the agent's machine",
             ));
         }
-        let request_for_resume = r.clone();
-        // A folder lands inside dest under its own name, as Explorer does.
-        let mut dest = dest;
+        // Whoever resumes it wants it to run.
+        let need = std::mem::take(&mut r.wait_for_free);
+        // The request as submitted: Resolve and Resume run it again, and a
+        // local copy must not add the folder's name to dest a second time.
+        let request = r.clone();
         // What tells the copy apart from others: where it is resumed from.
         let mut identity = r.root.clone();
-        if let Some(source) = &local_source {
-            // Of several, each has its name in the manifest already.
+        if let Some(source) = &source {
+            // A folder lands inside dest under its own name, as Explorer
+            // does. Of several, each has its name in the manifest already.
             if let Source::One(path) = source
                 && path.is_dir()
                 && let Some(name) = path.file_name()
             {
-                dest = dest.join(name);
+                folder = folder.join(name);
             }
             r.from = "local".into();
             r.root = source_shown(source);
             r.sub_path = String::new();
-            r.dest = dest.display().to_string();
+            r.dest = folder.display().to_string();
             identity = source_text(source, display_path);
         }
-        let sub = r.sub_path.trim_matches('/').to_string();
-        // The request as submitted: Resolve runs it again, and a local
-        // copy must not add the folder's name to dest a second time.
-        let request = request_for_resume.clone();
-        let filter = Filter {
-            several: matches!(local_source, Some(Source::Several(_))),
-            ..to_filter(r.filter.unwrap_or_default()).map_err(Status::invalid_argument)?
-        };
+        let sub = r.sub_path.trim_matches('/');
         let on_conflict = match ApiConflict::try_from(r.on_conflict) {
             Ok(ApiConflict::Unspecified | ApiConflict::SkipIdentical) => {
                 ConflictPolicy::SkipIdentical
@@ -2082,27 +2226,25 @@ impl AgentService {
             Ok(ApiConflict::Ask) => ConflictPolicy::Ask,
             Err(_) => return Err(Status::invalid_argument("unknown conflict policy")),
         };
-        let key = journal_key(&r.from, &identity, &sub, &r.dest);
-
-        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
-        let job = Arc::new(Job {
-            id,
-            key: key.clone(),
-            from: r.from.clone(),
+        let job = Job {
+            id: self.inner.next_id.fetch_add(1, Ordering::Relaxed),
+            key: journal_key(&r.from, &identity, sub, &r.dest),
             source: if sub.is_empty() {
                 r.root.clone()
             } else {
                 format!("{}/{sub}", r.root)
             },
-            dest: r.dest.clone(),
+            from: r.from,
+            dest: r.dest,
             started: Mutex::new(Instant::now()),
             started_at: SystemTime::now(),
             progress: Arc::new(Progress::default()),
-            disk: local_source.as_ref().map(|_| disk_of(&dest)),
-            served: local_source.clone(),
+            disk: source.is_some().then(|| disk_of(&folder)),
+            folder,
+            served: source,
             check: None,
             check_failed: Mutex::default(),
-            queued: Mutex::new(None),
+            queued: Default::default(),
             pausing: Default::default(),
             moved: Mutex::new(None),
             list: Mutex::new(None),
@@ -2115,201 +2257,35 @@ impl AgentService {
             reached: Mutex::new(None),
             outcome: Mutex::new(None),
             ended_ms: AtomicU64::new(0),
-        });
-        {
-            let mut jobs = lock(&self.inner.jobs);
-            if jobs.values().any(|j| j.key == key && j.is_running()) {
-                return Err(Status::failed_precondition(
-                    "the same copy is already running",
-                ));
-            }
-            jobs.insert(id, Arc::clone(&job));
-        }
+        };
+        Ok((Arc::new(job), need))
+    }
 
-        self.prune();
-        let jobs_dir = self.inner.state_dir.join("jobs");
-        let journal_path = jobs_dir.join(format!("{key}.db"));
-        let report_path = jobs_dir.join(format!("{key}{}", history::REPORT_SUFFIX));
-        // Records that this run started; if no report follows, the next agent
-        // run lists the copy as interrupted.
+    /// Record that this run of `job` started; if no report follows, the next
+    /// agent run lists the copy as interrupted.
+    fn record_start(&self, job: &Job) {
+        let r = &job.request;
+        let local = job.served.is_some();
         let start = JobStart {
-            from: r.from.clone(),
-            root: r.root.clone(),
-            sub_path: sub.clone(),
-            dest: r.dest.clone(),
+            from: job.from.clone(),
+            root: match &job.served {
+                Some(source) => source_shown(source),
+                None => r.root.clone(),
+            },
+            sub_path: match local {
+                true => String::new(),
+                false => r.sub_path.trim_matches('/').to_owned(),
+            },
+            dest: job.dest.clone(),
             started_unix: report::unix_secs(job.started_at),
-            request: hex(&prost::Message::encode_to_vec(&request_for_resume)),
+            request: hex(&prost::Message::encode_to_vec(r)),
             auto_resume: r.auto_resume.unwrap_or(true),
             check: None,
         };
-        let start_path = jobs_dir.join(format!("{key}{}", history::JOB_SUFFIX));
-        if let Err(e) = std::fs::create_dir_all(&jobs_dir).and_then(|()| start.save(&start_path)) {
-            eprintln!("cannot record job start in {}: {e}", start_path.display());
-        }
-        let decisions_path = self.decisions_path(&key);
-        // 0 = pick automatically while the job runs.
-        let streams = r.streams as usize;
-        let (mut root, mut from) = (r.root, r.from);
-        let inner = Arc::clone(&self.inner);
-        let mut key = self.signing_key();
-        let mut expect = None;
-        if let Some(source) = &local_source {
-            let (addr, drop_root, local_key) = match self.serve_local(source) {
-                Ok(v) => v,
-                Err(e) => {
-                    lock(&self.inner.jobs).remove(&id);
-                    return Err(e);
-                }
-            };
-            from = addr;
-            root = drop_root;
-            expect = Some(*local_key.fingerprint());
-            key = Some(local_key);
-        }
-        let run_job_ = Arc::clone(&job);
-        let list_filter = filter.clone();
-        let run = move || {
-            let job = run_job_;
-            *lock(&job.started) = Instant::now();
-            let name = match job.request.sent_item.as_str() {
-                "" => Path::new(&job.source)
-                    .file_name()
-                    .map_or(job.source.clone(), |n| n.to_string_lossy().into_owned()),
-                // The source of what was sent is only a token.
-                sent => sent.to_owned(),
-            };
-            job.note("info", format!("Started: {name} to {}", job.dest));
-            let service = AgentService {
-                inner: Arc::clone(&inner),
-            };
-            let outcome = run_job(
-                &job,
-                key,
-                expect,
-                || match &job.served {
-                    Some(_) => resolve(&from),
-                    None => service.reach_sender(&job, &from),
-                },
-                root,
-                sub,
-                &dest,
-                &journal_path,
-                streams,
-                filter,
-                &decisions_path,
-            );
-            if let Some(source) = &job.served {
-                AgentService::unserve_local(&inner, source);
-            }
-            // Before a move deletes anything. Whoever cancels or pauses now
-            // gets that: the next run finds all files in place, and saves the
-            // list then.
-            let outcome = match outcome {
-                Outcome::Done(r)
-                    if job.request.save_checksums
-                        && !save_list(&job, &r, &dest, &journal_path, list_filter) =>
-                {
-                    Outcome::Cancelled
-                }
-                o => o,
-            };
-            let outcome = match outcome {
-                Outcome::Cancelled if job.pausing.load(Ordering::Relaxed) => Outcome::Paused,
-                o => o,
-            };
-            // A move: the originals go once their copies are verified.
-            if let (Outcome::Done(report), Some(source), true) =
-                (&outcome, &job.served, job.request.r#move)
-            {
-                let moved = if report.failed.is_empty() && report.flagged.is_empty() {
-                    crate::moving::delete_originals(
-                        source,
-                        &dest,
-                        &journal_path,
-                        &report.empty_dirs,
-                    )
-                } else {
-                    crate::moving::Moved::kept_all(
-                        source,
-                        "some files failed or changed during the copy; nothing was deleted",
-                    )
-                };
-                *lock(&job.moved) = Some(moved);
-            }
-            let elapsed = job.elapsed_ms();
-            job.note_end(&outcome, elapsed);
-            let failure = outcome.failure();
-            if let Some(why) = &failure {
-                inner.on_error.report(&format!(
-                    "gannet job {} ({} -> {}) failed: {why}",
-                    job.id, job.source, job.dest
-                ));
-            }
-            let stopped_by_agent =
-                matches!(outcome, Outcome::Cancelled) && inner.stopping.load(Ordering::Relaxed);
-            // The report is in place before clients see the job as ended.
-            // A job the stopping agent cancelled writes none: it stays
-            // interrupted, and the next start continues it.
-            if !stopped_by_agent
-                && report::write(&report_path, &job.report(&outcome, elapsed)).is_ok()
-            {
-                *lock(&job.report_path) = Some(report_path.display().to_string());
-            }
-            // A drop that failed to copy can be accepted again.
-            if let (Some(why), Some(token), Some(drops)) = (
-                &failure,
-                gannet_core::proto::drop_token(&job.request.root),
-                &inner.drops,
-            ) {
-                let peer = gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint);
-                drops.copy_failed(token, peer, why);
-            }
-            // A drop copied completely: the PC that offered it may forget it.
-            if let (Outcome::Done(report), Some(token), Some(drops)) = (
-                &outcome,
-                gannet_core::proto::drop_token(&job.request.root),
-                &inner.drops,
-            ) && report.failed.is_empty()
-                && report.flagged.is_empty()
-                && let Some(addr) = job.sender_addr()
-            {
-                let peer = gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint);
-                drops.copied(addr, token, peer);
-            }
-            tell_the_sender(&inner, &job, &outcome);
-            {
-                let mut slot = lock(&job.outcome);
-                job.ended_ms.store(elapsed, Ordering::Relaxed);
-                *slot = Some(outcome);
-            }
-            if let Some(disk) = &job.disk {
-                launch_next(&inner, disk);
-            }
-        };
-        self.launch(&job, run);
-        Ok(id)
-    }
-
-    /// Start `job`. A local copy or a check waits while another one on the
-    /// same disk runs or waits; it starts when that one ends.
-    fn launch(&self, job: &Job, run: impl FnOnce() + Send + 'static) {
-        // Decided under the jobs lock, which `launch_next` takes too: a
-        // job that ends meanwhile either is seen ended here or sees this
-        // one queued.
-        let jobs = lock(&self.inner.jobs);
-        let busy = job.disk.as_ref().and_then(|d| {
-            jobs.values()
-                .find(|j| j.id != job.id && j.disk.as_ref() == Some(d) && j.is_running())
-        });
-        if let Some(other) = busy {
-            let what = match other.check {
-                None => "the copy to the same disk",
-                Some(_) => "the check on the same disk",
-            };
-            job.note("info", format!("Queued: waits for {what}"));
-            *lock(&job.queued) = Some(Launch(Box::new(run)));
-        } else {
-            std::thread::spawn(run);
+        let path = StateFiles::of(&self.inner, &job.key).start;
+        let dir = self.inner.state_dir.join("jobs");
+        if let Err(e) = std::fs::create_dir_all(dir).and_then(|()| start.save(&path)) {
+            eprintln!("cannot record job start in {}: {e}", path.display());
         }
     }
 
@@ -2360,6 +2336,7 @@ impl AgentService {
             from: "local".into(),
             source: spec.manifest.clone(),
             dest: spec.folder.clone(),
+            folder: folder.clone(),
             started: Mutex::new(Instant::now()),
             started_at,
             progress: Arc::new(Progress::default()),
@@ -2367,7 +2344,7 @@ impl AgentService {
             served: None,
             check: Some(checking),
             check_failed: Mutex::default(),
-            queued: Mutex::new(None),
+            queued: Default::default(),
             pausing: Default::default(),
             moved: Mutex::new(None),
             list: Mutex::new(None),
@@ -2408,8 +2385,9 @@ impl AgentService {
             eprintln!("cannot record job start in {}: {e}", start_path.display());
         }
         let inner = Arc::clone(&self.inner);
-        let running = Arc::clone(&job);
-        self.launch(&job, move || run_check(&inner, &running, &jobs_dir));
+        self.inner.launch(vec![job], move |jobs| {
+            jobs.iter().for_each(|j| run_check(&inner, j, &jobs_dir));
+        });
         Ok(id)
     }
 
@@ -2437,10 +2415,16 @@ impl AgentService {
     /// End a queued job with `outcome` without running it; `false` if it
     /// is not queued (it runs, or has ended).
     fn unqueue(&self, job: &Arc<Job>, outcome: Outcome) -> bool {
-        let Some(_run) = lock(&job.queued).take() else {
+        if !self.inner.leave_queue(job) {
             return false;
-        };
-        // The run never started: give back what it held, and record it.
+        }
+        self.end_unrun(job, outcome);
+        true
+    }
+
+    /// Give `job`, which never ran, its `outcome`.
+    fn end_unrun(&self, job: &Job, outcome: Outcome) {
+        // Give back what it held, and record it.
         if let Some(source) = &job.served {
             AgentService::unserve_local(&self.inner, source);
         }
@@ -2451,33 +2435,34 @@ impl AgentService {
         }
         job.ended_ms.store(1, Ordering::Relaxed);
         *lock(&job.outcome) = Some(outcome);
-        true
+        self.inner.launch_next();
     }
 
-    /// Run an ended copy again (paused, cancelled, failed, interrupted or
-    /// done with failures): its journal keeps what was verified, so only
-    /// the rest is fetched. The old entry leaves the list; returns the new
-    /// job.
-    /// Try again the copies from another PC that failed because it went
-    /// away, each at its time; give up after [`RETRY_LIMIT`] tries.
+    /// Try again the copies that broke off because the other PC went away,
+    /// or one target of several did or is full, each at its time; give up
+    /// after [`RETRY_LIMIT`] tries.
     fn retry_lost_copies(&self) {
         let now = Instant::now();
         let given_up = lock(&self.inner.given_up).clone();
-        let failed: Vec<u64> = lock(&self.inner.jobs)
-            .values()
-            .filter(|j| !given_up.contains_key(&j.id) && j.was_lost())
-            .map(|j| j.id)
-            .collect();
-        let running: Vec<u64> = lock(&self.inner.jobs)
-            .values()
-            .filter(|j| j.is_running())
-            .map(|j| j.id)
-            .collect();
-        let due: Vec<(u64, u32)> = {
+        let (failed, running) = {
+            let jobs = lock(&self.inner.jobs);
+            let failed: HashMap<u64, (Arc<Job>, Again)> = jobs
+                .values()
+                .filter(|j| !given_up.contains_key(&j.id))
+                .filter_map(|j| Some((j.id, (Arc::clone(j), j.was_lost()?))))
+                .collect();
+            let running: Vec<u64> = jobs
+                .values()
+                .filter(|j| j.is_running())
+                .map(|j| j.id)
+                .collect();
+            (failed, running)
+        };
+        let due: BTreeMap<u64, u32> = {
             let mut retries = lock(&self.inner.retries);
             // A try that is running keeps its count, in case it fails too.
-            retries.retain(|id, _| failed.contains(id) || running.contains(id));
-            for id in &failed {
+            retries.retain(|id, _| failed.contains_key(id) || running.contains(id));
+            for id in failed.keys() {
                 let r = retries.entry(*id).or_insert(Retry {
                     at: now + RETRY_FIRST,
                     tries: 0,
@@ -2491,38 +2476,61 @@ impl AgentService {
             }
             retries
                 .iter()
-                .filter(|(id, r)| failed.contains(id) && r.at <= now)
+                .filter(|(id, r)| failed.contains_key(id) && r.at <= now)
                 .map(|(id, r)| (*id, r.tries))
                 .collect()
         };
+        // The targets of one copy go on together.
+        let mut ready: Vec<(&str, Vec<(u64, u32)>)> = Vec::new();
         for (id, tries) in due {
+            let (job, again) = &failed[&id];
             lock(&self.inner.retries).remove(&id);
             if tries >= RETRY_LIMIT {
                 lock(&self.inner.given_up).insert(id, tries);
-                if let Ok(job) = self.job(id) {
-                    job.note(
-                        "error",
-                        "Gave up trying again: the other PC did not come back",
-                    );
-                }
+                let what = match again {
+                    Again::Sender => "the other PC did not come back",
+                    _ => "the target did not come back",
+                };
+                job.note("error", format!("Gave up trying again: {what}"));
                 continue;
             }
-            match self.resume_job(id) {
+            // Not before it can work. (The folder was there; making it anew
+            // could fill the disk below the place where a drive belongs.)
+            let wait = match again {
+                Again::Room(need) if free_at(&job.folder) < *need => Some((RETRY_MOST, tries)),
+                Again::Target if !job.folder.exists() => Some((retry_wait(tries), tries + 1)),
+                _ => None,
+            };
+            if let Some((wait, tries)) = wait {
+                let at = Instant::now() + wait;
+                lock(&self.inner.retries).insert(id, Retry { at, tries });
+                continue;
+            }
+            let group = job.request.group.as_str();
+            match ready
+                .iter_mut()
+                .find(|(g, _)| !group.is_empty() && *g == group)
+            {
+                Some((_, ids)) => ids.push((id, tries)),
+                None => ready.push((group, vec![(id, tries)])),
+            }
+        }
+        for (_, batch) in ready {
+            let ids: Vec<u64> = batch.iter().map(|(id, _)| *id).collect();
+            let most = batch.iter().map(|(_, tries)| *tries).max().unwrap_or(0);
+            match self.resume_jobs(&ids) {
                 Ok(new) => {
-                    if let Ok(job) = self.job(new) {
-                        job.note("info", format!("Tried again (try {})", tries + 1));
+                    let at = Instant::now() + retry_wait(most);
+                    for (id, (_, tries)) in new.into_iter().zip(batch) {
+                        let tries = tries + 1;
+                        if let Ok(job) = self.job(id) {
+                            job.note("info", format!("Tried again (try {tries})"));
+                        }
+                        // Kept for the new job in case it fails the same way.
+                        lock(&self.inner.retries).insert(id, Retry { at, tries });
                     }
-                    let wait = (RETRY_FIRST * 2u32.saturating_pow(tries.min(4))).min(RETRY_MOST);
-                    // Kept for the new job in case it fails the same way.
-                    lock(&self.inner.retries).insert(
-                        new,
-                        Retry {
-                            at: Instant::now() + wait,
-                            tries: tries + 1,
-                        },
-                    );
                 }
-                Err(e) => eprintln!("cannot try job {id} again: {}", e.message()),
+                Err(e) => eprintln!("cannot try jobs {ids:?} again: {}", e.message()),
             }
         }
     }
@@ -2532,7 +2540,7 @@ impl AgentService {
     /// time: it has not failed for good.
     fn status_of(&self, job: &Job) -> JobStatus {
         let mut status = job.status();
-        if job.was_lost() {
+        if job.was_lost().is_some() {
             match lock(&self.inner.given_up).get(&job.id) {
                 Some(tries) => status.retries = *tries,
                 None => status.retry_in_ms = RETRY_FIRST.as_millis() as u64,
@@ -2541,33 +2549,132 @@ impl AgentService {
         status
     }
 
+    /// Run an ended copy again (paused, cancelled, failed, interrupted or
+    /// done with failures): its journal keeps what was verified, so only
+    /// the rest is fetched. The old entry leaves the list; returns the new
+    /// job.
     fn resume_job(&self, id: u64) -> Result<u64, Status> {
         if let Some((spec, key)) = self.ended_check(id)? {
             let new = self.start_check(&spec.manifest, &spec.folder, Some(key))?;
-            lock(&self.inner.jobs).remove(&id);
-            lock(&self.inner.history).remove(&id);
+            self.forget(&[id]);
             return Ok(new);
         }
-        let request = if let Ok(job) = self.job(id) {
+        let new = self.resume_jobs(&[id])?;
+        new.first()
+            .copied()
+            .ok_or_else(|| Status::internal("no job was started"))
+    }
+
+    /// The same for several targets of one copy, together.
+    fn resume_jobs(&self, ids: &[u64]) -> Result<Vec<u64>, Status> {
+        let requests = ids
+            .iter()
+            .map(|id| self.request_of(*id))
+            .collect::<Result<Vec<_>, _>>()?;
+        if let [first, more @ ..] = &requests[..]
+            && !more.is_empty()
+            && (first.group.is_empty() || more.iter().any(|r| r.group != first.group))
+        {
+            return Err(Status::invalid_argument(
+                "only the targets of one copy can be resumed together",
+            ));
+        }
+        let new = self.start_copies(requests)?;
+        self.forget(ids);
+        Ok(new)
+    }
+
+    /// Take ended jobs that run again out of the list.
+    fn forget(&self, ids: &[u64]) {
+        for id in ids {
+            lock(&self.inner.jobs).remove(id);
+            lock(&self.inner.history).remove(id);
+        }
+    }
+
+    /// The request of `id`, a copy that has ended.
+    fn request_of(&self, id: u64) -> Result<SubmitJobRequest, Status> {
+        if let Ok(job) = self.job(id) {
             if job.is_running() {
                 return Err(Status::failed_precondition(format!("job {id} is running")));
             }
-            job.request.clone()
-        } else {
-            let history = lock(&self.inner.history);
-            let past = history
-                .get(&id)
-                .ok_or_else(|| Status::not_found(format!("no job {id}")))?;
-            past.request().ok_or_else(|| {
-                Status::failed_precondition(format!(
-                    "job {id} was started by an older agent and cannot be resumed; copy it again"
-                ))
-            })?
-        };
-        let new = self.start_job(request)?;
-        lock(&self.inner.jobs).remove(&id);
-        lock(&self.inner.history).remove(&id);
-        Ok(new)
+            if job.check.is_some() {
+                return Err(Status::invalid_argument(format!("job {id} is a check")));
+            }
+            return Ok(job.request.clone());
+        }
+        let history = lock(&self.inner.history);
+        let past = history
+            .get(&id)
+            .ok_or_else(|| Status::not_found(format!("no job {id}")))?;
+        past.request().ok_or_else(|| {
+            Status::failed_precondition(format!(
+                "job {id} was started by an older agent and cannot be resumed; copy it again"
+            ))
+        })
+    }
+}
+
+/// How long to wait after `tries` tries.
+fn retry_wait(tries: u32) -> Duration {
+    (RETRY_FIRST * 2u32.saturating_pow(tries.min(4))).min(RETRY_MOST)
+}
+
+/// Bytes free where `folder` is or would be; without limit if unknown.
+fn free_at(folder: &Path) -> u64 {
+    gannet_sys::direct::disk_space(folder).map_or(u64::MAX, |(free, _)| free)
+}
+
+/// Refuse targets of one copy that would get in each other's way: the same
+/// folder twice, or one inside a folder that is copied.
+fn apart(jobs: &[(Arc<Job>, u64)], source: Option<&Source>) -> Result<(), Status> {
+    let mut seen = Vec::with_capacity(jobs.len());
+    for (job, _) in jobs {
+        let place = real_place(&job.folder);
+        if seen.contains(&place) {
+            return Err(Status::invalid_argument(format!(
+                "{} is given twice as a target",
+                job.request.dest
+            )));
+        }
+        let given = real_place(Path::new(&job.request.dest));
+        let folders = source.map(Source::paths).unwrap_or_default();
+        if let Some(inside) = (folders.into_iter())
+            .find(|p| p.is_dir() && Path::new(&given).starts_with(real_place(p)))
+        {
+            return Err(Status::invalid_argument(format!(
+                "the target {} is inside {}, which is copied",
+                job.request.dest,
+                display_path(inside)
+            )));
+        }
+        seen.push(place);
+    }
+    Ok(())
+}
+
+/// `path` in one spelling, whether it exists or not.
+fn real_place(path: &Path) -> String {
+    let mut there = path;
+    let mut rest = Vec::new();
+    let mut real = loop {
+        if let Ok(real) = std::fs::canonicalize(there) {
+            break real;
+        }
+        match (there.parent(), there.file_name()) {
+            (Some(parent), Some(name)) => {
+                rest.push(name);
+                there = parent;
+            }
+            _ => break there.to_owned(),
+        }
+    };
+    real.extend(rest.into_iter().rev());
+    let text = real.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        text.to_lowercase()
+    } else {
+        text
     }
 }
 
@@ -2797,7 +2904,7 @@ fn run_check(inner: &Inner, job: &Job, jobs_dir: &Path) {
         Some(Err(CheckError::Stopped)) | None => Outcome::Cancelled,
         Some(Err(e)) => Outcome::Failed {
             why: e.to_string(),
-            lost: false,
+            again: Again::No,
         },
     };
     let elapsed = job.elapsed_ms();
@@ -2826,9 +2933,7 @@ fn run_check(inner: &Inner, job: &Job, jobs_dir: &Path) {
         job.ended_ms.store(elapsed, Ordering::Relaxed);
         *slot = Some(outcome);
     }
-    if let Some(disk) = &job.disk {
-        launch_next(inner, disk);
-    }
+    inner.launch_next();
 }
 
 /// Only what this agent can write.
@@ -2960,23 +3065,6 @@ fn job_files(
     Ok(JobFiles { files, total })
 }
 
-/// Start the oldest copy waiting for `disk`, unless one runs there.
-fn launch_next(inner: &Inner, disk: &str) {
-    let jobs = lock(&inner.jobs);
-    let on_disk = || jobs.values().filter(|j| j.disk.as_deref() == Some(disk));
-    if on_disk().any(|j| j.is_running() && !j.is_queued()) {
-        return;
-    }
-    let Some(next) = on_disk().find(|j| j.is_queued()) else {
-        return;
-    };
-    let run = lock(&next.queued).take();
-    drop(jobs);
-    if let Some(Launch(run)) = run {
-        std::thread::spawn(run);
-    }
-}
-
 /// Which disk `dest` is on, as far as can be told: the volume on Windows,
 /// the device on Unix, from the nearest folder that exists.
 fn disk_of(dest: &Path) -> String {
@@ -3016,7 +3104,7 @@ impl AgentService {
         // Queued copies never start now; with no report they stay
         // interrupted, and the next start continues them in turn.
         for j in &running {
-            if lock(&j.queued).take().is_some() {
+            if self.inner.leave_queue(j) {
                 *lock(&j.outcome) = Some(Outcome::Cancelled);
             }
         }
@@ -3043,6 +3131,8 @@ impl AgentService {
             })
             .collect();
         let mut started = Vec::new();
+        // The targets of one copy go on together.
+        let mut copies: Vec<Vec<(u64, JobStart, SubmitJobRequest)>> = Vec::new();
         for (old_id, start) in candidates {
             if start.check.is_some() {
                 match self.resume_job(old_id) {
@@ -3063,22 +3153,38 @@ impl AgentService {
                 eprintln!("cannot read the request of interrupted job {old_id}; not resuming it");
                 continue;
             };
-            match self.start_job(request) {
-                Ok(id) => {
-                    eprintln!(
-                        "resuming {} -> {} (was job {old_id}) as job {id}",
-                        start.source(),
-                        start.dest
-                    );
-                    lock(&self.inner.history).remove(&old_id);
-                    started.push(id);
+            let same = |copy: &[(u64, JobStart, SubmitJobRequest)]| {
+                !request.group.is_empty() && copy.iter().any(|(.., r)| r.group == request.group)
+            };
+            match copies.iter_mut().find(|c| same(c)) {
+                Some(copy) => copy.push((old_id, start, request)),
+                None => copies.push(vec![(old_id, start, request)]),
+            }
+        }
+        for mut copy in copies {
+            copy.sort_by_key(|(.., r)| r.place);
+            match self.start_copies(copy.iter().map(|(.., r)| r.clone()).collect()) {
+                Ok(ids) => {
+                    for ((old_id, start, _), id) in copy.iter().zip(ids) {
+                        eprintln!(
+                            "resuming {} -> {} (was job {old_id}) as job {id}",
+                            start.source(),
+                            start.dest
+                        );
+                        lock(&self.inner.history).remove(old_id);
+                        started.push(id);
+                    }
                 }
-                Err(e) => eprintln!(
-                    "cannot resume {} -> {}: {}",
-                    start.source(),
-                    start.dest,
-                    e.message()
-                ),
+                Err(e) => {
+                    for (_, start, _) in &copy {
+                        eprintln!(
+                            "cannot resume {} -> {}: {}",
+                            start.source(),
+                            start.dest,
+                            e.message()
+                        );
+                    }
+                }
             }
         }
         started
@@ -3120,9 +3226,18 @@ fn save_decisions(path: &Path, d: &BTreeMap<String, String>) -> std::io::Result<
 
 #[tonic::async_trait]
 impl Agent for AgentService {
-    async fn submit_job(&self, req: Request<SubmitJobRequest>) -> Result<Response<JobRef>, Status> {
-        let id = self.start_job(req.into_inner())?;
-        Ok(Response::new(JobRef { id }))
+    async fn submit_job(
+        &self,
+        req: Request<SubmitJobRequest>,
+    ) -> Result<Response<StartedJobs>, Status> {
+        let ids = self.submit(req.into_inner())?;
+        let (id, more) = ids
+            .split_first()
+            .ok_or_else(|| Status::internal("no job was started"))?;
+        Ok(Response::new(StartedJobs {
+            id: *id,
+            more: more.to_vec(),
+        }))
     }
 
     async fn resolve_conflicts(
@@ -3182,14 +3297,14 @@ impl Agent for AgentService {
                 r.job
             )));
         }
-        let file = self.decisions_path(&key);
+        let file = Self::decisions_path(&self.inner, &key);
         let mut decisions = load_decisions(&file);
         for p in paths {
             decisions.insert(p, decision.name().to_string());
         }
         save_decisions(&file, &decisions)
             .map_err(|e| Status::internal(format!("cannot save decisions: {e}")))?;
-        let id = self.start_job(request)?;
+        let id = self.start_one(request)?;
         Ok(Response::new(JobRef { id }))
     }
 
@@ -3450,6 +3565,11 @@ impl Agent for AgentService {
     async fn resume_job(&self, req: Request<JobRef>) -> Result<Response<JobRef>, Status> {
         let id = self.resume_job(req.into_inner().id)?;
         Ok(Response::new(JobRef { id }))
+    }
+
+    async fn resume_jobs(&self, req: Request<JobRefs>) -> Result<Response<JobRefs>, Status> {
+        let ids = self.resume_jobs(&req.into_inner().ids)?;
+        Ok(Response::new(JobRefs { ids }))
     }
 
     async fn get_agent_info(
@@ -4264,10 +4384,9 @@ pub(crate) fn to_filter(f: gannet_api::v1::Filter) -> Result<Filter, String> {
 
 /// Tell the PC that `job` copied from how it ended, in the background: only
 /// this one knows whether what was sent is in place.
-fn tell_the_sender(inner: &Inner, job: &Job, outcome: &Outcome) {
+fn tell_the_sender(inner: &Inner, job: &Job, end: CopyEnd) {
     let id = job.progress.sender_job.load(Ordering::Relaxed);
-    let (Some(end), Some(drops), None, true) = (outcome.told(), &inner.drops, &job.served, id > 0)
-    else {
+    let (Some(drops), None, true) = (&inner.drops, &job.served, id > 0) else {
         return;
     };
     let Some(addr) = job.sender_addr() else {
@@ -4275,109 +4394,6 @@ fn tell_the_sender(inner: &Inner, job: &Job, outcome: &Outcome) {
     };
     let peer = gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint);
     drops.copy_ended(addr, id, peer, end);
-}
-
-#[allow(clippy::too_many_arguments)]
-fn run_job(
-    job: &Arc<Job>,
-    key: Option<Arc<LocalKey>>,
-    expect: Option<[u8; 32]>,
-    reach: impl Fn() -> Result<SocketAddr, String>,
-    root: String,
-    sub: String,
-    dest: &Path,
-    journal_path: &Path,
-    streams: usize,
-    filter: Filter,
-    decisions_path: &Path,
-) -> Outcome {
-    let run = || -> Result<ReceiveReport, (String, bool)> {
-        let local = |why: String| (why, false);
-        let addr = reach().map_err(local)?;
-        std::fs::create_dir_all(dest)
-            .map_err(|e| local(format!("cannot create {}: {e}", dest.display())))?;
-        if let Some(dir) = journal_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| local(format!("state dir: {e}")))?;
-        }
-        let mut journal = SqliteJournal::open(journal_path).map_err(|e| local(e.to_string()))?;
-        let remote = Remote {
-            addr,
-            root,
-            sub_path: (!sub.is_empty()).then_some(sub),
-        };
-        let network_dest = gannet_core::sender::is_network_path(dest);
-        let cfg = ReceiveConfig {
-            whole_drop: job.served.is_some(),
-            progress: Some(Arc::clone(&job.progress)),
-            streams,
-            filter,
-            on_conflict: job.on_conflict,
-            compare: if job.request.compare_hash {
-                Compare::Hash
-            } else {
-                Compare::Metadata
-            },
-            decisions: load_decisions(decisions_path)
-                .into_iter()
-                .filter_map(|(path, p)| Some((path, p.parse().ok()?)))
-                .collect(),
-            metadata: MetaOptions {
-                created: job.request.keep_created,
-                attributes: job.request.keep_attributes,
-            },
-            read_back: job.request.verify_read_back,
-            key: key.clone(),
-            // A share as destination: small files write one block at a
-            // time, so start with more files in flight (measured over
-            // 2.5GbE: 192 MB/s with 2 streams, 267 with 8).
-            // A local copy, or a share as destination: small files spend
-            // their time waiting on the file system, so start with more
-            // in flight.
-            start_streams: if network_dest || expect.is_some() {
-                8
-            } else {
-                2
-            },
-            // Each resume point flushes the file; over a share that stalls
-            // the writes (a 2 GiB file: 165 MB/s with a point every 256
-            // MiB, 232 without). On a share, a crash costs at most 2 GiB.
-            checkpoint_every: if network_dest { 2 << 30 } else { 256 << 20 },
-            expect: expect
-                .or_else(|| {
-                    gannet_api::identity::parse_fingerprint(&job.request.expect_fingerprint)
-                })
-                .map_or(
-                    gannet_core::auth::Expect::Anyone,
-                    gannet_core::auth::Expect::Device,
-                ),
-            on_finished: Some({
-                let job = Arc::clone(job);
-                OnFinished(Arc::new(move |f| {
-                    let line = lock(&job.file_log).finished(f, Instant::now());
-                    if let Some(line) = line {
-                        job.note("info", line);
-                    }
-                }))
-            }),
-            ..Default::default()
-        };
-        receive(
-            &remote,
-            &mut journal,
-            &mut StdFs::new(dest),
-            &DirectSink::new(dest, WRITE_BLOCK),
-            &cfg,
-        )
-        .map_err(|e| {
-            let lost = matches!(e, gannet_core::Error::ConnectionLost(_));
-            (e.to_string(), lost)
-        })
-    };
-    match run() {
-        Ok(report) => Outcome::Done(Box::new(report)),
-        Err(_) if job.progress.is_cancelled() => Outcome::Cancelled,
-        Err((why, lost)) => Outcome::Failed { why, lost },
-    }
 }
 
 #[cfg(test)]

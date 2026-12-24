@@ -253,7 +253,11 @@ async fn waits_and_tries_again(tmp: &tempfile::TempDir, state: &std::path::Path,
         .unwrap()
         .into_inner();
     // It says so as soon as it has failed, so nobody takes it for the end.
-    let mut watch = client.watch_job(job).await.unwrap().into_inner();
+    let mut watch = client
+        .watch_job(gannet_api::v1::JobRef { id: job.id })
+        .await
+        .unwrap()
+        .into_inner();
     let mut last = None;
     while let Some(s) = watch.message().await.unwrap() {
         last = Some(s);

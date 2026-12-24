@@ -723,6 +723,8 @@ impl FormValues {
                 device: self.peer_device.clone(),
                 src,
                 dest,
+                more_dests: Vec::new(),
+                wait_for_free: Vec::new(),
                 streams,
                 on_conflict: self.on_conflict,
                 compare_hash: self.compare_hash,
