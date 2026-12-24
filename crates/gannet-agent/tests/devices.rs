@@ -62,7 +62,7 @@ async fn found_and_added_devices_are_listed_and_added_ones_kept() {
     let mut client = serve(svc, &endpoint(tmp.path())).await;
 
     let list = client
-        .list_devices(ListDevicesRequest {})
+        .list_devices(ListDevicesRequest::default())
         .await
         .unwrap()
         .into_inner();
@@ -137,7 +137,7 @@ async fn a_devices_exports_are_listed() {
     let mut seen = None;
     for _ in 0..200 {
         let list = client
-            .list_devices(ListDevicesRequest {})
+            .list_devices(ListDevicesRequest::default())
             .await
             .unwrap()
             .into_inner();

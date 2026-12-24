@@ -530,7 +530,11 @@ message Visibility {
   string listen = 2;
 }
 
-message ListDevicesRequest {}
+message ListDevicesRequest {
+  // Wait (a few seconds at most) for the PCs asked by address to answer.
+  // Without it they are asked in the background and show a call later.
+  bool look = 1;
+}
 
 message DeviceAddress {
   // "host:port".
@@ -565,6 +569,11 @@ message Device {
   // reached (`exports_error` says why).
   uint32 exports_state = 12;
   string exports_error = 13;
+  // Not found on the network, but it answers at an address it was added by
+  // or last seen at (over a VPN, say).
+  bool answers = 14;
+  // The address it was added by, to forget it; empty if not `added`.
+  string added_address = 15;
 }
 
 message DeviceList {

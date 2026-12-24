@@ -211,14 +211,18 @@ fn row(d: &Device) -> DeviceRow {
         name: d.name.clone(),
         detail: detail.join(" \u{b7} "),
         system,
-        away: (!d.discovered).then(|| "Not seen on the network".to_owned()),
+        away: (!d.discovered && !d.answers).then(|| "Not seen on the network".to_owned()),
         addresses: shown_address(&d.addresses),
-        found: d.discovered,
+        found: d.discovered || d.answers,
         added: d.added,
         trusted: d.trusted,
-        // The address added is the one an added-only device lists; a found
-        // device that was also added lists it among its own.
-        added_address: d.added.then(|| d.addresses.first().cloned()).flatten(),
+        added_address: d.added.then(|| {
+            // An older agent does not say which it was.
+            let first = || d.addresses.first().cloned().unwrap_or_default();
+            Some(d.added_address.clone())
+                .filter(|a| !a.is_empty())
+                .unwrap_or_else(first)
+        }),
         fingerprint: d.fingerprint.clone(),
         send_to: best_address(&d.addresses),
         can_pair: !d.trusted && !d.fingerprint.is_empty() && d.protocol_version >= PAIR_VERSION,
@@ -2342,6 +2346,18 @@ mod tests {
                     name: "pc2:7700".into(),
                     addresses: vec!["pc2:7700".into()],
                     added: true,
+                    added_address: "pc2:7700".into(),
+                    ..Default::default()
+                },
+                // Over a VPN: not found, but it answers.
+                Device {
+                    name: "Home PC".into(),
+                    fingerprint: "ab".repeat(32),
+                    addresses: vec!["192.0.2.5:7700".into()],
+                    protocol_version: 11,
+                    answers: true,
+                    added: true,
+                    added_address: "home:7700".into(),
                     ..Default::default()
                 },
             ],
@@ -2355,6 +2371,10 @@ mod tests {
         assert_eq!(rows[1].away.as_deref(), Some("Not seen on the network"));
         assert_eq!(rows[1].added_address.as_deref(), Some("pc2:7700"));
         assert_eq!(rows[1].key, "addr-pc2:7700");
+        let home = &rows[2];
+        assert!(home.found && home.can_pair);
+        assert_eq!((&home.away, home.cannot_send), (&None, None));
+        assert_eq!(home.added_address.as_deref(), Some("home:7700"));
     }
 
     #[test]

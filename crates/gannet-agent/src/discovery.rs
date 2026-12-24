@@ -6,12 +6,14 @@
 //! announcement carries the PC's fingerprint, two words, name, OS and peer
 //! protocol in its TXT record. mDNS stays within one subnet; devices on
 //! other subnets are added by address and remembered in `devices.toml`.
+//! Those, and trusted ones that are not found, are asked at their address
+//! who they are (`service/lookup.rs`); [`Discovery`] keeps the answers.
 
 use std::collections::BTreeMap;
 use std::net::{SocketAddr, ToSocketAddrs as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
 use serde::{Deserialize, Serialize};
@@ -22,6 +24,10 @@ use crate::route::{Links, links_text, parse_links};
 pub const SERVICE_TYPE: &str = "_gannet._tcp.local.";
 /// File of devices added by address, in the state directory.
 pub const DEVICES_FILE: &str = "devices.toml";
+
+/// How long a PC that answered at an address counts as there. Longer than
+/// it takes to ask twice, so that one lost answer does not hide it.
+const ANSWER_LASTS: Duration = Duration::from_secs(40);
 
 /// What an agent says about itself in its announcement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,8 +89,10 @@ pub struct Device {
     pub addresses: Vec<String>,
     /// Seen on the network now.
     pub discovered: bool,
-    /// Added by address (and remembered).
-    pub added: bool,
+    /// Not seen there, but it answers at one of its addresses.
+    pub answers: bool,
+    /// The address it was added by (and remembered).
+    pub added: Option<String>,
     /// When it was last seen, seconds since the Unix epoch; 0: never.
     pub last_seen_unix: u64,
 }
@@ -125,10 +133,22 @@ struct Seen {
     last_seen_unix: u64,
 }
 
+/// Who answered at an address, and when.
+#[derive(Debug, Clone)]
+struct Answer {
+    who: Announcement,
+    /// The address as `ip:port` (it may have been asked by name).
+    addr: SocketAddr,
+    at: Instant,
+    at_unix: u64,
+}
+
 #[derive(Debug, Default)]
 struct State {
     /// By mDNS full name (what removals name).
     seen: BTreeMap<String, Seen>,
+    /// By the address asked.
+    answers: BTreeMap<String, Answer>,
     added: AddedDevices,
     /// Why mDNS is not running, if it is not.
     error: Option<String>,
@@ -314,9 +334,44 @@ impl Discovery {
         let s = lock(&self.state);
         merge(
             s.seen.values().cloned().collect(),
+            &s.answers
+                .iter()
+                .filter(|(_, a)| a.at.elapsed() < ANSWER_LASTS)
+                .map(|(asked, a)| (asked.clone(), a.clone()))
+                .collect(),
             &s.added.addresses,
             &self.own_fingerprint,
         )
+    }
+
+    /// The addresses of devices added by hand.
+    pub fn added(&self) -> Vec<String> {
+        lock(&self.state).added.addresses.clone()
+    }
+
+    /// The fingerprints and addresses found on the network now.
+    pub fn found(&self) -> Vec<(String, Vec<String>)> {
+        lock(&self.state)
+            .seen
+            .values()
+            .map(|s| (s.announced.fingerprint.clone(), s.addresses.clone()))
+            .collect()
+    }
+
+    /// `who` answered at `asked`, which is `addr`.
+    pub fn answered(&self, asked: &str, addr: SocketAddr, who: Announcement) {
+        let answer = Answer {
+            who,
+            addr,
+            at: Instant::now(),
+            at_unix: now_unix(),
+        };
+        lock(&self.state).answers.insert(asked.to_owned(), answer);
+    }
+
+    /// Forget who answered at any address but `asked`.
+    pub fn keep_answers(&self, asked: impl Fn(&str) -> bool) {
+        lock(&self.state).answers.retain(|a, _| asked(a));
     }
 
     /// Record an announcement as if it was seen (tests).
@@ -375,10 +430,15 @@ fn handle(state: &Mutex<State>, own: &str, event: ServiceEvent) {
     }
 }
 
-/// Join what was seen with what was added: a device seen under several
-/// names (interfaces) is one device; an added address that a seen device
-/// answers on marks that device added.
-fn merge(seen: Vec<Seen>, added: &[String], own: &str) -> Vec<Device> {
+/// Join what was seen with who answered and what was added: a device seen
+/// under several names (interfaces) is one device; an added address that a
+/// seen device answers on marks that device added.
+fn merge(
+    seen: Vec<Seen>,
+    answers: &BTreeMap<String, Answer>,
+    added: &[String],
+    own: &str,
+) -> Vec<Device> {
     let mut by_fp: BTreeMap<String, Device> = BTreeMap::new();
     for s in seen {
         if s.announced.fingerprint == own {
@@ -398,13 +458,34 @@ fn merge(seen: Vec<Seen>, added: &[String], own: &str) -> Vec<Device> {
         }
         d.last_seen_unix = d.last_seen_unix.max(s.last_seen_unix);
     }
+    for a in answers.values().filter(|a| a.who.fingerprint != own) {
+        let d = by_fp
+            .entry(a.who.fingerprint.clone())
+            .or_insert_with(|| Device {
+                announced: Some(a.who.clone()),
+                answers: true,
+                ..Device::default()
+            });
+        let addr = a.addr.to_string();
+        if !d.addresses.contains(&addr) {
+            d.addresses.push(addr);
+        }
+        d.last_seen_unix = d.last_seen_unix.max(a.at_unix);
+    }
     let mut devices: Vec<Device> = by_fp.into_values().collect();
     for a in added {
-        match devices.iter_mut().find(|d| d.addresses.contains(a)) {
-            Some(d) => d.added = true,
+        let who = answers.get(a).map(|x| &x.who.fingerprint);
+        let is_at = |d: &Device| {
+            d.addresses.contains(a)
+                || who.is_some() && d.announced.as_ref().map(|x| &x.fingerprint) == who
+        };
+        match devices.iter_mut().find(|d| is_at(d)) {
+            Some(d) => {
+                d.added.get_or_insert_with(|| a.clone());
+            }
             None => devices.push(Device {
                 addresses: vec![a.clone()],
-                added: true,
+                added: Some(a.clone()),
                 ..Device::default()
             }),
         }
@@ -498,14 +579,53 @@ mod tests {
             },
         ];
         let added = vec!["10.0.0.9:7700".to_owned(), "far-away:7700".to_owned()];
-        let devices = merge(seen, &added, &"c".repeat(64));
+        let devices = merge(seen, &BTreeMap::new(), &added, &"c".repeat(64));
         let names: Vec<String> = devices.iter().map(display_name).collect();
         assert_eq!(names, ["Grading", "Scanner room", "far-away:7700"]);
-        assert!(devices[0].discovered && devices[0].added);
+        assert!(devices[0].discovered && devices[0].added.is_some());
         assert_eq!(devices[1].addresses.len(), 2);
         assert_eq!(devices[1].last_seen_unix, 12);
-        assert!(!devices[2].discovered && devices[2].added);
+        assert!(!devices[2].discovered && devices[2].added.is_some());
         assert_eq!(devices[2].announced, None);
+    }
+
+    #[test]
+    fn who_answers_at_an_address_is_listed_by_name() {
+        let answer = |fp, name: &str, addr: &str| Answer {
+            who: ann(fp, name),
+            addr: addr.parse().unwrap(),
+            at: Instant::now(),
+            at_unix: 20,
+        };
+        let answers: BTreeMap<String, Answer> = [
+            // Asked by name, and at a second address.
+            ("home:7700", answer('a', "Home PC", "192.0.2.5:7700")),
+            ("192.0.2.6:7700", answer('a', "Home PC", "192.0.2.6:7700")),
+            // This one is found on the network too.
+            ("198.51.100.9:7700", answer('b', "?", "198.51.100.9:7700")),
+            // This PC itself.
+            ("me:7700", answer('c', "Me", "192.0.2.1:7700")),
+        ]
+        .map(|(asked, a)| (asked.to_owned(), a))
+        .into();
+        let seen = vec![Seen {
+            announced: ann('b', "Grading"),
+            addresses: vec!["10.0.0.9:7700".into()],
+            last_seen_unix: 11,
+        }];
+        let added = ["home:7700", "me:7700"].map(str::to_owned);
+        let devices = merge(seen, &answers, &added, &"c".repeat(64));
+        let names: Vec<String> = devices.iter().map(display_name).collect();
+        assert_eq!(names, ["Grading", "Home PC", "me:7700"]);
+        assert!(devices[0].discovered && !devices[0].answers);
+        assert_eq!(devices[0].addresses, ["10.0.0.9:7700", "198.51.100.9:7700"]);
+        let home = &devices[1];
+        assert!(home.answers && !home.discovered);
+        // Forgetting it takes the address as it was added.
+        assert_eq!(home.added.as_deref(), Some("home:7700"));
+        assert_eq!(home.addresses, ["192.0.2.6:7700", "192.0.2.5:7700"]);
+        assert_eq!(home.last_seen_unix, 20);
+        assert!(devices[2].announced.is_none());
     }
 
     #[test]
