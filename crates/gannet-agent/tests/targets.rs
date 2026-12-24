@@ -439,7 +439,7 @@ fn complete_if_there(dir: &Path) -> bool {
 
 fn moving(dests: &[PathBuf], source: &Path) -> SubmitJobRequest {
     SubmitJobRequest {
-        r#move: true,
+        move_from_all: true,
         ..to(dests, local(source))
     }
 }

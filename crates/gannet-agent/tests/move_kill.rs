@@ -102,7 +102,7 @@ async fn no_original_is_gone_before_both_targets_have_it() {
                     dest: dests[1].display().to_string(),
                     ..Default::default()
                 }],
-                r#move: true,
+                move_from_all: true,
                 ..Default::default()
             };
             client.submit_job(r).await.unwrap();

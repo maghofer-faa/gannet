@@ -795,6 +795,10 @@ message SubmitJobRequest {
   uint32 place = 24;
   // As in MoreTarget, for `dest`.
   uint64 wait_for_free = 23;
+  // `move`, for a copy to several targets. An agent that knows only one
+  // target must not delete the originals after copying to that one: it does
+  // not know this field either, and only copies.
+  bool move_from_all = 25;
 }
 
 message MoreTarget {

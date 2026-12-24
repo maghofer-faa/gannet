@@ -2048,6 +2048,7 @@ impl AgentService {
     /// job of each, in their order.
     fn submit(&self, mut r: SubmitJobRequest) -> Result<Vec<u64>, Status> {
         let more = std::mem::take(&mut r.more_targets);
+        r.r#move |= std::mem::take(&mut r.move_from_all);
         r.group = String::new();
         r.place = 0;
         if !more.is_empty() {
@@ -2286,7 +2287,7 @@ impl AgentService {
             },
             dest: job.dest.clone(),
             started_unix: report::unix_secs(job.started_at),
-            request: hex(&prost::Message::encode_to_vec(r)),
+            request: history::stored(r),
             auto_resume: r.auto_resume.unwrap_or(true),
             check: None,
         };
@@ -3156,9 +3157,7 @@ impl AgentService {
                 }
                 continue;
             }
-            let request = unhex(&start.request)
-                .and_then(|b| <SubmitJobRequest as prost::Message>::decode(b.as_slice()).ok());
-            let Some(request) = request else {
+            let Some(request) = start.request() else {
                 eprintln!("cannot read the request of interrupted job {old_id}; not resuming it");
                 continue;
             };
@@ -3202,16 +3201,6 @@ impl AgentService {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
-        return None;
-    }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
-        .collect()
 }
 
 /// Conflict decisions of a copy (path → policy name), saved by

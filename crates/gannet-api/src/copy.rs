@@ -119,7 +119,8 @@ impl CopySpec {
             device: String::new(),
             root: String::new(),
             sub_path: String::new(),
-            r#move: self.move_sources,
+            r#move: self.move_sources && self.more_dests.is_empty(),
+            move_from_all: self.move_sources && !self.more_dests.is_empty(),
             ..self.request()
         };
         let text = |path: &Path| path.to_string_lossy().into_owned();
@@ -164,6 +165,7 @@ impl CopySpec {
             local_source: String::new(),
             local_sources: Vec::new(),
             r#move: false,
+            move_from_all: false,
             sent_item: String::new(),
             sent_by: String::new(),
             save_checksums: self.save_checksums,
@@ -378,6 +380,26 @@ pub fn optional<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An agent that knows one target only must not take it for a move.
+    #[test]
+    fn a_move_to_several_targets_is_asked_for_by_another_field() {
+        let mut spec = CopySpec {
+            local_sources: vec!["/a/reel".into()],
+            dest: "/x".into(),
+            move_sources: true,
+            ..CopySpec::default()
+        };
+        let asked = |s: &CopySpec| {
+            let r = s.requests().remove(0);
+            (r.r#move, r.move_from_all)
+        };
+        assert_eq!(asked(&spec), (true, false));
+        spec.more_dests.push("/y".into());
+        assert_eq!(asked(&spec), (false, true));
+        spec.move_sources = false;
+        assert_eq!(asked(&spec), (false, false));
+    }
 
     #[test]
     fn src_splitting() {

@@ -105,6 +105,7 @@ async fn submit_watch_list_and_resume() {
         group: String::new(),
         place: 0,
         wait_for_free: 0,
+        move_from_all: false,
     };
     // First only frames 0-5: the rest is left alone and counted.
     let filtered = SubmitJobRequest {
@@ -289,6 +290,7 @@ async fn submit_watch_list_and_resume() {
         group: String::new(),
         place: 0,
         wait_for_free: 0,
+        move_from_all: false,
         ..req.clone()
     };
     let id6 = client.submit_job(hashing).await.unwrap().into_inner().id;
@@ -334,6 +336,7 @@ async fn submit_watch_list_and_resume() {
         group: String::new(),
         place: 0,
         wait_for_free: 0,
+        move_from_all: false,
     };
     let err = client.submit_job(bad).await.unwrap_err();
     assert_eq!(err.code(), gannet_api::tonic::Code::InvalidArgument);
@@ -377,6 +380,7 @@ async fn submit_watch_list_and_resume() {
             group: String::new(),
             place: 0,
             wait_for_free: 0,
+            move_from_all: false,
         })
         .await
         .unwrap()
