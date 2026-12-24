@@ -1055,6 +1055,12 @@ impl Sender {
             .collect()
     }
 
+    /// Whether a receiver has a job open here now.
+    pub fn is_sending(&self) -> bool {
+        let jobs = self.jobs.lock().unwrap_or_else(|p| p.into_inner());
+        jobs.values().any(|job| job.strong_count() > 0)
+    }
+
     /// `peer` says how its copy `id` ended. One that is not its own, or no
     /// longer listed, is ignored.
     fn copy_ended(&self, id: u64, peer: Option<Fingerprint>, end: proto::CopyEnd) {

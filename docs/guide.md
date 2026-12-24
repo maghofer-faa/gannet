@@ -200,6 +200,27 @@ menu does not reach such a window. Recent senders are offered as shortcuts
 keeps the favorites, one path per line, and `prefs.txt` the window's place and
 size and the folders last picked in.
 
+## Sleep
+
+While gannet copies or checks files, or another PC copies from this one, it keeps the
+PC from going to sleep by itself. The screen may still turn off. Transfers that only
+wait (paused, queued, or trying again because the other PC went away) don't keep it
+awake. `keep_awake = false` in `settings.toml` switches this off, from the agent's next
+start.
+
+- **Windows:** closing the lid or choosing Sleep works as before and interrupts the
+  copy, which goes on when the PC is awake again. A laptop with Modern Standby that runs on battery
+  goes to sleep all the same, five minutes later than it is set to.
+- **Linux:** the agent takes an inhibitor lock from systemd (`systemd-inhibit --list`
+  shows it). By default, closing the lid still suspends the PC. Choosing Suspend may be
+  refused, or ask first, until the copy is done. An agent that runs as a system service
+  may only be allowed to hold off systemd's own idle action. How much a desktop's own
+  automatic suspend respects the lock depends on the desktop.
+- **macOS:** the agent uses the system's `caffeinate -i`. Closing the lid or choosing Sleep
+  still works.
+
+If the system refuses, the agent's log says so once, and copies go on without it.
+
 ## Settings and who may use the agent
 
 The agent reads `settings.toml` from its state directory (or the file given
