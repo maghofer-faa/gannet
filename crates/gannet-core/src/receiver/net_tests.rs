@@ -1925,11 +1925,11 @@ fn the_sender_lists_its_outbound_job_and_stopping_it_fails_the_rest() {
         std::thread::spawn(move || {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             loop {
-                if let Some(job) = sender.outbound().first().cloned() {
+                // Let a file go first.
+                let job = sender.outbound().first().cloned();
+                if let Some(job) = job.filter(|j| j.files_sent > 0) {
                     assert_eq!(job.root, "src");
                     assert!(job.from.is_some());
-                    // Let a few files go first.
-                    std::thread::sleep(std::time::Duration::from_millis(150));
                     assert!(sender.stop_job(job.id));
                     return sender.outbound().first().cloned().unwrap();
                 }
