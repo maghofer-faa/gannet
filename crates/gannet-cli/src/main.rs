@@ -63,8 +63,9 @@ enum Cmd {
     Jobs,
     /// Show the agent: version, machine, endpoint, state, exports.
     Info,
-    /// List the PCs the agent knows: found on the network (one subnet) and
-    /// added by address.
+    /// List the PCs the agent knows: found on the network (one subnet),
+    /// added by address, and trusted ones that answer where they were
+    /// before (over a VPN, say).
     Nearby {
         #[command(subcommand)]
         change: Option<NearbyCmd>,
@@ -919,7 +920,7 @@ fn format_trust(trusted: &TrustedList, pairings: &PairingList) -> String {
 async fn pair(client: &mut AgentClient<Channel>, device: &str) -> anyhow::Result<ExitCode> {
     let status = |s: gannet_api::tonic::Status| anyhow::anyhow!(gannet_api::status_text(&s));
     let devices = client
-        .list_devices(ListDevicesRequest {})
+        .list_devices(ListDevicesRequest { look: true })
         .await
         .map_err(status)?
         .into_inner()
@@ -1209,7 +1210,7 @@ async fn send(
     let path = path.display().to_string();
     let path = path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned();
     let devices = client
-        .list_devices(ListDevicesRequest {})
+        .list_devices(ListDevicesRequest { look: true })
         .await
         .map_err(status)?
         .into_inner()
@@ -1304,10 +1305,12 @@ fn format_devices(list: &DeviceList) -> String {
             (Some(code), false) => format!("{} ({}, {code})", d.name, d.words),
             (None, _) => d.name.clone(),
         };
-        let how = match (d.discovered, d.added) {
-            (true, true) => "found, added",
-            (true, false) => "found",
-            (false, _) => "added, not seen",
+        let how = match (d.discovered, d.answers, d.added) {
+            (true, _, true) => "found, added",
+            (true, _, false) => "found",
+            (false, true, true) => "answers, added",
+            (false, true, false) => "answers",
+            (false, false, _) => "added, not seen",
         };
         let how = if d.trusted {
             format!("{how}, trusted")
@@ -1455,9 +1458,12 @@ async fn run(cli: Cli) -> anyhow::Result<ExitCode> {
         }
         Cmd::Nearby { change } => {
             let list = match change {
-                None => client.list_devices(ListDevicesRequest {}).await,
+                None => client.list_devices(ListDevicesRequest { look: true }).await,
                 Some(NearbyCmd::Add { address }) => {
-                    client.add_device(DeviceAddress { address }).await
+                    match client.add_device(DeviceAddress { address }).await {
+                        Ok(_) => client.list_devices(ListDevicesRequest { look: true }).await,
+                        Err(e) => Err(e),
+                    }
                 }
                 Some(NearbyCmd::Remove { address }) => {
                     client.remove_device(DeviceAddress { address }).await

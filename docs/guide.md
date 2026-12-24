@@ -367,6 +367,15 @@ mDNS stays within one subnet; `gannet nearby add host:port` adds a PC
 elsewhere and remembers it (`devices.toml` in the state directory).
 `gannet nearby` lists the PCs the agent knows.
 
+Over a VPN, PCs are not found that way, but they can be reached. While the devices are
+listed, the agent asks at each address added by hand who is there, and looks for
+the trusted PCs that are not found at the addresses they had before (kept in
+`trusted.toml`, at most eight each). One that answers is listed like the others, about
+15 seconds after the VPN is up at the latest; until it is trusted, by its two words, as only pairing
+tells its name. A trusted PC has to prove its key, so another PC that has its old
+address is not taken for it. **Send…** also needs the other PC to
+reach this one, because the receiving PC fetches the files: some VPN routers do not let it.
+
 When a PC picked from that list has several addresses (a second network port, say),
 gannet uses the fastest connection the two PCs share: for each address, the
 slower of the two network cards counts. If that PC does not answer there within

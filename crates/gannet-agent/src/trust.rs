@@ -24,6 +24,8 @@ use serde::{Deserialize, Serialize};
 pub const FILE_NAME: &str = "trusted.toml";
 /// How long a request to pair waits for the other PC's user.
 pub const PAIR_WAIT: Duration = Duration::from_secs(120);
+/// Most addresses kept of a trusted device.
+const MOST_ADDRESSES: usize = 8;
 /// How long a finished outgoing pairing stays listed, so a client sees how
 /// it ended.
 const KEEP_FINISHED: Duration = Duration::from_secs(600);
@@ -41,6 +43,10 @@ pub struct TrustedDevice {
     /// asking otherwise).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask: bool,
+    /// Where it was reached or seen, latest first (`ip:port`). It is looked
+    /// for there when it is not found on the network, as over a VPN.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub addresses: Vec<String>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -226,6 +232,37 @@ impl Trust {
         Ok(found)
     }
 
+    /// Where trusted `fp` (hex) was last, latest first.
+    pub fn addresses(&self, fp: &str) -> Vec<String> {
+        lock(&self.devices)
+            .iter()
+            .find(|d| d.fingerprint.eq_ignore_ascii_case(fp))
+            .map(|d| d.addresses.clone())
+            .unwrap_or_default()
+    }
+
+    /// Remember that `fp` (hex) is at `now`, if it is trusted. Saves only
+    /// when an address is new.
+    pub fn seen_at(&self, fp: &str, now: &[String]) -> Result<(), TrustError> {
+        {
+            let mut devices = lock(&self.devices);
+            let Some(d) = devices.iter_mut().find(|d| d.fingerprint == fp) else {
+                return Ok(());
+            };
+            let mut next: Vec<String> = Vec::new();
+            for a in now.iter().chain(&d.addresses) {
+                if next.len() < MOST_ADDRESSES && !next.contains(a) {
+                    next.push(a.clone());
+                }
+            }
+            if next.iter().all(|a| d.addresses.contains(a)) {
+                return Ok(());
+            }
+            d.addresses = next;
+        }
+        self.save()
+    }
+
     fn fingerprints(&self) -> Vec<Fingerprint> {
         lock(&self.devices)
             .iter()
@@ -250,6 +287,7 @@ impl Trust {
                     name,
                     since_unix: now_unix(),
                     ask: false,
+                    addresses: Vec::new(),
                 }),
             }
         }
@@ -399,7 +437,13 @@ impl Trust {
                     update(&move |p| p.name = name.clone());
                     if out.accepted {
                         match self.add(&out.peer, &out.name) {
-                            Ok(()) => end(PairState::Accepted),
+                            Ok(()) => {
+                                let at = [addr.to_string()];
+                                if let Err(e) = self.seen_at(&fingerprint_hex(&out.peer), &at) {
+                                    eprintln!("cannot keep the address of {}: {e}", out.name);
+                                }
+                                end(PairState::Accepted);
+                            }
                             Err(e) => end(PairState::Failed(e.to_string())),
                         }
                     } else {
@@ -527,6 +571,48 @@ mod tests {
         let third = Trust::load(tmp.path(), None).unwrap();
         assert!(!third.is_trusted(&a));
         assert!(third.is_trusted(&b));
+    }
+
+    #[test]
+    fn the_latest_addresses_of_trusted_devices_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = Trust::load(tmp.path(), None).unwrap();
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let (hex_a, hex_b) = (fingerprint_hex(&a), fingerprint_hex(&b));
+        t.add(&a, "Scanner room").unwrap();
+        let at = |n: usize| format!("192.0.2.{n}:7700");
+        t.seen_at(&hex_a, &[at(1)]).unwrap();
+        t.seen_at(&hex_a, &[at(2), at(1)]).unwrap();
+        // Not trusted: nothing is kept.
+        t.seen_at(&hex_b, &[at(3)]).unwrap();
+        assert_eq!(t.addresses(&hex_a), [at(2), at(1)]);
+        assert!(t.addresses(&hex_b).is_empty());
+        // Pairing again keeps them, and so does a restart.
+        t.add(&a, "Scanner room 2").unwrap();
+        let again = Trust::load(tmp.path(), None).unwrap();
+        assert_eq!(again.addresses(&hex_a), [at(2), at(1)]);
+        // The oldest make room.
+        for n in 3..20 {
+            again.seen_at(&hex_a, &[at(n)]).unwrap();
+        }
+        let kept = again.addresses(&hex_a);
+        assert_eq!(kept.len(), MOST_ADDRESSES);
+        assert_eq!(kept[0], at(19));
+        // Nothing new: the file is left alone.
+        std::fs::remove_file(tmp.path().join(FILE_NAME)).unwrap();
+        again.seen_at(&hex_a, &[at(18), at(19)]).unwrap();
+        assert!(!tmp.path().join(FILE_NAME).exists());
+    }
+
+    #[test]
+    fn a_list_from_before_addresses_is_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let hex = "ab".repeat(32);
+        let text = format!("[[device]]\nfingerprint = \"{hex}\"\nname = \"x\"\nsince_unix = 5\n");
+        std::fs::write(tmp.path().join(FILE_NAME), text).unwrap();
+        let t = Trust::load(tmp.path(), None).unwrap();
+        assert_eq!(t.devices().len(), 1);
+        assert!(t.addresses(&hex).is_empty());
     }
 
     #[test]

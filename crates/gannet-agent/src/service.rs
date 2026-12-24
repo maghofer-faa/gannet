@@ -58,6 +58,7 @@ use crate::route;
 use crate::settings::{self, AudienceGroup, AudienceSetting, Settings};
 use crate::trust::{PairState, Trust};
 
+mod lookup;
 mod moves;
 mod queue;
 mod run;
@@ -288,6 +289,8 @@ struct Inner {
     trust: Option<Arc<Trust>>,
     /// Drops sent and offers got.
     drops: Option<Arc<Drops>>,
+    /// PCs asked at an address who they are.
+    lookups: lookup::Lookups,
     /// The address last used for a device, by fingerprint.
     routes: Mutex<HashMap<String, route::Kept>>,
     /// The links this agent last announced.
@@ -467,6 +470,7 @@ impl AgentBuilder {
                 retries: Mutex::new(HashMap::new()),
                 given_up: Mutex::new(Default::default()),
                 last_seen: Mutex::new(HashMap::new()),
+                lookups: Default::default(),
                 history: Mutex::new(history),
                 next_id: AtomicU64::new(next_id),
                 allowed_at_start: self.settings.allowed_users.clone(),
@@ -511,6 +515,7 @@ impl AgentBuilder {
                         service.retry_lost_copies();
                         if tick.is_multiple_of(LINKS_TICKS) {
                             service.announce_changed_links();
+                            service.remember_addresses();
                         }
                     }
                 });
@@ -1238,6 +1243,14 @@ impl AgentService {
             );
             links = d.announced.map(|a| a.links).unwrap_or_default();
         }
+        if addresses.is_empty() {
+            // Not there now, as far as known: where it was before.
+            addresses.extend(
+                (self.inner.trust.iter())
+                    .flat_map(|t| t.addresses(device))
+                    .filter_map(|a| a.parse::<SocketAddr>().ok()),
+            );
+        }
         match resolve(from) {
             Ok(addr) => addresses.push(addr),
             Err(why) if addresses.is_empty() => return Err(why),
@@ -1342,6 +1355,7 @@ impl AgentService {
                 ..Default::default()
             });
         };
+        self.look_up();
         Ok(DeviceList {
             devices: discovery
                 .devices()
@@ -1366,7 +1380,9 @@ impl AgentService {
                         .map(|a| a.os.clone())
                         .unwrap_or_default(),
                     discovered: d.discovered,
-                    added: d.added,
+                    answers: d.answers,
+                    added: d.added.is_some(),
+                    added_address: d.added.clone().unwrap_or_default(),
                     last_seen_unix: d.last_seen_unix,
                     trusted: d
                         .announced
@@ -1407,7 +1423,7 @@ impl AgentService {
         d.exports_state = entry.state;
         d.exports_error = entry.error.clone();
         let stale = entry.asked.is_none_or(|at| at.elapsed() >= EXPORTS_FRESH);
-        if !stale || entry.asking || !(d.discovered || d.added) {
+        if !stale || entry.asking || !(d.discovered || d.answers || d.added) {
             return;
         }
         entry.asking = true;
@@ -2023,6 +2039,7 @@ impl AgentService {
             (discovery.devices().iter())
                 .any(|d| (d.announced.as_ref()).is_some_and(|a| a.fingerprint == device))
         };
+        self.look_up();
         let mut waited = false;
         while self.inner.started.elapsed() < FIND_FOR && !cancelled() {
             if found() {
@@ -3811,8 +3828,15 @@ impl Agent for AgentService {
 
     async fn list_devices(
         &self,
-        _req: Request<ListDevicesRequest>,
+        req: Request<ListDevicesRequest>,
     ) -> Result<Response<DeviceList>, Status> {
+        if req.into_inner().look {
+            self.look_up();
+            let until = Instant::now() + lookup::WAIT;
+            while self.inner.lookups.asking() && Instant::now() < until {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
         Ok(Response::new(self.device_list()?))
     }
 

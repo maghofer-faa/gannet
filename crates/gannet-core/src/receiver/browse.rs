@@ -262,9 +262,14 @@ pub fn copy_ended(
 /// Connect to the PC at `addr` only to learn its fingerprint (`None`: it
 /// proves no key, or speaks protocol 6 or older).
 pub fn identify(addr: SocketAddr, cfg: &BrowseConfig) -> Result<Option<Fingerprint>> {
-    let (mut conn, _, _, peer) = open(addr, cfg)?;
+    Ok(who_answers(addr, cfg)?.map(|(peer, _)| peer))
+}
+
+/// [`identify`], and the newest protocol both PCs speak.
+pub fn who_answers(addr: SocketAddr, cfg: &BrowseConfig) -> Result<Option<(Fingerprint, u32)>> {
+    let (mut conn, _, version, peer) = open(addr, cfg)?;
     let _ = write_msg(&mut conn, &Msg::Bye);
-    Ok(peer)
+    Ok(peer.map(|peer| (peer, version)))
 }
 
 /// [`ask`] for a request that needs protocol 8 and both keys. Returns the

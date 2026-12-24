@@ -649,7 +649,7 @@ async fn serve(
                 }
                 // An agent from before discovery has no devices to list.
                 if let Ok(Ok(list)) =
-                    tokio::time::timeout(CALL_TIMEOUT, c.list_devices(ListDevicesRequest {})).await
+                    tokio::time::timeout(CALL_TIMEOUT, c.list_devices(ListDevicesRequest::default())).await
                 {
                     lock(snapshot).set_devices(list.into_inner());
                 }
@@ -952,7 +952,7 @@ async fn serve(
                     refresh_trust(&mut c, snapshot).await;
                     // Trust shows in the device list too.
                     if let Ok(Ok(list)) =
-                        tokio::time::timeout(CALL_TIMEOUT, c.list_devices(ListDevicesRequest {})).await
+                        tokio::time::timeout(CALL_TIMEOUT, c.list_devices(ListDevicesRequest::default())).await
                     {
                         lock(snapshot).set_devices(list.into_inner());
                     }
