@@ -12,6 +12,7 @@ pub mod destfs;
 pub mod error;
 pub mod filter;
 pub mod hash;
+pub mod issues;
 pub mod journal;
 pub mod lifecycle;
 pub mod manifest;

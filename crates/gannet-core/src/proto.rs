@@ -29,6 +29,7 @@ use std::io::{self, Read, Write};
 use serde::{Deserialize, Serialize};
 
 use crate::hash::Digest;
+use crate::issues::{Issue, Issues};
 use crate::manifest::{FileId, FileMeta, ManifestEntry, UnixNanos};
 use crate::scan::{PathProblem, validate_rel_dir, validate_rel_path};
 
@@ -42,9 +43,12 @@ use crate::scan::{PathProblem, validate_rel_dir, validate_rel_path};
 /// version 8 adds drops ([`Msg::Offer`], [`Msg::DropClosed`]); version 9
 /// adds [`Msg::ListFiles`] (every file of a folder, for Files & Filters);
 /// version 10 adds [`Msg::Wanted`] (how much of the manifest the receiver
-/// fetches) and [`Msg::EmptyDirs`]. Everything else is unchanged, so protocol 2 to 9 peers still
-/// work except for those features.
-pub const PROTO_VERSION: u32 = 10;
+/// fetches) and [`Msg::EmptyDirs`]; version 11 adds [`Msg::Issues`] (what
+/// the scan left out, by name). Everything else is unchanged, so protocol 2
+/// to 10 peers still work except for those features.
+pub const PROTO_VERSION: u32 = 11;
+/// First protocol version whose senders name what they leave out.
+pub const ISSUES_VERSION: u32 = 11;
 /// First protocol version whose receivers say how much they will fetch.
 pub const WANTED_VERSION: u32 = 10;
 /// First protocol version whose senders name the empty folders.
@@ -287,8 +291,8 @@ pub enum Msg {
         entries: Vec<WireEntry>,
         /// Whether this is the final batch.
         last: bool,
-        /// On the final batch: entries the sender's scan left out (bad
-        /// names, unreadable, links). Zero on earlier batches.
+        /// On the final batch: how many entries the sender's scan left out
+        /// (bad names, unreadable, links). Zero on earlier batches.
         skipped: u64,
     },
     /// Receiver → sender: permission to send this many more payload bytes.
@@ -526,6 +530,45 @@ pub enum Msg {
         /// `/`-separated paths, relative like those of the files.
         paths: Vec<String>,
     },
+    /// Sender → receiver (protocol 11), once before the last
+    /// [`Msg::ManifestBatch`] or [`Msg::FileList`] if there is anything to
+    /// tell: what the scan left out, and what it warns about. Older
+    /// receivers only get the count, as `skipped`.
+    Issues {
+        /// The first ones by name. For showing only: the paths are those of
+        /// entries that can't be copied, and are not checked.
+        named: Vec<WireIssue>,
+        /// How many there are in all of those left out.
+        left_out: u64,
+        /// And of those copied that need a look.
+        warnings: u64,
+    },
+}
+
+/// One entry of [`Msg::Issues`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireIssue {
+    /// Path and reason, for people.
+    pub issue: Issue,
+    /// It is not copied; otherwise it is, and this is only a warning.
+    pub left_out: bool,
+}
+
+impl From<Issues> for Msg {
+    fn from(all: Issues) -> Self {
+        let named = |issues: Vec<Issue>, left_out| {
+            issues
+                .into_iter()
+                .map(move |issue| WireIssue { issue, left_out })
+        };
+        Self::Issues {
+            left_out: all.left_out_total,
+            warnings: all.warnings_total,
+            named: named(all.left_out, true)
+                .chain(named(all.warnings, false))
+                .collect(),
+        }
+    }
 }
 
 impl Msg {
@@ -845,6 +888,17 @@ mod tests {
             },
             Msg::EmptyDirs {
                 paths: vec!["reel1/sound".into(), "old.partial".into()],
+            },
+            Msg::Issues {
+                named: vec![WireIssue {
+                    issue: Issue {
+                        path: "../a:b\n".into(),
+                        reason: "a link".into(),
+                    },
+                    left_out: true,
+                }],
+                left_out: 3,
+                warnings: 0,
             },
             Msg::HashFile { req: 3, file: 7 },
             Msg::FileHash {

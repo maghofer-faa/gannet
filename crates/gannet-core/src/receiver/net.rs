@@ -28,10 +28,11 @@ use crate::conflict::{self, Compare, ConflictPolicy};
 use crate::destfs::DestFs;
 use crate::filter::Filter;
 use crate::hash::{Digest, Hasher};
+use crate::issues::Issues;
 use crate::journal::Journal;
 use crate::lifecycle::FileState;
 use crate::manifest::{FileId, FileMeta, ManifestEntry};
-use crate::proto::{self, Frame, FrameReader, Msg, ProtoError, write_msg};
+use crate::proto::{self, Frame, FrameReader, Msg, ProtoError, WireIssue, write_msg};
 use crate::receiver::commit::recover;
 use crate::receiver::sink::{PartialSink, PartialWriter};
 use crate::receiver::tune::{Action, Tuner};
@@ -366,6 +367,9 @@ pub struct ReceiveReport {
     pub bytes: u64,
     /// Entries the sender's scan left out (bad names, links, unreadable).
     pub sender_skipped: u64,
+    /// Those entries by name, and what the scan warns about; empty from a
+    /// sender that is too old to name them.
+    pub issues: Issues,
     /// Folders with nothing in them at the source that are at the
     /// destination now, made by this run or there before.
     pub empty_dirs: Vec<String>,
@@ -456,6 +460,12 @@ enum Event {
     Batch(Vec<ManifestEntry>),
     /// Folders of the source with nothing in them.
     EmptyDirs(Vec<String>),
+    /// What the sender leaves out, by name.
+    Issues {
+        named: Vec<WireIssue>,
+        left_out: u64,
+        warnings: u64,
+    },
     /// The manifest is complete; its stream can now fetch files too.
     ManifestEnd { conn: Box<Conn>, skipped: u64 },
     /// The manifest stream failed; files already listed are still fetched.
@@ -1051,8 +1061,20 @@ pub fn receive<J: Journal, F: DestFs, P: PartialSink>(
                         }
                     }
                 }
+                Event::Issues {
+                    named,
+                    left_out,
+                    warnings,
+                } => {
+                    report.issues =
+                        Issues::told(named, left_out, warnings, |path| cfg.filter.wants(path));
+                }
                 Event::ManifestEnd { mut conn, skipped } => {
-                    report.sender_skipped = skipped;
+                    report.sender_skipped = if conn.version >= proto::ISSUES_VERSION {
+                        report.issues.left_out_total
+                    } else {
+                        skipped
+                    };
                     listing.store(false, Ordering::Relaxed);
                     if conn.version >= proto::WANTED_VERSION {
                         let (files, bytes) = wanted;
@@ -1147,6 +1169,17 @@ fn read_manifest(mut conn: Conn, tx: &mpsc::Sender<Event>) {
             }
             Ok(Msg::EmptyDirs { paths }) => {
                 let _ = tx.send(Event::EmptyDirs(paths));
+            }
+            Ok(Msg::Issues {
+                named,
+                left_out,
+                warnings,
+            }) => {
+                let _ = tx.send(Event::Issues {
+                    named,
+                    left_out,
+                    warnings,
+                });
             }
             Ok(Msg::Error { msg, .. }) => {
                 let _ = tx.send(Event::ManifestFailed(format!("sender: {msg}").into()));

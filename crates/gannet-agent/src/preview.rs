@@ -10,11 +10,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use gannet_api::v1::{
-    ExtensionCount, PreviewFile, PreviewPage, TreeEntry, TreeFolder, TreeFolderPage,
+    ExtensionCount, FailedFile, PreviewFile, PreviewPage, TreeEntry, TreeFolder, TreeFolderPage,
 };
 use gannet_core::filter::{Filter, extension};
+use gannet_core::issues::{Issue, Issues};
 use gannet_core::receiver::browse::BrowseConfig;
-use gannet_core::scan::Found;
+use gannet_core::scan::{Found, ScanIssue};
+
+use crate::report;
 
 /// What a preview lists.
 #[derive(Debug, Clone)]
@@ -82,11 +85,35 @@ pub struct Listing {
     /// Folders with nothing in them: the source, and the path inside it
     /// ("" for the source itself).
     empty_dirs: Mutex<Vec<(usize, String)>>,
+    /// What the scan of each source could not list, or warns about.
+    issues: Mutex<Vec<(usize, Unlisted)>>,
     /// The sources, once looked at.
     roots: Mutex<Vec<Root>>,
     done: AtomicBool,
     stop: AtomicBool,
     error: Mutex<Option<String>>,
+}
+
+#[derive(Debug)]
+enum Unlisted {
+    /// By a scan on this PC.
+    Here(Vec<ScanIssue>),
+    /// By the other PC, which names only the first ones.
+    There(Issues),
+}
+
+impl Unlisted {
+    /// Of those, what `filter` would have copied.
+    fn wanted(&self, filter: &Filter) -> Issues {
+        match self {
+            Self::Here(found) => Issues::of(found, |path| filter.wants(path)),
+            Self::There(told) => {
+                let mut told = told.clone();
+                told.retain(|path| filter.wants(path));
+                told
+            }
+        }
+    }
 }
 
 /// One source.
@@ -149,6 +176,7 @@ impl Previews {
             source,
             files: Mutex::new(Vec::new()),
             empty_dirs: Mutex::new(Vec::new()),
+            issues: Mutex::new(Vec::new()),
             roots: Mutex::new(Vec::new()),
             done: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -224,8 +252,9 @@ impl Listing {
                         }));
                     },
                 );
-                if let Err(e) = result {
-                    *lock(&self.error) = Some(e.to_string());
+                match result {
+                    Ok(told) => lock(&self.issues).push((0, Unlisted::There(told))),
+                    Err(e) => *lock(&self.error) = Some(e.to_string()),
                 }
                 self.done.store(true, Ordering::Relaxed);
                 return;
@@ -279,6 +308,9 @@ impl Listing {
                         && path.is_dir()
                     {
                         lock(&self.empty_dirs).push((ix, String::new()));
+                    }
+                    if !issues.is_empty() {
+                        lock(&self.issues).push((ix, Unlisted::Here(issues)));
                     }
                 }
                 Err(e) => *lock(&self.error) = Some(format!("{source}: {e}")),
@@ -415,6 +447,22 @@ impl Listing {
                 }
                 folder = &rel[..end];
             }
+        }
+        for (source, unlisted) in lock(&self.issues).iter() {
+            let prefix = roots.get(*source).map_or("", |r| r.prefix.as_str());
+            let found = unlisted.wanted(filter_of(*source));
+            let add = |to: &mut Vec<FailedFile>, named: &[Issue]| {
+                let mut named = report::named(named);
+                named.truncate(report::NAMED.saturating_sub(to.len()));
+                for f in &mut named {
+                    f.path.insert_str(0, prefix);
+                }
+                to.append(&mut named);
+            };
+            add(&mut page.left_out, &found.left_out);
+            page.left_out_total += found.left_out_total;
+            add(&mut page.name_warnings, &found.warnings);
+            page.name_warnings_total += found.warnings_total;
         }
         let mut exts: Vec<ExtensionCount> = by_ext
             .into_iter()
@@ -590,6 +638,39 @@ mod tests {
             short(&p.folders[1].entries),
             [row("one", true, 0, 1, 1), row("two", true, 0, 1, 0)]
         );
+    }
+
+    #[test]
+    fn what_a_copy_would_leave_out_is_named_as_far_as_it_is_ticked() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in [
+            "a/x.mov",
+            "a/x.mov.partial",
+            "a/old/y.mov.partial",
+            "b/z.partial",
+        ] {
+            let path = dir.path().join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"xy").unwrap();
+        }
+        let source = |n: &str| dir.path().join(n).to_string_lossy().into_owned();
+        let l = wait(Source::Local(vec![source("a"), source("b")]));
+        let named = |filters: &[Filter]| {
+            let p = l.page(filters, &Ask::default());
+            assert_eq!(p.left_out_total, p.left_out.len() as u64);
+            assert_eq!(p.name_warnings_total, 0);
+            let paths = p.left_out.into_iter().map(|f| f.path);
+            paths.collect::<Vec<_>>()
+        };
+        assert_eq!(
+            named(&[]),
+            ["a/old/y.mov.partial", "a/x.mov.partial", "b/z.partial"]
+        );
+        let without = |path: &str| Filter {
+            picks: gannet_core::filter::Picks::new([(path.to_owned(), false)]),
+            ..Default::default()
+        };
+        assert_eq!(named(&[without("old"), without("")]), ["a/x.mov.partial"]);
     }
 
     #[test]

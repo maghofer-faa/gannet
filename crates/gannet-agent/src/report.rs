@@ -16,6 +16,37 @@ pub struct FileNote {
     pub reason: String,
 }
 
+impl From<&gannet_core::issues::Issue> for FileNote {
+    fn from(i: &gannet_core::issues::Issue) -> Self {
+        Self {
+            path: i.path.clone(),
+            reason: i.reason.clone(),
+        }
+    }
+}
+
+impl From<FileNote> for gannet_api::v1::FailedFile {
+    fn from(n: FileNote) -> Self {
+        Self {
+            path: n.path,
+            reason: n.reason,
+        }
+    }
+}
+
+/// Most entries of the source that a job's status or a preview names. The
+/// status of every job is sent often, so it holds few; the report has more.
+pub const NAMED: usize = 100;
+
+/// The first of `issues`, for a status or a preview.
+pub fn named(issues: &[gannet_core::issues::Issue]) -> Vec<gannet_api::v1::FailedFile> {
+    issues
+        .iter()
+        .take(NAMED)
+        .map(|i| FileNote::from(i).into())
+        .collect()
+}
+
 /// Both sides of a conflict: the sender's file and the one already there
 /// (sizes in bytes, times in ns since the Unix epoch).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +141,14 @@ pub struct JobReport {
     pub empty_folders: u64,
     /// Entries the sender's scan left out (bad names, links, unreadable).
     pub sender_skipped: u64,
+    /// The first of them by name, and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub left_out: Vec<FileNote>,
+    /// Files that were copied, but whose names differ only in case: the
+    /// first ones, and how many.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub name_warnings: Vec<FileNote>,
+    pub name_warnings_total: u64,
     /// Files the job's filter left out.
     pub filtered: u64,
     /// The job's filter, as text (empty: every file).
@@ -212,6 +251,9 @@ mod tests {
             failed: vec![],
             empty_folders: 0,
             sender_skipped: 0,
+            left_out: vec![],
+            name_warnings: vec![],
+            name_warnings_total: 0,
             filtered: 2,
             filter: "include *.dpx".into(),
             on_conflict: "rename",

@@ -595,6 +595,7 @@ impl JobsView {
                         .flatten(),
                 ),
             )
+            .children(listable.then(|| self.notes_line(id, cx)).flatten())
             .child(
                 Button::new(SharedString::from(format!("chip-more-{id}")))
                     .small()
@@ -2016,6 +2017,26 @@ impl JobsView {
             )
         };
         Some(line.child(text).into_any_element())
+    }
+
+    /// What to know about a draft's source before it starts: entries that
+    /// can't be copied. Files & Filters lists them.
+    fn notes_line(&self, id: u64, cx: &App) -> Option<AnyElement> {
+        let page = self.counts.get(&id)?.page.as_ref()?;
+        let text = crate::model::source_notes_text(page)?;
+        let lines = SharedString::from(crate::model::source_notes_lines(page, 8));
+        Some(
+            div()
+                .id(SharedString::from(format!("draft-notes-{id}")))
+                .test_support()
+                .flex_none()
+                .text_color(crate::palette::semantic(cx).attention)
+                .child(text)
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(lines.clone()).build(window, cx)
+                })
+                .into_any_element(),
+        )
     }
 
     /// Count what each draft copying files on this PC takes, again when its

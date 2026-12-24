@@ -51,6 +51,17 @@ but none that the filters keep is not created. Between two PCs, both need protoc
 receiver counts them as left out by the sender, and a newer one says in its log
 that the sender could not tell about them.
 
+What the source has but no copy can take is left out: links, files and folders
+that can't be read, and names that do not work everywhere (`gannet copy` prints
+`LEFT OUT path: reason`). A new transfer in the window says so before it starts,
+**Files & Filters…** lists the entries, and afterwards they are in the job's
+status and log. The report file has up to 1,000 of them by name (`left_out`), and
+how many there were in all (`sender_skipped`). What the filters leave out anyway,
+or what is unticked, is not among them. Files whose names differ only in upper
+and lower case are copied, but named as a warning, since Windows and macOS can't
+keep both. Between two PCs, both need protocol 11; with an older one, there is
+only the number.
+
 `gannet checksums <id>` saves a list of what a finished job copied, with the
 XXH3-128 hash of each file: a text file in the format of `xxh128sum`, named after
 what was copied (`reel1.xxh128`), in the target folder. `xxh128sum -c

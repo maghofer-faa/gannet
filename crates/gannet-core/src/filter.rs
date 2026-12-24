@@ -199,6 +199,23 @@ impl Filter {
             && !self.exclude.iter().any(|g| g.matches(inside))
     }
 
+    /// Whether something at `path` that can't be copied (a folder ends with
+    /// `/`) would be wanted: nothing says so for what is unticked, or left
+    /// out by the patterns anyway.
+    pub fn wants(&self, path: &str) -> bool {
+        if !self.picks.ticked(path.trim_end_matches('/')) {
+            return false;
+        }
+        let inside = match path.split_once('/') {
+            Some((_, inside)) if self.several => inside,
+            _ => path,
+        };
+        // A folder may have had files that a pattern includes.
+        let folder = path.ends_with('/');
+        (folder || self.include.is_empty() || self.include.iter().any(|g| g.matches(inside)))
+            && !self.exclude.iter().any(|g| g.matches(inside))
+    }
+
     /// Why the file at `path` (with `size` and `mtime`) is left out, or
     /// `None` when it is copied.
     pub fn left_out(&self, path: &str, size: u64, mtime: UnixNanos) -> Option<LeftOut> {
@@ -997,5 +1014,31 @@ mod tests {
         ] {
             assert_eq!(format_time(parse_time(s, now).unwrap()), s);
         }
+    }
+
+    #[test]
+    fn what_cannot_be_copied_is_told_only_if_it_would_be_wanted() {
+        let f = Filter {
+            include: vec![Glob::new("*.dpx").unwrap()],
+            exclude: vec![Glob::new("proxy/**").unwrap()],
+            picks: Picks::new([("old".to_owned(), false)]),
+            ..Default::default()
+        };
+        for (path, wanted) in [
+            ("reel/a.dpx", true),
+            ("reel/a.txt", false),
+            ("old/a.dpx", false),
+            ("proxy/a.dpx", false),
+            // A folder that can't be read may hold any file.
+            ("reel/", true),
+            ("old/", false),
+            ("proxy/", false),
+        ] {
+            assert_eq!(f.wants(path), wanted, "{path}");
+        }
+        let several = Filter { several: true, ..f };
+        assert!(!several.wants("A001/proxy/x.dpx"));
+        assert!(several.wants("A001/x.dpx") && several.wants("A001/"));
+        assert!(Filter::default().wants("./"));
     }
 }
