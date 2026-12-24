@@ -381,6 +381,19 @@ async fn check(
     watch(client, id).await
 }
 
+/// Say how many of `total` entries are not among the `named` ones just
+/// printed, and where they are.
+fn and_more(s: &JobStatus, total: u64, named: usize) {
+    let more = total.saturating_sub(named as u64);
+    if named > 0 && more > 0 {
+        println!(
+            "... and {} more; gannet report {} names more of them",
+            thousands(more),
+            s.id
+        );
+    }
+}
+
 /// Print the final report; returns the process exit code.
 fn report(s: &JobStatus) -> ExitCode {
     let secs = s.elapsed_ms as f64 / 1000.0;
@@ -427,10 +440,24 @@ fn report(s: &JobStatus) -> ExitCode {
             }
             if s.sender_skipped > 0 {
                 println!(
-                    "note: the sender left out {} entries (bad names, links or unreadable)",
-                    s.sender_skipped
+                    "note: entries of the source that were left out: {}{}",
+                    thousands(s.sender_skipped),
+                    if s.left_out.is_empty() {
+                        " (links, unreadable files or names that do not work everywhere; the \
+                         sender has an older gannet, which does not name them)"
+                    } else {
+                        ""
+                    }
                 );
             }
+            for f in &s.left_out {
+                println!("LEFT OUT {}: {}", f.path, f.reason);
+            }
+            and_more(s, s.sender_skipped, s.left_out.len());
+            for f in &s.name_warnings {
+                println!("WARNING {}: {}", f.path, f.reason);
+            }
+            and_more(s, s.name_warnings_total, s.name_warnings.len());
             for f in &s.flagged {
                 println!("FLAGGED {}: {}", f.path, f.reason);
             }

@@ -610,6 +610,9 @@ fn nothing_delivered(r: &ReceiveReport) -> Option<String> {
     })
 }
 
+/// How the log starts a line about an entry that the scan left out.
+const LEFT_OUT: &str = "Left out at the source";
+
 /// Most log lines kept for one job. Lines about its files stay well below
 /// (see [`FileLog`]), so that its end is always told.
 const LOG_MAX: usize = 400;
@@ -649,6 +652,7 @@ impl Job {
                 for (path, why) in r.flagged.iter().take(50) {
                     self.note("warn", format!("{path} changed during the copy: {why}"));
                 }
+                self.note_issues(r);
                 if !r.conflicts.is_empty() {
                     self.note(
                         "warn",
@@ -713,6 +717,42 @@ impl Job {
             }
             Outcome::Cancelled => self.note("warn", format!("Cancelled after {took}")),
             Outcome::Paused => self.note("info", format!("Paused after {took}")),
+        }
+    }
+
+    /// Note what the source has but the copy left out, and names that may
+    /// not get along.
+    fn note_issues(&self, r: &ReceiveReport) {
+        let i = &r.issues;
+        for i in i.left_out.iter().take(20) {
+            self.note("warn", format!("{LEFT_OUT}: {} ({})", i.path, i.reason));
+        }
+        let more = r.sender_skipped.saturating_sub(20);
+        if more > 0 && !i.left_out.is_empty() {
+            self.note("warn", format!("{LEFT_OUT}: {} more", thousands(more)));
+        }
+        for i in i.warnings.iter().take(10) {
+            self.note("warn", format!("{} {}", i.path, i.reason));
+        }
+        let more = i.warnings_total.saturating_sub(10);
+        if more > 0 {
+            self.note(
+                "warn",
+                format!(
+                    "{} more names that differ only in upper and lower case",
+                    thousands(more)
+                ),
+            );
+        }
+        if r.sender_skipped > 0 && i.left_out.is_empty() {
+            self.note(
+                "warn",
+                format!(
+                    "{LEFT_OUT}: {} entries (links, unreadable files or names that do not work \
+                     everywhere). The other PC has an older gannet, which does not name them",
+                    thousands(r.sender_skipped)
+                ),
+            );
         }
     }
 
@@ -820,6 +860,9 @@ impl Job {
                 s.skipped = r.skipped;
                 s.empty_folders = r.empty_dirs.len() as u64;
                 s.sender_skipped = r.sender_skipped;
+                s.left_out = report::named(&r.issues.left_out);
+                s.name_warnings = report::named(&r.issues.warnings);
+                s.name_warnings_total = r.issues.warnings_total;
                 s.filtered = r.filtered;
                 s.identical = r.identical;
                 s.conflict_files = r
@@ -890,6 +933,9 @@ impl Job {
             failed: Vec::new(),
             empty_folders: 0,
             sender_skipped: 0,
+            left_out: Vec::new(),
+            name_warnings: Vec::new(),
+            name_warnings_total: 0,
             filtered: 0,
             filter: self.filter.clone(),
             on_conflict: self.on_conflict.name(),
@@ -946,6 +992,9 @@ impl Job {
                 r.failed = notes(&d.failed);
                 r.empty_folders = d.empty_dirs.len() as u64;
                 r.sender_skipped = d.sender_skipped;
+                r.left_out = d.issues.left_out.iter().map(Into::into).collect();
+                r.name_warnings = d.issues.warnings.iter().map(Into::into).collect();
+                r.name_warnings_total = d.issues.warnings_total;
                 r.filtered = d.filtered;
                 r.identical = d.identical;
                 r.conflicts = d.conflicts.clone();

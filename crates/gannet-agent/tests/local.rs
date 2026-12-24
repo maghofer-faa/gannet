@@ -689,3 +689,35 @@ async fn empty_folders_are_copied_and_moved() {
     assert_eq!(s.state, JobState::Done as i32, "{s:?}");
     assert!(tmp.path().join("one/bare").is_dir() && !src.join("bare").exists());
 }
+
+/// What can't be copied is named in the status, the log and the report, also
+/// after the agent starts again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_left_out_is_named() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let reel = tmp.path().join("src/reel1");
+    std::fs::create_dir_all(reel.join("sub")).unwrap();
+    std::fs::write(reel.join("a.dpx"), vec![1u8; 3000]).unwrap();
+    for n in 0..150 {
+        std::fs::write(reel.join(format!("sub/b_{n:03}.dpx.partial")), b"x").unwrap();
+    }
+    let mut c = agent(tmp.path()).await;
+    let s = run(&mut c, &reel, &tmp.path().join("copy")).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!((s.verified, s.sender_skipped), (1, 150), "{s:?}");
+    // The status names the first ones, the report more of them.
+    assert_eq!((s.left_out.len(), s.name_warnings_total), (100, 0));
+    assert_eq!(s.left_out[0].path, "sub/b_000.dpx.partial");
+    assert!(s.left_out[0].reason.contains(".partial"), "{s:?}");
+    let told: Vec<&str> = (s.log.iter().map(|l| l.text.as_str()))
+        .filter(|t| t.starts_with("Left out at the source: "))
+        .collect();
+    assert_eq!(told.len(), 21, "{told:?}");
+    assert!(told[0].contains("sub/b_000.dpx.partial"), "{told:?}");
+    assert_eq!(told[20], "Left out at the source: 130 more");
+    let report = c.get_job_report(JobRef { id: s.id }).await.unwrap();
+    let json: serde_json::Value = serde_json::from_str(&report.into_inner().json).unwrap();
+    assert_eq!(json["sender_skipped"], 150);
+    assert_eq!(json["left_out"].as_array().unwrap().len(), 150);
+    assert_eq!(json["left_out"][149]["path"], "sub/b_149.dpx.partial");
+}

@@ -40,12 +40,13 @@ pub use gannet_sys::direct::is_network_path;
 use crate::auth::{self, Fingerprint, LocalKey};
 use crate::filter::Filter;
 use crate::hash::{Digest, Hasher};
+use crate::issues::Issues;
 use crate::manifest::{FileId, ManifestEntry, UnixNanos};
 use crate::proto::{
     self, ErrorCode, Frame, FrameReader, MAX_CHUNK, Msg, ProtoError, WireEntry, WireMeta,
     write_data, write_msg,
 };
-use crate::scan::{Found, join_rel, to_unix_nanos};
+use crate::scan::{Found, ScanIssue, join_rel, to_unix_nanos};
 use crate::sources::Source;
 
 /// Sender settings.
@@ -882,12 +883,13 @@ impl Sender {
         match scanned {
             Ok(issues) => {
                 send_empty_dirs(conn, &mut empty_dirs, version)?;
+                let skipped = send_issues(conn, &issues, &filter, folder, version)?;
                 write_msg(
                     conn,
                     &Msg::FileList {
                         entries: batch,
                         last: true,
-                        skipped: issues.len() as u64,
+                        skipped,
                     },
                 )
             }
@@ -1152,12 +1154,13 @@ impl Sender {
                 .store(entries.iter().map(|e| e.size).sum(), Ordering::Relaxed);
         }
         untold += send_empty_dirs(conn, &mut empty_dirs, version)?;
+        let skipped = send_issues(conn, &issues, &job.filter, folder, version)?;
         write_msg(
             conn,
             &Msg::ManifestBatch {
                 entries: pending.iter().map(WireEntry::from).collect(),
                 last: true,
-                skipped: issues.len() as u64 + untold,
+                skipped: skipped + untold,
             },
         )?;
         send_meta(conn, &pending, version)?;
@@ -1210,6 +1213,24 @@ fn send_empty_dirs(
     }
     write_msg(conn, &Msg::EmptyDirs { paths })?;
     Ok(0)
+}
+
+/// Name what a scan of `folder` of a root left out, to a receiver that knows
+/// of it. What `filter` does not offer is not named, and not counted. Returns
+/// how many entries are left out.
+fn send_issues(
+    conn: &mut impl Write,
+    found: &[ScanIssue],
+    filter: &Filter,
+    folder: Option<&str>,
+    version: u32,
+) -> Result<u64, ProtoError> {
+    let issues = Issues::of(found, |path| filter.wants(&in_root(folder, path)));
+    let left_out = issues.left_out_total;
+    if version >= proto::ISSUES_VERSION && !issues.is_empty() {
+        write_msg(conn, &Msg::from(issues))?;
+    }
+    Ok(left_out)
 }
 
 /// Protocol 4: the metadata of the batch just sent.
@@ -1838,6 +1859,7 @@ mod tests {
         version: u32,
         metas: Vec<WireMeta>,
         empty_dirs: Vec<String>,
+        issues: Vec<Msg>,
         /// What the last batch said.
         skipped: u64,
     }
@@ -1866,6 +1888,7 @@ mod tests {
                 version,
                 metas: Vec::new(),
                 empty_dirs: Vec::new(),
+                issues: Vec::new(),
                 skipped: 0,
             };
             c.send(&Msg::Hello {
@@ -1935,6 +1958,7 @@ mod tests {
             loop {
                 match self.recv() {
                     Got::Msg(Msg::EmptyDirs { paths }) => self.empty_dirs.extend(paths),
+                    Got::Msg(m @ Msg::Issues { .. }) => self.issues.push(m),
                     Got::Msg(Msg::ManifestBatch {
                         entries: e,
                         last,
@@ -2212,6 +2236,79 @@ mod tests {
         assert_eq!(c.open(None).1.len(), FILES.len());
         assert!(c.empty_dirs.is_empty());
         assert_eq!(c.skipped, 3);
+    }
+
+    #[test]
+    fn what_is_left_out_is_named_or_only_counted_for_older_peers() {
+        let f = fixture(2);
+        fs::write(f.root.join("reel").join("x.dpx.partial"), b"x").unwrap();
+        let mut c = Client::connect(f.addr);
+        assert_eq!(c.open(None).1.len(), FILES.len());
+        assert_eq!(c.skipped, 1);
+        let [
+            Msg::Issues {
+                named,
+                left_out: 1,
+                warnings: 0,
+            },
+        ] = &c.issues[..]
+        else {
+            panic!("{:?}", c.issues);
+        };
+        assert_eq!(named.len(), 1);
+        assert!(named[0].left_out);
+        assert_eq!(named[0].issue.path, "reel/x.dpx.partial");
+        // Named from the folder that is copied.
+        let mut c = Client::connect(f.addr);
+        c.open(Some("reel"));
+        let [Msg::Issues { named, .. }] = &c.issues[..] else {
+            panic!("{:?}", c.issues);
+        };
+        assert_eq!(named[0].issue.path, "x.dpx.partial");
+        // Nothing to tell where nothing is left out.
+        let mut c = Client::connect(f.addr);
+        c.open(Some("tail.mov"));
+        assert!(c.issues.is_empty());
+
+        let mut c = Client::connect_as(f.addr, proto::ISSUES_VERSION - 1);
+        assert_eq!(c.open(None).1.len(), FILES.len());
+        assert!(c.issues.is_empty());
+        assert_eq!(c.skipped, 1);
+    }
+
+    #[test]
+    fn only_what_the_filter_offers_is_named() {
+        let found = [
+            ScanIssue::Skipped {
+                path: "link".into(),
+            },
+            ScanIssue::Skipped {
+                path: "private/link".into(),
+            },
+            ScanIssue::CaseCollision {
+                first: "A".into(),
+                second: "a".into(),
+            },
+        ];
+        let picks = [("reel/private", false), ("reel/a", false)];
+        let filter = Filter {
+            picks: crate::filter::Picks::new(picks.map(|(p, t)| (p.to_owned(), t))),
+            ..Default::default()
+        };
+        let mut sent = Vec::new();
+        let n = send_issues(&mut sent, &found, &filter, Some("reel"), PROTO_VERSION).unwrap();
+        assert_eq!(n, 1);
+        let mut fr = FrameReader::new();
+        let Frame::Control(Msg::Issues {
+            named,
+            left_out: 1,
+            warnings: 0,
+        }) = fr.read(&mut &sent[..]).unwrap()
+        else {
+            panic!("no issues sent");
+        };
+        assert_eq!(named.len(), 1);
+        assert_eq!(named[0].issue.path, "link");
     }
 
     #[test]

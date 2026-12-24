@@ -1141,7 +1141,59 @@ impl FilesDialog {
                         }),
                 )
             })
+            .children(self.render_notes(cx))
             .into_any_element()
+    }
+
+    /// What to know about the source whatever the filters say: entries that
+    /// can't be copied, by name.
+    fn render_notes(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        let page = self.page.as_ref()?;
+        let notes = crate::model::source_notes(page);
+        if notes.is_empty() {
+            return None;
+        }
+        let theme = cx.theme();
+        let attention = crate::palette::semantic(cx).attention;
+        let muted = theme.muted_foreground;
+        Some(
+            v_flex()
+                .id("files-notes")
+                .test_support()
+                .flex_none()
+                .max_h_32()
+                .overflow_y_scroll()
+                .px_2()
+                .py_1()
+                .gap_0p5()
+                .border_1()
+                .border_color(theme.border)
+                .text_xs()
+                .children(notes.into_iter().map(|(title, named, total)| {
+                    let more = total.saturating_sub(named.len() as u64);
+                    v_flex()
+                        .child(
+                            div()
+                                .text_color(attention)
+                                .child(format!("{title} ({})", thousands(total))),
+                        )
+                        .children(named.into_iter().map(|(path, why)| {
+                            h_flex()
+                                .gap_2()
+                                .items_start()
+                                .child(div().w_2_5().flex_none().child(path))
+                                .child(div().flex_1().min_w_0().text_color(muted).child(why))
+                        }))
+                        .when(more > 0, |this| {
+                            this.child(
+                                div()
+                                    .text_color(muted)
+                                    .child(format!("and {} more", thousands(more))),
+                            )
+                        })
+                }))
+                .into_any_element(),
+        )
     }
 
     /// Before → after, and how the listing goes.

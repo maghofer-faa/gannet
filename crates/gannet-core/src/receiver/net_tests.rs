@@ -1708,7 +1708,7 @@ fn every_file_of_a_folder_is_listed_without_opening_a_job() {
             ("reel1/sub/f_0002.dpx".to_owned(), 20),
         ]
     );
-    assert_eq!(skipped, 0);
+    assert!(skipped.is_empty());
     // Inside a folder, paths are relative to it.
     let mut inner = Vec::new();
     browse::list_files(e.addr, &cfg, "src", Some("reel1"), &stop, |b, _| {
@@ -1722,6 +1722,36 @@ fn every_file_of_a_folder_is_listed_without_opening_a_job() {
     let mut journal = MemJournal::default();
     e.run(&mut journal, 2).unwrap();
     e.assert_mirrored();
+}
+
+#[test]
+fn what_the_sender_leaves_out_is_named_in_the_report_and_the_listing() {
+    use crate::receiver::browse::{self, BrowseConfig};
+    let e = env(&[("reel1/f_0001.dpx", 10), ("Notes.txt", 5)]);
+    for f in ["reel1/f_0002.dpx.partial", "Notes.txt.partial"] {
+        fs::write(join_rel(&e.src, f), b"x").unwrap();
+    }
+    let named = |i: &crate::issues::Issues| -> Vec<String> {
+        i.left_out.iter().map(|i| i.path.clone()).collect()
+    };
+    let all = ["Notes.txt.partial", "reel1/f_0002.dpx.partial"];
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let listed = browse::list_files(
+        e.addr,
+        &BrowseConfig::default(),
+        "src",
+        None,
+        &stop,
+        |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(named(&listed), all);
+
+    let mut journal = MemJournal::default();
+    let r = e.run(&mut journal, 2).unwrap();
+    assert_eq!((r.verified, r.sender_skipped), (2, 2));
+    assert_eq!(named(&r.issues), all);
+    assert!(r.issues.left_out[0].reason.contains(".partial"));
 }
 
 #[test]

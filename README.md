@@ -164,8 +164,9 @@ traffic on your network, because the data itself is neither encrypted nor
 signed.
 
 **What gets left out.** Links, unreadable files and names that Windows does not
-allow are skipped, on Linux too. gannet shows how many, but does not list them
-yet. Look at that number before you delete a source.
+allow are skipped, on Linux too. gannet names them with the reason: in a new
+transfer before you start it, and afterwards in its log and report. Look at that
+list before you delete a source.
 
 ## Build it yourself
 

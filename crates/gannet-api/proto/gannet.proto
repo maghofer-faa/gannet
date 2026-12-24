@@ -204,6 +204,15 @@ message PreviewPage {
   // Folders with nothing in them, and those of them copied.
   uint64 empty_folders = 12;
   uint64 included_empty_folders = 13;
+  // What the filters would copy but the scan can't: links, unreadable files,
+  // names that do not work everywhere. The first ones, as they would be
+  // called (for showing only), and how many in all.
+  repeated FailedFile left_out = 14;
+  uint64 left_out_total = 15;
+  // Files that are copied but may not get along: names that differ only in
+  // upper and lower case.
+  repeated FailedFile name_warnings = 16;
+  uint64 name_warnings_total = 17;
 }
 
 message TreeFolderPage {
@@ -830,6 +839,7 @@ message JobStatus {
   uint64 verified = 11;
   uint64 skipped = 12;
   repeated FailedFile failed = 13;
+  // Entries the source has but the scan left out.
   uint64 sender_skipped = 14;
   // Why the job failed (state FAILED).
   string error = 15;
@@ -883,6 +893,14 @@ message JobStatus {
   // so far, or in all once it is done. `source` is the list, `dest` the
   // folder; `failed` names the first files with a problem.
   CheckResult check = 39;
+  // The first of the `sender_skipped` entries by name, with why (for showing
+  // only). None if the sending PC has a gannet too old to name them; the
+  // report lists more.
+  repeated FailedFile left_out = 40;
+  // Files that were copied but may not get along: names that differ only in
+  // upper and lower case. The first ones, and how many in all.
+  repeated FailedFile name_warnings = 41;
+  uint64 name_warnings_total = 42;
 }
 
 // Only if `changed`, `missing`, `unreadable` and `not_checked` are all 0

@@ -613,6 +613,12 @@ impl Agent for FakeAgent {
             error: String::new(),
             sources,
             folders,
+            left_out: vec![FailedFile {
+                path: "reel/latest".into(),
+                reason: "a link".into(),
+            }],
+            left_out_total: 3,
+            ..Default::default()
         }))
     }
 
@@ -1524,12 +1530,15 @@ async fn files_and_filters_shows_what_a_filter_leaves_out_and_applies_it(cx: &mu
     wait_until(cx, "the count on the card", |cx| {
         shown(cx, handle, &format!("draft-count-{draft}"))
     });
+    // And says what can't be copied, which the dialog names.
+    assert!(shown(cx, handle, &format!("draft-notes-{draft}")));
     click(cx, handle, &format!("chip-more-{draft}"));
     let dialog = cx.read(|cx| view.read(cx).files_dialog().unwrap().clone());
     wait_until(cx, "the files", |cx| {
         cx.read(|cx| dialog.read(cx).page().is_some())
     });
     assert!(shown(cx, handle, "files-tick-0:"));
+    assert!(shown(cx, handle, "files-notes"));
 
     // Leave out .txt with its chip and set a frame range: the sound stays.
     click(cx, handle, "files-type-txt");

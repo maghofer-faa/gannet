@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use crate::auth::{self, Expect, Fingerprint, LocalKey};
 use crate::error::{Error, Result};
+use crate::issues::Issues;
 use crate::proto::{self, BROWSE_VERSION, Frame, FrameReader, Msg, WireDirEntry, write_msg};
 
 /// What a folder of an export holds.
@@ -143,7 +144,8 @@ pub fn list_dir(
 
 /// Every file under `path` of export `root` (protocol 9), and every empty
 /// folder (protocol 10), handed to `emit` batch by batch as the sender scans. Stops (and hangs up) soon
-/// after `stop` is set. Returns how many entries a copy would skip.
+/// after `stop` is set. Returns what a copy would leave out; a sender older
+/// than protocol 11 only says how many entries that is.
 pub fn list_files(
     addr: SocketAddr,
     cfg: &BrowseConfig,
@@ -151,7 +153,7 @@ pub fn list_files(
     path: Option<&str>,
     stop: &std::sync::atomic::AtomicBool,
     mut emit: impl FnMut(Vec<proto::WireEntry>, Vec<String>),
-) -> Result<u64> {
+) -> Result<Issues> {
     let (mut conn, mut fr, version, _) = open(addr, cfg)?;
     if version < proto::LIST_FILES_VERSION {
         return Err(Error::Network(format!(
@@ -169,10 +171,11 @@ pub fn list_files(
         },
     )
     .map_err(net)?;
+    let mut issues = Issues::default();
     loop {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             // Hanging up ends the sender's scan.
-            return Ok(0);
+            return Ok(Issues::default());
         }
         match recv(&mut fr, &mut conn)? {
             Msg::FileList {
@@ -183,10 +186,20 @@ pub fn list_files(
                 emit(entries, Vec::new());
                 if last {
                     let _ = write_msg(&mut conn, &Msg::Bye);
-                    return Ok(skipped);
+                    if version < proto::ISSUES_VERSION {
+                        issues.left_out_total = skipped;
+                    }
+                    return Ok(issues);
                 }
             }
             Msg::EmptyDirs { paths } => emit(Vec::new(), paths),
+            Msg::Issues {
+                named,
+                left_out,
+                warnings,
+            } => {
+                issues = Issues::told(named, left_out, warnings, |_| true);
+            }
             Msg::Error { msg, .. } => return Err(Error::Network(msg)),
             other => return Err(unexpected(&other)),
         }
