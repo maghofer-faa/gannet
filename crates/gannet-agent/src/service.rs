@@ -910,6 +910,11 @@ impl Job {
     fn status(&self) -> JobStatus {
         let p = &self.progress;
         let get = |c: &AtomicU64| c.load(Ordering::Relaxed);
+        // Taken one after the other: a lock taken inside the struct below
+        // is held until all of it is made, and `report` takes them too.
+        let report_path = lock(&self.report_path).clone().unwrap_or_default();
+        let log = lock(&self.log).iter().cloned().map(Into::into).collect();
+        let checksum_list = lock(&self.list).clone().map(Into::into);
         let mut s = JobStatus {
             id: self.id,
             state: JobState::Running as i32,
@@ -930,16 +935,16 @@ impl Job {
                 0 => self.elapsed_ms(),
                 ended => ended,
             },
-            report_path: lock(&self.report_path).clone().unwrap_or_default(),
+            report_path,
             started_unix: report::unix_secs(self.started_at),
             request: self.check.is_none().then(|| self.request.clone()),
-            log: lock(&self.log).iter().cloned().map(Into::into).collect(),
+            log,
             current_files: match self.check.as_ref().map(Checking::live) {
                 None => p.current_files(),
                 Some(check) => check.map(|c| c.current_files()).unwrap_or_default(),
             },
             check: self.check.as_ref().map(|c| c.note().into()),
-            checksum_list: lock(&self.list).clone().map(Into::into),
+            checksum_list,
             ..Default::default()
         };
         match lock(&self.outcome).clone() {
@@ -1017,6 +1022,9 @@ impl Job {
                 })
                 .collect()
         };
+        // Before the struct, for the same reason as in `status`.
+        let checksum_list = lock(&self.list).clone();
+        let log = lock(&self.log).clone();
         let mut r = JobReport {
             version: report::REPORT_VERSION,
             job: self.id,
@@ -1074,9 +1082,9 @@ impl Job {
             .collect(),
             moved: None,
             not_moved: Vec::new(),
-            checksum_list: lock(&self.list).clone(),
+            checksum_list,
             conflict_files: Vec::new(),
-            log: lock(&self.log).clone(),
+            log,
             check: self.check.as_ref().map(Checking::note),
         };
         if let Some(m) = &*lock(&self.moved) {
@@ -4443,6 +4451,38 @@ mod tests {
         assert_ne!(a, journal_key("h:1", "scans", "reel2", "/d"));
         assert_ne!(a, journal_key("h:1", "scans", "", "/d"));
         assert_eq!(a.len(), 32);
+    }
+
+    /// A job is looked at while its report is made at its end, and neither
+    /// waits for the other for good.
+    #[test]
+    fn a_job_is_looked_at_while_its_report_is_made() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = AgentService::new(tmp.path().join("state"));
+        let request = SubmitJobRequest {
+            dest: tmp.path().join("dst").display().to_string(),
+            ..Default::default()
+        };
+        let source = Source::One(tmp.path().join("a.mov"));
+        let (job, _) = service
+            .new_job(request, Some(source), &Filter::default())
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let looks: [fn(&Job); 2] = [
+            |j| drop(j.status()),
+            |j| drop(j.report(&Outcome::Cancelled, 1)),
+        ];
+        for look in looks {
+            let (job, tx) = (Arc::clone(&job), tx.clone());
+            std::thread::spawn(move || {
+                (0..20_000).for_each(|_| look(&job));
+                let _ = tx.send(());
+            });
+        }
+        for _ in looks {
+            rx.recv_timeout(Duration::from_secs(30))
+                .expect("they wait for each other");
+        }
     }
 
     /// While it copies, a job lists the files being copied, then the ones
