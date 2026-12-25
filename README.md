@@ -6,6 +6,7 @@
 <h1>gannet</h1>
 
 [![Latest release](https://img.shields.io/github/v/release/maghofer/gannet?style=flat-square)](https://github.com/maghofer/gannet/releases)
+[![Tests](https://img.shields.io/github/actions/workflow/status/maghofer/gannet/ci.yml?branch=main&label=tests&style=flat-square)](https://github.com/maghofer/gannet/actions/workflows/ci.yml)
 [![MIT OR Apache-2.0 Licensed](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-brightgreen.svg?style=flat-square)](#license)
 
 </div>
@@ -34,6 +35,8 @@ backup program.
   PCs you trust are also found over a VPN, at the addresses they had before. If two PCs
   share more than one connection, gannet takes the fastest: cable first, then Wi-Fi, and
   a VPN last.
+- **Encrypts copies between PCs if you want it.** One switch does it, and it is enough
+  to turn it on at one of the two PCs.
 
 Data goes straight from one PC to the other, without a server, a cloud or an account.
 
@@ -102,8 +105,11 @@ cargo build --release -p gannet-gui -p gannet-agent -p gannet-cli
 
 Copies on one PC need no configuration. To send files to another PC, or to let it copy
 from yours, switch on **Visible on the network** in **Devices & Exports**, on both PCs
-for sending. A firewall must then let TCP port 7700 through, and UDP port 5353 for the
-PCs to find each other ([commands for Linux](docs/guide.md#linux)).
+for sending. To encrypt these copies, also turn on **Only copy encrypted** there.
+
+A firewall must let TCP port 7700 through, and UDP port 5353 for the PCs to find each
+other. On Linux, the window tells you if firewalld or ufw may be in the way, and offers to
+open the ports. You can also [do it by hand](docs/guide.md#linux).
 
 **Settings** in the window holds the rest. `gannet info` shows where the settings file is.
 
@@ -202,15 +208,15 @@ you trust, it goes straight to your receive folder, unless you choose to be aske
 **Who is on the other end.** Each PC has its own Ed25519 key. To trust each other, both
 PCs show the same six-digit code and a person confirms it. After that, the keys are
 checked at the start of every connection. This stops a PC that pretends to be another
-one. It does not stop someone who can read or change the traffic on your network, because
-the data itself is neither encrypted nor signed.
+one. Without encryption, it does not stop someone who can read or change the traffic on
+your network.
 
 **Who can read along.** **Only copy encrypted** in Devices & Exports sends everything
 between PCs through TLS 1.3. It is off by default. When one of two PCs has it on, copies
-between them are encrypted, and that PC refuses any other connection, so a PC with an
-older gannet can't connect to it. When the two PCs trust each other, nobody on the way can
-read or change what is copied. It costs processor time, but hardly any speed on common
-networks.
+between them are encrypted, and that PC refuses any other connection. A PC with gannet
+0.8.0 or older therefore can't connect to it. When the two PCs trust each other, nobody on
+the way can read or change what is copied. Encryption costs processor time, but hardly any
+speed on common networks ([details](docs/guide.md#encryption)).
 
 ## Documentation
 
