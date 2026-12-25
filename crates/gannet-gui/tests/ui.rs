@@ -2083,7 +2083,7 @@ async fn the_source_is_picked_by_browsing_the_sender(cx: &mut TestAppContext) {
     at(cx, "Scanner room/scans/r1", "f_0001.dpx");
     press(cx, handle, "backspace");
     at(cx, "Scanner room/scans", "r1");
-    press(cx, handle, "ctrl-a");
+    press_main(cx, handle, "a");
     press(cx, handle, "enter");
     settle(cx);
     let v = values(cx);
@@ -2353,6 +2353,16 @@ const PANEL_KEY: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-\\"
 };
+
+/// Press `key` with Ctrl, or with Cmd on macOS.
+fn press_main(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
+    let main = if cfg!(target_os = "macos") {
+        "cmd"
+    } else {
+        "ctrl"
+    };
+    press(cx, handle, &format!("{main}-{key}"));
+}
 
 /// Press `key` in the window.
 fn press(cx: &mut TestAppContext, handle: AnyWindowHandle, key: &str) {
@@ -2694,7 +2704,8 @@ async fn a_click_keeps_its_job_when_news_is_waiting(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn the_filter_strip_counts_and_filters_the_jobs(cx: &mut TestAppContext) {
     let (handle, view, _agent) = open(cx, "filters", RecentPeers::default()).await;
-    pump(cx, &view, |v| v.has_jobs());
+    // Jobs and offers arrive one after the other.
+    pump(cx, &view, |v| v.row_ids().len() == 5);
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         for label in ["All 5", "Active 3", "Needs you 2", "Finished 0"] {
@@ -3018,7 +3029,7 @@ async fn sources_are_picked_in_the_windows_own_picker(cx: &mut TestAppContext) {
     press(cx, handle, "end");
     press(cx, handle, "shift-up");
     assert_eq!(label_of(cx, handle, "picker-summary"), "13 files selected");
-    press(cx, handle, "ctrl-enter");
+    press_main(cx, handle, "enter");
     settle(cx);
     assert_eq!(sources(cx).len(), 14);
     assert!(!shown(cx, handle, &format!("draft-{draft}-source-3")));
@@ -3065,7 +3076,7 @@ async fn a_target_is_picked_or_made_in_the_same_picker(cx: &mut TestAppContext) 
         "\"{}\"",
         dir.display()
     )));
-    press(cx, handle, "ctrl-v");
+    press_main(cx, handle, "v");
     picker_at(cx, handle, &dir, Some("reel_1"));
     let to = |folder: &str| format!("Copy to {}", dir.join(folder).display());
     click(cx, handle, "picker-row-2");
