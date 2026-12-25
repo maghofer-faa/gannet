@@ -27,8 +27,14 @@ pub fn content_size(window: &Window) -> Size<Pixels> {
 /// only for those that are drawn, so nothing is left free beside them.
 pub fn title_bar_kept(window: &Window, cx: &App) -> Pixels {
     if cfg!(target_os = "macos") {
-        // The system draws them, over the start edge.
-        return px(98.);
+        // The system draws them, over the start edge: the library keeps 80
+        // there, and 0.75 rem more in full screen.
+        let full_screen = if window.is_fullscreen() {
+            window.rem_size() * 0.75
+        } else {
+            px(0.)
+        };
+        return px(86.) + full_screen;
     }
     // A desktop that draws the title bar itself has its buttons there.
     let drawn_here = !cfg!(target_os = "linux")
