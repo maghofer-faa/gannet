@@ -625,6 +625,9 @@ fn format_info(i: &AgentInfo) -> String {
         });
         out.push_str(&format!("key:       {}\n", i.fingerprint));
     }
+    if i.encrypt {
+        out.push_str("encrypts:  yes, only encrypted copies to and from other PCs\n");
+    }
     if i.exports.is_empty() {
         out.push_str("exports:   none\n");
     } else {
@@ -1840,6 +1843,12 @@ mod tests {
             text.contains("this PC:   Scanner room (Able Cherry, 7f3a)"),
             "{text}"
         );
+        assert!(!text.contains("encrypts:"), "{text}");
+        let text = format_info(&AgentInfo {
+            encrypt: true,
+            ..named
+        });
+        assert!(text.contains("encrypts:  yes"), "{text}");
         let none = format_info(&AgentInfo::default());
         assert!(none.contains("exports:   none"), "{none}");
         assert!(Cli::try_parse_from(["gannet", "report", "3"]).is_ok());

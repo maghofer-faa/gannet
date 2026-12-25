@@ -465,6 +465,7 @@ pub struct RemoteView {
     settings: Option<gannet_api::v1::AgentSettings>,
     saving_receive: bool,
     receive_error: Option<String>,
+    encrypt_error: Option<String>,
     /// This PC's name or an export's name being typed, in `edit_input`.
     editing: Option<Editing>,
     edit_input: Entity<InputState>,
@@ -508,6 +509,7 @@ pub enum Editing {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SaveSlot {
     Receive,
+    Encrypt,
     Name,
     Exports,
 }
@@ -587,6 +589,7 @@ impl RemoteView {
             settings: None,
             saving_receive: false,
             receive_error: None,
+            encrypt_error: None,
             _address: sub,
         }
     }
@@ -610,6 +613,12 @@ impl RemoteView {
         self.settings
             .as_ref()
             .map(|s| (s.receive_folder.clone(), s.ask_receive_folder))
+    }
+
+    /// Whether this PC only copies encrypted; `None` before the settings are
+    /// read, and from an agent that can't encrypt.
+    pub fn encrypts(&self) -> Option<bool> {
+        self.settings.as_ref().and_then(|s| s.encrypt)
     }
 
     /// Save a change to where received transfers go.
@@ -674,6 +683,7 @@ impl RemoteView {
     fn set_note(&mut self, slot: SaveSlot, note: Option<String>) {
         match slot {
             SaveSlot::Receive => self.receive_error = note,
+            SaveSlot::Encrypt => self.encrypt_error = note,
             SaveSlot::Name => self.name_error = note,
             SaveSlot::Exports => self.exports_note = note,
         }
@@ -1598,12 +1608,52 @@ impl RemoteView {
                         })),
                 )
         });
+        let encrypt_row = self.encrypts().map(|on| {
+            let help = "Off: copies are encrypted only if the other PC wants it";
+            h_flex()
+                .id("encrypt-settings")
+                .test_support()
+                .gap_2()
+                .min_w_0()
+                .child(
+                    Checkbox::new("encrypt")
+                        .label("Only copy encrypted")
+                        .tooltip(
+                            "Nobody on the network can read what is copied between this PC \
+                             and others.",
+                        )
+                        .checked(on)
+                        .disabled(self.saving_receive)
+                        .on_click(cx.listener(|this, checked: &bool, window, cx| {
+                            let on = *checked;
+                            this.save_settings(
+                                SaveSlot::Encrypt,
+                                move |s| s.encrypt = Some(on),
+                                window,
+                                cx,
+                            );
+                        })),
+                )
+                .when(!on, |this| {
+                    this.child(
+                        div()
+                            .id("encrypt-help")
+                            .test_support()
+                            .aria_label(help)
+                            .min_w_0()
+                            .text_xs()
+                            .text_color(dim)
+                            .child(help),
+                    )
+                })
+        });
         let body = v_flex()
             .px_2()
             .py_1()
             .child(setting("Name", name_row, cx))
             .child(setting("Network", network_row, cx))
             .children(firewall_row.map(|row| setting("Firewall", row, cx)))
+            .children(encrypt_row.map(|row| setting("Encryption", row, cx)))
             .children(receive_row.map(|row| setting("Received files", row, cx)))
             .when_some(self.name_error.clone(), |this, e| {
                 this.child(field_error("this-pc-name-error", e, cx))
@@ -1615,12 +1665,11 @@ impl RemoteView {
                     cx,
                 ))
             })
+            .when_some(self.encrypt_error.clone(), |this, e| {
+                this.child(field_error("encrypt-error", e, cx))
+            })
             .when_some(self.receive_error.clone(), |this, e| {
-                this.child(field_error(
-                    "receive-error",
-                    format!("Couldn't change this: {e}."),
-                    cx,
-                ))
+                this.child(field_error("receive-error", e, cx))
             });
         section(
             "this-pc",

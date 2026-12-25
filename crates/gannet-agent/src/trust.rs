@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime};
@@ -107,6 +108,8 @@ pub struct Trust {
     devices: Mutex<Vec<TrustedDevice>>,
     /// This PC's name, as the settings have it now.
     name: Mutex<String>,
+    /// Only use encrypted connections.
+    encrypt: AtomicBool,
     incoming: Mutex<BTreeMap<Fingerprint, Incoming>>,
     outgoing: Mutex<BTreeMap<u64, Outgoing>>,
     next_out: std::sync::atomic::AtomicU64,
@@ -167,6 +170,7 @@ impl Trust {
             key,
             devices: Mutex::new(devices),
             name: Mutex::new(String::new()),
+            encrypt: AtomicBool::new(false),
             incoming: Mutex::new(BTreeMap::new()),
             outgoing: Mutex::new(BTreeMap::new()),
             next_out: std::sync::atomic::AtomicU64::new(1),
@@ -184,6 +188,11 @@ impl Trust {
     /// This PC's name, sent to devices it pairs with.
     pub fn set_name(&self, name: &str) {
         *lock(&self.name) = name.to_owned();
+    }
+
+    /// Only use encrypted connections from now on, or any.
+    pub fn set_encrypt(&self, on: bool) {
+        self.encrypt.store(on, Ordering::Relaxed);
     }
 
     #[doc(hidden)]
@@ -415,6 +424,7 @@ impl Trust {
         let cfg = BrowseConfig {
             key: Some(Arc::clone(&key)),
             expect: expect.map_or(Expect::Anyone, Expect::Device),
+            encrypt: self.encrypt.load(Ordering::Relaxed),
             ..Default::default()
         };
         if expect.is_none_or(|fp| fp != *key.fingerprint()) {

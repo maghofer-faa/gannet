@@ -5,7 +5,7 @@
 use std::sync::atomic::AtomicBool;
 
 use gannet_core::Error;
-use gannet_core::receiver::{OnEnded, Target, TargetOptions, receive_all};
+use gannet_core::receiver::{OnConnected, OnEnded, Target, TargetOptions, receive_all};
 
 use super::*;
 
@@ -178,6 +178,21 @@ impl Copying {
             metadata,
             read_back: request.verify_read_back,
             key: self.key.clone(),
+            // A local copy reads from this very agent.
+            encrypt: jobs[0].served.is_none() && lock(&self.inner.settings).encrypt,
+            on_connected: jobs[0].served.is_none().then(|| {
+                let jobs = open
+                    .iter()
+                    .map(|(_, j, _)| Arc::clone(j))
+                    .collect::<Vec<_>>();
+                OnConnected(Arc::new(move |encrypted| {
+                    if encrypted {
+                        for job in &jobs {
+                            job.note("info", "The connection is encrypted");
+                        }
+                    }
+                }))
+            }),
             // A share as destination: small files write one block at a
             // time, so start with more files in flight (measured over
             // 2.5GbE: 192 MB/s with 2 streams, 267 with 8).

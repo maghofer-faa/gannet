@@ -438,10 +438,38 @@ after either PC restarts.
 
 Since protocol 7, a connection between agents starts with both keys:
 each side signs fresh nonces from both, so a sender knows which PC asks and
-a receiver that picked a device knows it reached that one. Only the start
-is signed; the data that follows stays unencrypted, so copies keep their
-speed. Agents at protocol 6 or older still copy from each other as before,
-without names or trust.
+a receiver that picked a device knows it reached that one. Unless the
+connection is encrypted, only the start is signed. Agents at protocol 6 or
+older still copy from each other as before, without names or trust.
+
+### Encryption
+
+**Only copy encrypted** in Devices & Exports (`encrypt = true` in
+settings.toml, from the agent's next start) makes this PC use only
+encrypted connections to other PCs: for copies, browsing, offers and
+requests to pair. It is off by default. In the window it applies at once;
+copies already running carry on as they are.
+
+- One PC is enough: a connection is encrypted if either has it on. The
+  job's log then says "The connection is encrypted".
+- A PC that has it on never copies unencrypted instead. A PC whose gannet
+  speaks protocol 13 or older (0.8.0 and before) can't connect to it, nor
+  the other way round; the error says which one to update.
+- `gannet info` shows when it is on.
+- A copy on one PC is not encrypted, as it crosses no network.
+
+Connections use TLS 1.3 with a new key for each. The signatures at the
+start of a connection then also cover that very connection, so between two
+PCs that trust each other nobody on the way can read, change or take over a
+copy. With a PC that is not trusted, or an address you typed, encryption still
+keeps out who only listens, but not someone who puts their own PC in between.
+What can still be seen is which PCs copy, when, and how much, as well as the names
+that PCs announce on the network.
+
+Encryption takes about half as much processor time again per GB, on both PCs
+together. In a test on a simulated 10 Gbit/s network, a copy ran at about
+1,145 MB/s instead of 1,160. `cargo run --release -p gannet-bench -- pull` compares
+the two on your own PCs.
 
 `gannet info` shows the agent's version, machine, name, settings file and exports;
 `gannet report <id>` prints a finished job's report.

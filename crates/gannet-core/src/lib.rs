@@ -20,6 +20,7 @@ pub mod manifest;
 pub mod proto;
 pub mod receiver;
 pub mod scan;
+pub mod secure;
 pub mod sender;
 pub mod sources;
 pub mod text;

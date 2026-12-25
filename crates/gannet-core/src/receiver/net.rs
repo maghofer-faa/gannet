@@ -18,6 +18,7 @@
 //! fetched again; unchanged `Committed` rows are skipped.
 
 use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -37,6 +38,7 @@ use crate::receiver::keep::{Ending, FileWork, Keeper, Kept, Part, Parts, Plan, R
 use crate::receiver::sink::PartialSink;
 use crate::receiver::tune::{Action, Tuner};
 use crate::receiver::write::{Block, Checkpoints, Lane, Pool, Shared, WriteCmd, write_loop};
+use crate::secure::Wire;
 use crate::{Error, Result};
 
 /// Live counters of a running job, readable from any thread, plus a cancel
@@ -107,6 +109,17 @@ impl std::fmt::Debug for OnFinished {
 /// job, while the others may go on.
 #[derive(Clone)]
 pub struct OnEnded(pub Arc<TellEnd>);
+
+/// Called when the first connection to the sender is up: whether it is
+/// encrypted.
+#[derive(Clone)]
+pub struct OnConnected(pub Arc<dyn Fn(bool) + Send + Sync>);
+
+impl std::fmt::Debug for OnConnected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OnConnected")
+    }
+}
 
 type TellEnd = dyn Fn(&Result<ReceiveReport>) + Send + Sync;
 
@@ -305,6 +318,11 @@ pub struct ReceiveConfig {
     /// Which sender to accept: a device picked by its fingerprint is
     /// checked on every stream.
     pub expect: crate::auth::Expect,
+    /// Encrypt every connection, or don't copy at all. Without it they are
+    /// encrypted if the sender wants that.
+    pub encrypt: bool,
+    /// Told once, when the first connection is up, whether it is encrypted.
+    pub on_connected: Option<OnConnected>,
     /// Told of each file once it is in place.
     pub on_finished: Option<OnFinished>,
 }
@@ -364,6 +382,8 @@ impl Default for ReceiveConfig {
             read_back: false,
             key: None,
             expect: crate::auth::Expect::Anyone,
+            encrypt: false,
+            on_connected: None,
             on_finished: None,
         }
     }
@@ -612,6 +632,9 @@ pub fn receive_all<J: Journal + Send, F: DestFs + Send, P: PartialSink>(
     cfg: &ReceiveConfig,
 ) -> Result<Vec<Result<ReceiveReport>>> {
     let mut first = Conn::connect(remote.addr, cfg)?;
+    if let Some(told) = &cfg.on_connected {
+        told.0(first.stream.is_encrypted());
+    }
     first.send(&Msg::OpenJob {
         root: remote.root.clone(),
         sub_path: remote.sub_path.clone(),
@@ -653,7 +676,9 @@ pub fn receive_all<J: Journal + Send, F: DestFs + Send, P: PartialSink>(
         open: Mutex::default(),
         targets: shared,
     };
-    sockets.register(&first.stream);
+    if let Some(Socket(first)) = first.stream.socket() {
+        sockets.register(first);
+    }
     let dial = Dial {
         addr: remote.addr,
         job,
@@ -1381,9 +1406,28 @@ impl Drop for SetOnDrop<'_> {
     }
 }
 
+/// The connection's socket, shared with [`Sockets`].
+pub(super) struct Socket(Arc<TcpStream>);
+
+impl Read for Socket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        (&*self.0).read(buf)
+    }
+}
+
+impl Write for Socket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (&*self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&*self.0).flush()
+    }
+}
+
 /// One protocol stream to the sender.
 pub(super) struct Conn {
-    stream: Arc<TcpStream>,
+    stream: Wire<Socket>,
     fr: FrameReader,
     idle: Duration,
     /// File data has arrived on this connection (so large packets pass).
@@ -1424,7 +1468,7 @@ impl Conn {
     /// Exchange `Hello` on a fresh connection.
     fn handshake(stream: Arc<TcpStream>, cfg: &ReceiveConfig) -> Result<Self> {
         let mut c = Self {
-            stream,
+            stream: Wire::new(Socket(stream)),
             fr: FrameReader::new(),
             idle: cfg.idle_timeout,
             got_data: false,
@@ -1442,12 +1486,16 @@ impl Conn {
             Msg::Error { msg, .. } => return Err(Error::Network(format!("sender refused: {msg}"))),
             other => return Err(Error::Network(format!("expected Hello, got {other:?}"))),
         }
+        crate::secure::agree_as_receiver(&mut c.stream, &mut c.fr, c.version, cfg.encrypt)
+            .map_err(net)?;
         if crate::auth::authenticates(c.version) {
+            let binding = c.stream.binding()?;
             crate::auth::prove_as_receiver(
-                &mut &*c.stream,
+                &mut c.stream,
                 &mut c.fr,
                 cfg.key.as_deref(),
                 cfg.expect,
+                binding.as_ref(),
             )
             .map_err(net)?;
         } else if cfg.expect != crate::auth::Expect::Anyone {
@@ -1461,7 +1509,7 @@ impl Conn {
     }
 
     fn send(&mut self, m: &Msg) -> Result<()> {
-        write_msg(&mut &*self.stream, m).map_err(net)
+        write_msg(&mut self.stream, m).map_err(net)
     }
 
     /// The sender's hash of file `file` (sender numbering), or `None` if
@@ -1486,7 +1534,7 @@ impl Conn {
         let (idle, got_data) = (self.idle, self.got_data);
         match self
             .fr
-            .read(&mut &*self.stream)
+            .read(&mut self.stream)
             .map_err(|e| read_error(&e, idle, got_data))?
         {
             Frame::Control(m) => Ok(m),
@@ -1804,7 +1852,7 @@ impl NetLoop<'_> {
             while self.feed.held.load(Ordering::Relaxed) > MOST_HELD && self.any_live() {
                 std::thread::sleep(Duration::from_millis(1));
             }
-            match self.conn.fr.read(&mut &*self.conn.stream) {
+            match self.conn.fr.read(&mut self.conn.stream) {
                 Ok(Frame::Data(h, d)) => {
                     if h.req != front_req || h.file != remote || h.offset != got {
                         let why = format!(

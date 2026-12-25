@@ -10,6 +10,7 @@ use crate::auth::{self, Expect, Fingerprint, LocalKey};
 use crate::error::{Error, Result};
 use crate::issues::Issues;
 use crate::proto::{self, BROWSE_VERSION, Frame, FrameReader, Msg, WireDirEntry, write_msg};
+use crate::secure::{self, Wire};
 
 /// What a folder of an export holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +33,9 @@ pub struct BrowseConfig {
     pub key: Option<Arc<LocalKey>>,
     /// Which sender to accept.
     pub expect: Expect,
+    /// Encrypt the connection, or don't ask at all (but for
+    /// [`who_answers`]).
+    pub encrypt: bool,
 }
 
 impl Default for BrowseConfig {
@@ -41,6 +45,7 @@ impl Default for BrowseConfig {
             answer_timeout: Duration::from_secs(20),
             key: None,
             expect: Expect::Anyone,
+            encrypt: false,
         }
     }
 }
@@ -84,8 +89,11 @@ pub fn request_pairing(
         ));
     };
     on_connected(&peer);
-    conn.set_read_timeout(Some(wait.max(Duration::from_millis(1))))
-        .map_err(|e| Error::Network(e.to_string()))?;
+    if let Some(socket) = conn.socket() {
+        socket
+            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+            .map_err(|e| Error::Network(e.to_string()))?;
+    }
     write_msg(
         &mut conn,
         &Msg::Pair {
@@ -265,9 +273,11 @@ pub fn identify(addr: SocketAddr, cfg: &BrowseConfig) -> Result<Option<Fingerpri
     Ok(who_answers(addr, cfg)?.map(|(peer, _)| peer))
 }
 
-/// [`identify`], and the newest protocol both PCs speak.
+/// [`identify`], and the newest protocol both PCs speak. Also asks a PC
+/// that is too old to encrypt when this one insists on that: only keys and
+/// versions are told, and what is asked of it next says why it is refused.
 pub fn who_answers(addr: SocketAddr, cfg: &BrowseConfig) -> Result<Option<(Fingerprint, u32)>> {
-    let (mut conn, _, version, peer) = open(addr, cfg)?;
+    let (mut conn, _, version, peer) = open_for(addr, cfg, true)?;
     let _ = write_msg(&mut conn, &Msg::Bye);
     Ok(peer.map(|peer| (peer, version)))
 }
@@ -323,15 +333,20 @@ fn ask(addr: SocketAddr, cfg: &BrowseConfig, request: &Msg) -> Result<Msg> {
 
 /// Connect, say hello and, on protocol 7, prove keys. Returns the
 /// connection, the version and the sender's fingerprint.
-fn open(
-    addr: SocketAddr,
-    cfg: &BrowseConfig,
-) -> Result<(TcpStream, FrameReader, u32, Option<Fingerprint>)> {
+fn open(addr: SocketAddr, cfg: &BrowseConfig) -> Result<Opened> {
+    open_for(addr, cfg, false)
+}
+
+type Opened = (Wire<TcpStream>, FrameReader, u32, Option<Fingerprint>);
+
+/// [`open`], maybe `only_to_identify` the other PC.
+fn open_for(addr: SocketAddr, cfg: &BrowseConfig, only_to_identify: bool) -> Result<Opened> {
     let io = |e: std::io::Error| Error::Network(e.to_string());
-    let mut conn = TcpStream::connect_timeout(&addr, cfg.connect_timeout).map_err(io)?;
+    let conn = TcpStream::connect_timeout(&addr, cfg.connect_timeout).map_err(io)?;
     let _ = conn.set_nodelay(true);
     conn.set_read_timeout(Some(cfg.answer_timeout))
         .map_err(io)?;
+    let mut conn = Wire::new(conn);
     let mut fr = FrameReader::new();
     write_msg(&mut conn, &proto::hello("gannet browse")).map_err(net)?;
     let version = match recv(&mut fr, &mut conn)? {
@@ -343,8 +358,13 @@ fn open(
         Msg::Error { msg, .. } => return Err(Error::Network(format!("sender refused: {msg}"))),
         other => return Err(unexpected(&other)),
     };
+    let encrypt = cfg.encrypt && !(only_to_identify && version < proto::ENCRYPTION_VERSION);
+    secure::agree_as_receiver(&mut conn, &mut fr, version, encrypt).map_err(net)?;
     let peer = if auth::authenticates(version) {
-        auth::prove_as_receiver(&mut conn, &mut fr, cfg.key.as_deref(), cfg.expect).map_err(net)?
+        let binding = conn.binding().map_err(io)?;
+        let me = cfg.key.as_deref();
+        auth::prove_as_receiver(&mut conn, &mut fr, me, cfg.expect, binding.as_ref())
+            .map_err(net)?
     } else if cfg.expect != Expect::Anyone {
         return Err(Error::Network(format!(
             "the sender speaks protocol {version}, too old to prove which device it is"
@@ -355,7 +375,7 @@ fn open(
     Ok((conn, fr, version, peer))
 }
 
-fn recv(fr: &mut FrameReader, conn: &mut TcpStream) -> Result<Msg> {
+fn recv(fr: &mut FrameReader, conn: &mut Wire<TcpStream>) -> Result<Msg> {
     match fr.read(conn).map_err(net)? {
         Frame::Control(m) => Ok(m),
         Frame::Data(..) => Err(Error::Network("unexpected data from the sender".into())),
