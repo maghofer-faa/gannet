@@ -1,193 +1,234 @@
-![gannet](docs/images/banner.png)
+<div align="left">
+    <picture>
+        <img alt="gannet: the name beside a drawing of a gannet's face" src="docs/images/banner.png">
+    </picture>
 
-# gannet
+<h1>gannet</h1>
 
-gannet copies files, on one PC or directly between PCs on your network, and
-checks every file it copies. It is made for large amounts of data: terabytes of
-footage, long image sequences, very large single files.
+[![Latest release](https://img.shields.io/github/v/release/maghofer/gannet?style=flat-square)](https://github.com/maghofer/gannet/releases)
+[![MIT OR Apache-2.0 Licensed](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-brightgreen.svg?style=flat-square)](#license)
 
-- **Verified.** Each file is hashed at the source and again on arrival. It gets
-  its real name only when both match.
-- **Resumable.** After a lost connection, a crash or a restart, gannet
-  carries on where it stopped.
-- **Direct.** Data goes from one PC to the other over TCP. There is no server,
-  no cloud and no account.
-- **A window and a command line.** Both show and control the same copies, which
-  run in a background agent.
+</div>
+
+gannet copies files and folders on one PC, or directly between PCs on your network,
+and checks every file it copies. It is made for large amounts of data: terabytes of
+footage, long image sequences, very large single files. It is not a sync tool or a
+backup program, and it does not encrypt what it sends.
 
 ![The gannet window with a running copy and two finished ones](docs/images/window.png)
 
-## What it isn't
+## What it does
 
-- **Not a sync tool.** It copies in one direction, when you ask. It does not
-  watch folders or delete files that are gone at the source.
-- **Not a backup program.** It keeps no versions and no history of your files.
-- **Not encrypted.** PCs prove who they are, but the data itself crosses the
-  network in the clear. Use it on a network you trust, or inside a VPN.
-- **Not an exact clone of a disk.** File contents and modification times are
-  always copied, creation times and basic attributes if you ask. Access control
-  lists, symbolic links and the times of folders are not.
-- **Not finished.** This is an early version. Windows and Linux are tested; the
-  macOS build is not.
+- **Verifies every file.** Each file is hashed at the source and again on arrival. It
+  gets its real name only when both hashes match.
+- **Continues after an interruption.** After a lost connection, a crash or a restart,
+  gannet carries on where it stopped, also in the middle of a file.
+- **Copies to several targets at once.** The source is read only once, and every target
+  is verified by itself. If one is full or unplugged, the others go on.
+- **Saves and checks checksum lists.** gannet writes the checksums of a copy to a text
+  file that `xxh128sum` can read. **Check files…** (`gannet check`) compares files with
+  such a list, and also takes lists from `md5sum`, `sha1sum` and `sha256sum`.
+- **Says what is missing.** gannet names the files a copy has to leave out, with the
+  reason, and warns about missing frames in image sequences.
+- **Finds your other PCs.** PCs that are visible on the same network find each other, and
+  PCs you trust are also found over a VPN, at the addresses they had before. If two PCs
+  share more than one connection, gannet takes the fastest: cable first, then Wi-Fi, and
+  a VPN last.
 
-## Install
+Data goes straight from one PC to the other, without a server, a cloud or an account.
 
-Get it from the [releases page](https://github.com/maghofer/gannet/releases):
+The window and the command line control the same copies. These run in the background
+agent, so they go on when you close the window. The PC does not go to sleep by itself
+while files are copied. While the window is open, a notice tells you when a copy has
+ended, including copies from or to another PC.
 
-| System | Download |
-| --- | --- |
-| Windows (x64) | `…-setup.exe`, or the `.zip` to run it without installing |
-| Linux (x64) | `.AppImage`, or the `.tar.gz` |
-| macOS (Apple silicon) | `.dmg` or `.tar.gz`, when the release has them |
+## What it does not do
 
-The builds are not signed for Windows and macOS, so these may warn the first time
-you open them. `SHA256SUMS.txt` on each release lists the checksums, and
-`SHA256SUMS.txt.minisig` is its signature by gannet's own key, which **Update** checks
-([how to check it yourself](docs/guide.md)).
+- **It does not sync.** gannet copies in one direction, when you ask. It does not watch
+  folders or delete files that are gone at the source.
+- **It does not replace a backup program.** It keeps no versions and no history of your
+  files.
+- **It does not encrypt.** PCs prove who they are, but the data crosses the network in
+  the clear. Use gannet on a network you trust, or inside a VPN.
+- **It does not clone disks.** File contents and modification times are always copied,
+  creation times and basic attributes if you ask. Access control lists, symbolic links
+  and the times of folders are not.
 
-When it opens, and once a day after that, the window asks GitHub which release is
-the newest, and says so if it is newer than yours. It sends nothing about you or
-your files, stays quiet when the PC is offline, and can be switched off in
-**Settings**. **Update** then installs it, if gannet came with the Windows installer (for one account) or as an
-AppImage. It never interrupts a copy. Any other gannet shows a link to the
-download.
+gannet is an early version.
 
-## Use
+## Requirements
 
-**In the window:** make a new transfer, choose a source and a target, and start
-it. Each can be a folder on this PC or on another PC that runs gannet. To send
-something to another PC, switch on **Visible on the network** on both, then
-drop the files onto that PC.
+- **Windows** on x64.
+- **Linux** on x64. The builds are made on Ubuntu 22.04. The window needs Wayland or X11,
+  and a Vulkan driver.
+- **macOS** 12 or newer on Apple silicon. Nobody has tried this build on a Mac yet.
 
-On Windows, a right-click on files or folders also has **Copy with gannet…**, which
-starts a new transfer with them. In Explorer on Windows 11 it is under **Show more
-options**.
+For a copy between two PCs, gannet has to run on both.
 
-**On the command line:**
+## Installation
+
+Download gannet from the [releases page](https://github.com/maghofer/gannet/releases).
+
+**Windows:** run `gannet-…-windows-x86_64-setup.exe`. Unless you untick them, it also
+adds the `gannet` command to PATH, starts gannet's background agent when you log in, and
+puts **Copy with gannet…** in the right-click menu of files and folders. To run gannet
+without installing it, unpack the `.zip` and open `gannet-gui.exe`.
+
+**Linux:** make the AppImage executable and open it:
 
 ```sh
-# Copy a folder on this PC, and read the copy back from disk to check it
-gannet copy D:\scans\reel1 --dest E:\archive --verify
-
-# Copy it to two drives at once, and read it only once
-gannet copy D:\scans\reel1 --dest E:\archive --dest F:\archive
-
-# See the PCs nearby, and send one of them a folder
-gannet nearby
-gannet send D:\scans\reel1 --to "Scanner room"
-
-# Fetch a folder that another PC shares
-gannet copy --from scanner:7700 --src scans/reel1 --dest E:\incoming\reel1
+chmod +x gannet-*-linux-x86_64.AppImage
+./gannet-*-linux-x86_64.AppImage
 ```
 
-After a copy, **Save checksums…** (right-click on the finished transfer, or
-`gannet checksums JOB`) writes a text file with the checksum of every copied
-file. It is in the format of `xxh128sum`, so the files can be checked with it
-anywhere, also without gannet. **Save checksums when done** (`--save-checksums`)
-does that by itself at the end of a copy.
+The `.tar.gz` has the same programs as separate files.
 
-**Check files…** (or `gannet check LIST`) reads files again, now or in ten years,
-and compares them with such a list: one that gannet saved, or one made by `xxhsum`,
-`md5sum`, `sha1sum`, `sha256sum` and the like. It names every file that changed, is
-missing or can't be read, and changes none.
+**macOS:** open the `.dmg`, or unpack the `.tar.gz`.
 
-Run the same copy again and gannet skips what is already there. The
-[guide](docs/guide.md) covers filters, conflicts, moving, sharing folders,
-settings and running the agent as a service.
+> [!NOTE]
+> The Windows and macOS builds are not code-signed, so the system may warn you or refuse
+> to open them the first time. You can
+> [check a download yourself](docs/guide.md#settings-and-who-may-use-the-agent) with the
+> signed list of checksums on each release.
 
-## How a file is verified
-
-1. **The source is hashed as it is read.** The sender computes an
-   [XXH3-128](https://github.com/Cyan4973/xxHash) hash over the whole file. It
-   checks size and modification time before and after reading. A file that
-   changes during the copy is fetched once more as it is now; if it changes
-   again, it is reported and not saved.
-2. **The data goes into a temporary file**, `name.partial`. The receiver
-   computes its own hash of the bytes that arrive.
-3. **Size and hash are compared.** If either differs, the temporary file is
-   deleted and the file is reported as failed.
-4. **With read back on** (`--verify`, or **Read back** in the window), the
-   finished file is read from the target again and hashed a third time. This
-   bypasses this PC's file cache where the platform allows it.
-5. **The file gets its real name** only after its data has been flushed to the
-   target. On a network share the flush comes before the read back, on a local
-   disk it can come after.
-
-So a file with its real name is complete and matched its source. Anything
-still called `.partial` is not finished.
-
-**When to use read back.** Without it, gannet has checked what arrived, not what
-the disk stored. A faulty disk, cable or controller could still damage data
-after that check. Read back is there to catch this, and costs one extra read of
-every file. Use it for anything you cannot replace. The window switches it on when you
-choose **Move**; on the command line, add `--verify` to `--move`.
-
-**What read back can't see.** A network share may answer from the server's
-memory. Read back then proves that the server returns the right data, not that
-its disks stored it. A local disk's own cache can answer in the same way.
-
-**What the hash is for.** XXH3-128 is fast and very good at finding accidental
-damage. It is not a cryptographic hash and does not protect against someone who
-alters data on purpose.
-
-## How it stays safe
-
-**If something is interrupted.** Every step of every file is written to a
-journal (SQLite) next to the agent's settings. On the next start, gannet compares
-the journal with the disk and hashes files again where the journal alone can't
-settle it. A file that was only partly copied continues from its last
-checkpoint, which gannet makes about every 10 seconds, and the final hash still
-covers the whole file. The tests cut a copy off after every single operation, both
-as a crash and as a power loss, and check that no incomplete file ever has its real
-name.
-
-**While it copies, the PC stays awake.** gannet keeps it from going to sleep by itself,
-on both PCs. The screen may turn off, and a closed laptop lid still sends most PCs to
-sleep ([details](docs/guide.md#sleep)).
-
-**If a file already exists.** By default, a file with the same size and
-modification time is skipped, and one that differs is replaced. You can also
-keep both, never touch existing files, or be asked. `--compare-hash` compares
-contents instead of size and time.
-
-**If you move instead of copy.** An original is deleted only when nothing in the
-copy failed, its own copy was verified and is still there, and the original has
-not changed since. Everything else stays where it is.
-
-**Who can reach your files.** A PC is not visible until you switch that on. Other
-PCs can read only the folders you share and the files you send them, and links
-inside a shared folder are not followed. A folder you share in the window is
-for trusted PCs unless you open it to everyone. One shared with `--export`, or
-added to the settings file without an audience, is open to everyone on the
-network.
-
-**Who can send you files.** What another PC sends waits until you accept it. From
-a PC you trust, it goes straight to your receive folder, unless you choose to be
-asked.
-
-**Who is on the other end.** Each PC has its own Ed25519 key. To trust each other,
-both PCs show the same six-digit code and a person confirms it. After that, the
-keys are checked at the start of every connection. This stops a PC that
-pretends to be another one. It does not stop someone who can read or change
-traffic on your network, because the data itself is neither encrypted nor
-signed.
-
-**What gets left out.** Links, unreadable files and names that Windows does not
-allow are skipped, on Linux too. gannet names them with the reason: in a new
-transfer before you start it, and afterwards in its log and report. Look at that
-list before you delete a source. Image sequences with missing frames are named in
-the same places.
-
-## Build it yourself
-
-gannet is written in Rust. With the pinned toolchain from `rust-toolchain.toml`:
+**From source**, with the Rust toolchain that `rust-toolchain.toml` names and, on Linux,
+[these packages](docs/development.md#build-and-test):
 
 ```sh
 cargo build --release -p gannet-gui -p gannet-agent -p gannet-cli
 ```
 
-[docs/development.md](docs/development.md) lists the Linux packages you need,
-the crates and the release steps.
+## Configuration
+
+Copies on one PC need no configuration. To send files to another PC, or to let it copy
+from yours, switch on **Visible on the network** in **Devices & Exports**, on both PCs
+for sending. A firewall must then let TCP port 7700 through, and UDP port 5353 for the
+PCs to find each other ([commands for Linux](docs/guide.md#linux)).
+
+**Settings** in the window holds the rest. `gannet info` shows where the settings file is.
+
+## Quick start
+
+**In the window:** click **New transfer**, add files or folders under **From** and a
+folder under **To**, and click **Start**. The transfer says **Verified** once every file
+is in place.
+
+**On the command line**, this copies a folder and reads the copy back from the disk to
+check it:
+
+```powershell
+gannet copy D:\scans\reel1 --dest E:\archive --verify
+```
+
+> [!WARNING]
+> A file that is already at the target is skipped if its size and modification time are
+> the same, and replaced if they differ. `--on-conflict skip` never touches existing
+> files, `rename` keeps both, and `ask` leaves the decision to you. In the window, this
+> is **If files exist**.
+
+Copy to two drives at once:
+
+```powershell
+gannet copy D:\scans\reel1 --dest E:\archive --dest F:\archive
+```
+
+See the PCs nearby and send one of them a folder, or fetch a folder that another PC
+shares:
+
+```powershell
+gannet nearby
+gannet send D:\scans\reel1 --to "Scanner room"
+gannet copy --from scanner:7700 --src scans/reel1 --dest E:\incoming\reel1
+```
+
+The command line needs the agent, which the window starts if none is running. With the
+AppImage, put its file name in front: `./gannet-….AppImage gannet nearby`.
+`gannet --help` lists all commands.
+
+## How a file is verified
+
+1. **The sender hashes the file as it reads it**, with
+   [XXH3-128](https://github.com/Cyan4973/xxHash), and checks its size and modification
+   time before and after. A file that changes meanwhile is fetched once more. If it
+   changes again, it is reported and not saved.
+2. **The receiver writes to a temporary file**, `name.partial`, and computes its own hash
+   of the bytes that arrive.
+3. **Size and hash are compared.** If either differs, the temporary file is deleted and
+   the file is reported as failed.
+4. **With read back on** (`--verify`, or **Read back** in the window), the file is read
+   from the target again and hashed a third time. This bypasses the PC's file cache where
+   the platform allows it.
+5. **The file gets its real name** once its data has been flushed to the target.
+
+So a file with its real name is complete and matched its source. Anything still called
+`.partial` is not finished.
+
+**Use read back for anything you cannot replace.** Without it, gannet has checked what
+arrived, but not what the disk stored. Read back can catch damage from a faulty disk,
+cable or controller, and costs one extra read of every file. It has a limit: a network
+share or a disk may answer from its own memory, and gannet cannot see that.
+
+**The hash finds accidental damage.** XXH3-128 is not a cryptographic hash and does not
+protect against someone who alters data on purpose.
+
+## How it stays safe
+
+**Interruptions.** gannet writes every step of every file to a journal. On the next
+start, it compares the journal with the disk and hashes files again where the journal
+alone cannot settle it. A file that was partly copied continues from its last checkpoint,
+which gannet makes about every 10 seconds, and the final hash still covers the whole
+file. The tests simulate a crash and a power loss after every single operation, and check
+that no incomplete file ever has its real name.
+
+**Moving.** **Move** (`--move`) works for files on this PC. An original is deleted only
+when nothing in the copy failed, its own copy was verified and is still there, and the
+original has not changed since. With several targets, every target must have its copies
+first, unless you leave out one that failed. The window switches read back on when you
+choose **Move**. On the command line, add `--verify`.
+
+**Files that are left out.** Links, unreadable files and names that Windows does not
+allow are skipped, on Linux too. The window names them before you start, and the log and
+the report do afterwards. Look at that list before you delete a source.
+
+**Who can read your files.** Other PCs cannot see yours until you make it visible. They
+can then read only the folders you share and the files you send them. A folder you share
+in the window is for trusted PCs unless you open it to everyone. A folder shared with
+`--export`, or added to the settings file without an audience, is open to everyone on the
+network.
+
+**Who can send you files.** What another PC sends waits until you accept it. From a PC
+you trust, it goes straight to your receive folder, unless you choose to be asked.
+
+**Who is on the other end.** Each PC has its own Ed25519 key. To trust each other, both
+PCs show the same six-digit code and a person confirms it. After that, the keys are
+checked at the start of every connection. This stops a PC that pretends to be another
+one. It does not stop someone who can read or change the traffic on your network, because
+the data itself is neither encrypted nor signed.
+
+## Documentation
+
+- The [guide](docs/guide.md) covers filters, existing files, sharing, trust, all settings
+  and running the agent as a service.
+- The [development notes](docs/development.md) cover the crates, the build and the
+  release steps.
+- The [releases page](https://github.com/maghofer/gannet/releases) says what changed in
+  each version.
+
+## Testing
+
+```sh
+cargo test --workspace
+```
+
+## Upgrading
+
+The window asks GitHub for the newest release when it opens and once a day after that. It
+sends nothing about you or your files, and you can switch it off in **Settings**.
+
+**Update** installs the new version if gannet came with the Windows installer (for one
+account) or as an AppImage. It accepts only a download whose checksum is in the release's
+list, signed with gannet's own key, and it does not interrupt a copy. Any other gannet
+shows a link to the download instead.
 
 ## License
 
