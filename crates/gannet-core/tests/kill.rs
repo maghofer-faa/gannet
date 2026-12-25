@@ -3,6 +3,11 @@
 //! (SIGKILL / TerminateProcess) at random moments. After every kill the parent
 //! checks that no final-named file is incomplete; at the end it resumes the job
 //! to completion and checks every file.
+//!
+//! On Windows, the one with two targets runs only with GANNET_KILL_TWO_TEST=1
+//! (set in the Windows CI job): Microsoft Defender's engine has hung on its
+//! files, and then programs that wait for Defender, such as PowerShell, hang
+//! until Windows restarts.
 
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -203,6 +208,10 @@ fn kill_at_random_moments_then_resume() {
 
 #[test]
 fn kill_at_random_moments_then_resume_two_targets() {
+    if cfg!(windows) && std::env::var("GANNET_KILL_TWO_TEST").as_deref() != Ok("1") {
+        eprintln!("skipped: set GANNET_KILL_TWO_TEST=1 (can hang Microsoft Defender)");
+        return;
+    }
     kill_then_resume(true);
 }
 

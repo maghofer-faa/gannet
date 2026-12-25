@@ -44,3 +44,6 @@ jobs:
           # The service test installs, starts, stops and removes a real
           # Windows service.
           GANNET_SERVICE_TEST: ${{ matrix.os == 'windows-latest' && '1' || '' }}
+          # This one can hang Microsoft Defender, which only a restart of
+          # Windows ends.
+          GANNET_KILL_TWO_TEST: ${{ matrix.os == 'windows-latest' && '1' || '' }}
