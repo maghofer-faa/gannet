@@ -26,4 +26,18 @@ Sweeps: `scripts/disk-sweep.ps1` (Windows) and `scripts/disk-sweep.sh`
 Columns: `engine, phase, files, size, block, threads, files_in_flight, qd,
 secs, mib_per_s, files_per_s`.
 
-The network benchmark and the robocopy/SMB comparison come in later steps.
+## Copies over the network (`gannet-bench serve`, `pull`)
+
+Copies a folder with gannet's own engine, in turns plain and encrypted. On one PC, or
+two:
+
+```sh
+cargo run --release -p gannet-bench -- serve --dir D:\reel --listen 0.0.0.0:7790
+cargo run --release -p gannet-bench -- pull --from 192.168.1.20:7790 --to E:\bench-copy --streams 1,4
+```
+
+`serve` offers the folder to anyone who can reach the port, until it is stopped. The
+folder given with `--to` must not exist; what is copied there is deleted after each run.
+Columns: `connection, streams, run, mb_per_s, sender_cpu_s_per_gb,
+receiver_cpu_s_per_gb` (processor time on Linux only, the sender's with `--sender-pid`).
+Use more data than the disk's write cache takes, or little enough that it always fits.

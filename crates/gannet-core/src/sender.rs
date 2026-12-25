@@ -48,6 +48,7 @@ use crate::proto::{
     write_data, write_msg,
 };
 use crate::scan::{Found, ScanIssue, join_rel, to_unix_nanos};
+use crate::secure::{self, Wire};
 use crate::sources::Source;
 
 /// Sender settings.
@@ -71,6 +72,8 @@ pub struct SenderConfig {
     /// Who takes offers of drops and hears what becomes of this PC's own
     /// drops; none: offers are refused.
     pub drops: Option<Arc<dyn DropHandler>>,
+    /// Only take encrypted connections; [`Sender::set_encrypt`] changes it.
+    pub encrypt: bool,
     /// Tests: pause after each scanned entry, to simulate a slow share.
     /// Zero (the default) in real use.
     #[doc(hidden)]
@@ -203,6 +206,7 @@ impl Default for SenderConfig {
             key: None,
             pairing: None,
             drops: None,
+            encrypt: false,
             scan_delay: Duration::ZERO,
         }
     }
@@ -382,6 +386,8 @@ pub struct Sender {
     jobs: Mutex<HashMap<u64, Weak<Job>>>,
     /// Every job opened, oldest first, the ended ones kept a while.
     outbound: Mutex<Vec<OutboundEntry>>,
+    /// Only encrypted connections: `cfg.encrypt` at start.
+    encrypt: AtomicBool,
     next_job: AtomicU64,
 }
 
@@ -407,11 +413,18 @@ impl Sender {
             exports: std::sync::RwLock::new(cfg.exports.clone()),
             access: RwLock::new(Access::default()),
             drops: RwLock::new(HashMap::new()),
+            encrypt: AtomicBool::new(cfg.encrypt),
             cfg,
             jobs: Mutex::new(HashMap::new()),
             outbound: Mutex::new(Vec::new()),
             next_job: AtomicU64::new(1),
         })
+    }
+
+    /// Only take encrypted connections from now on, or any. Those that are
+    /// open stay as they are.
+    pub fn set_encrypt(&self, on: bool) {
+        self.encrypt.store(on, Ordering::Relaxed);
     }
 
     /// Replace the exported roots. New jobs see the new set at once; jobs
@@ -548,9 +561,12 @@ impl Sender {
     /// copied back from that address).
     pub fn serve_from<S: Read + Write>(
         &self,
-        mut conn: S,
+        conn: S,
         from: Option<SocketAddr>,
     ) -> Result<(), ProtoError> {
+        let mut conn = Wire::new(conn);
+        // The same for all of this connection.
+        let encrypt = self.encrypt.load(Ordering::Relaxed);
         let mut fr = FrameReader::new();
 
         let version = match next_msg(&mut fr, &mut conn)? {
@@ -559,6 +575,13 @@ impl Sender {
                 max_version,
                 ..
             } => match proto::negotiate(min_version, max_version) {
+                Ok(v) if encrypt && v < proto::ENCRYPTION_VERSION => {
+                    let e = secure::agree_as_sender(&mut conn, &mut fr, v, encrypt);
+                    if let Err(e) = &e {
+                        send_error(&mut conn, None, ErrorCode::Protocol, e.to_string())?;
+                    }
+                    return e;
+                }
                 Ok(v) => {
                     write_msg(&mut conn, &proto::hello(self.cfg.agent.clone()))?;
                     v
@@ -571,11 +594,16 @@ impl Sender {
             other => return protocol_error(&mut conn, "expected Hello", &other),
         };
 
+        // Protocol 14: encrypted from here on, if either PC wants that.
+        secure::agree_as_sender(&mut conn, &mut fr, version, encrypt)?;
+        let binding = conn.binding()?;
+
         // Protocol 7: who is asking.
         let peer = if auth::authenticates(version) {
             match next_msg(&mut fr, &mut conn)? {
                 Msg::AuthHello { key, nonce } => {
-                    auth::prove_as_sender(&mut conn, &mut fr, self.cfg.key.as_deref(), key, nonce)?
+                    let me = self.cfg.key.as_deref();
+                    auth::prove_as_sender(&mut conn, &mut fr, me, key, nonce, binding.as_ref())?
                 }
                 other => return protocol_error(&mut conn, "expected AuthHello", &other),
             }
@@ -1953,8 +1981,13 @@ mod tests {
                 Got::Msg(Msg::Hello { max_version, .. }) => assert_eq!(max_version, PROTO_VERSION),
                 g => panic!("expected Hello, got {g:?}"),
             }
+            if version >= proto::ENCRYPTION_VERSION {
+                c.send(&Msg::Encryption { on: false });
+                assert_eq!(c.recv(), Got::Msg(Msg::Encryption { on: false }));
+            }
             if version >= proto::AUTH_VERSION {
-                auth::prove_as_receiver(&mut c.conn, &mut c.fr, key, auth::Expect::Anyone).unwrap();
+                let any = auth::Expect::Anyone;
+                auth::prove_as_receiver(&mut c.conn, &mut c.fr, key, any, None).unwrap();
             }
             c
         }

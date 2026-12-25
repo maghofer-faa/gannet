@@ -500,6 +500,7 @@ impl AgentBuilder {
             }),
         };
         service.name_changed();
+        service.encrypt_changed();
         {
             // Copies whose sending PC went away are tried again.
             let weak = Arc::downgrade(&service.inner);
@@ -1593,11 +1594,31 @@ impl AgentService {
     fn browse_config(&self, device: &str) -> gannet_core::receiver::browse::BrowseConfig {
         gannet_core::receiver::browse::BrowseConfig {
             key: self.signing_key(),
+            encrypt: self.encrypts(),
             expect: gannet_api::identity::parse_fingerprint(device).map_or(
                 gannet_core::auth::Expect::Anyone,
                 gannet_core::auth::Expect::Device,
             ),
             ..Default::default()
+        }
+    }
+
+    /// Whether this PC only uses encrypted connections to others.
+    fn encrypts(&self) -> bool {
+        lock(&self.inner.settings).encrypt
+    }
+
+    /// Tell all that talk to other PCs whether to encrypt.
+    fn encrypt_changed(&self) {
+        let on = self.encrypts();
+        if let Some(s) = &self.inner.sender {
+            s.set_encrypt(on);
+        }
+        if let Some(t) = &self.inner.trust {
+            t.set_encrypt(on);
+        }
+        if let Some(d) = &self.inner.drops {
+            d.set_encrypt(on);
         }
     }
 
@@ -3634,6 +3655,7 @@ impl Agent for AgentService {
                 .as_ref()
                 .map(|id| id.fingerprint_hex())
                 .unwrap_or_default(),
+            encrypt: self.encrypts(),
         }))
     }
 
@@ -3729,6 +3751,7 @@ impl Agent for AgentService {
                 receive_folder: (!r.receive_folder.trim().is_empty())
                     .then(|| PathBuf::from(r.receive_folder.trim())),
                 ask_receive_folder: r.ask_receive_folder,
+                encrypt: r.encrypt.unwrap_or(current.encrypt),
             };
             next.save(&self.inner.settings_path)
                 .map_err(|e| Status::internal(e.to_string()))?;
@@ -3792,6 +3815,7 @@ impl Agent for AgentService {
         }
         // A new name shows on the network at once.
         self.name_changed();
+        self.encrypt_changed();
         if let Some(why) = self.announce() {
             notes.push(format!("This PC could not announce its new name: {why}."));
         }
@@ -4246,6 +4270,7 @@ fn to_api(s: &Settings) -> AgentSettings {
             .map(display_path)
             .unwrap_or_default(),
         ask_receive_folder: s.ask_receive_folder,
+        encrypt: Some(s.encrypt),
         ..Default::default()
     }
 }

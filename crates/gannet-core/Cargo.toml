@@ -16,6 +16,8 @@ gannet-sys.workspace = true
 md-5 = "0.11"
 postcard = { version = "1", default-features = false, features = ["use-std"] }
 ring = "0.17"
+# With ring, which the rest uses too.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.11"

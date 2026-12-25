@@ -45,6 +45,10 @@ pub struct Settings {
     /// `false`: the PC may go to sleep by itself while files are copied.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub keep_awake: Option<bool>,
+    /// Only copy to and from other PCs encrypted. Off, a copy is encrypted
+    /// if the other PC has it on.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub encrypt: bool,
 }
 
 /// Downloads/gannet in the home folder of the account the agent runs as.
@@ -299,6 +303,7 @@ mod tests {
             receive_folder: Some(tmp.path().join("in")),
             ask_receive_folder: true,
             keep_awake: Some(false),
+            encrypt: true,
         };
         s.save(&path).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();

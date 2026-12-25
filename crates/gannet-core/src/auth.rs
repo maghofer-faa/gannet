@@ -16,10 +16,11 @@
 //! receiver can also insist on a sender's fingerprint ([`Expect`]) to pin
 //! the device it picked.
 //!
-//! Only the start of a connection is authenticated: the data that follows
-//! is neither encrypted nor signed, so copies keep their full speed. That
-//! keeps out a PC posing as another one, not someone who can rewrite
-//! traffic on the wire between two PCs.
+//! Without encryption, only the start of a connection is authenticated:
+//! the data that follows is not signed. That keeps out a PC posing as
+//! another one, not someone who can rewrite traffic on the wire between two
+//! PCs. On an encrypted connection ([`crate::secure`]) the transcript also
+//! holds the connection's [`Binding`], which keeps out that one too.
 
 use std::io::{Read, Write};
 
@@ -28,6 +29,7 @@ use ring::signature::{ED25519, Ed25519KeyPair, KeyPair as _, UnparsedPublicKey};
 use sha2::{Digest as _, Sha256};
 
 use crate::proto::{self, ErrorCode, Frame, FrameReader, Msg, ProtoError, write_msg};
+use crate::secure::Binding;
 
 /// SHA-256 of a public key's SubjectPublicKeyInfo.
 pub type Fingerprint = [u8; 32];
@@ -41,6 +43,13 @@ const ED25519_SPKI_PREFIX: [u8; 12] = [
 ];
 
 const CONTEXT: &[u8] = b"gannet-auth-v1\0";
+/// On an encrypted connection, whose binding follows it.
+const CONTEXT_BOUND: &[u8] = b"gannet-auth-v2-bound\0";
+
+/// A raw Ed25519 public key as DER SubjectPublicKeyInfo.
+pub(crate) fn public_key_info(key: &[u8]) -> Vec<u8> {
+    [&ED25519_SPKI_PREFIX[..], key].concat()
+}
 
 /// The fingerprint of a raw Ed25519 public key.
 pub fn fingerprint_of(key: &PublicKey) -> Fingerprint {
@@ -150,14 +159,21 @@ fn nonce() -> [u8; 32] {
 }
 
 fn transcript(
+    binding: Option<&Binding>,
     role: &[u8],
     receiver_nonce: &[u8; 32],
     sender_nonce: &[u8; 32],
     receiver_key: Option<&PublicKey>,
     sender_key: &PublicKey,
 ) -> Vec<u8> {
-    let mut t = Vec::with_capacity(CONTEXT.len() + role.len() + 1 + 32 * 4 + 1);
-    t.extend_from_slice(CONTEXT);
+    let mut t = Vec::with_capacity(CONTEXT_BOUND.len() + role.len() + 1 + 32 * 5 + 1);
+    match binding {
+        Some(b) => {
+            t.extend_from_slice(CONTEXT_BOUND);
+            t.extend_from_slice(b);
+        }
+        None => t.extend_from_slice(CONTEXT),
+    }
     t.extend_from_slice(role);
     t.push(0);
     t.extend_from_slice(receiver_nonce);
@@ -190,13 +206,15 @@ fn next<S: Read>(fr: &mut FrameReader, conn: &mut S) -> Result<Msg, ProtoError> 
     }
 }
 
-/// Receiver side, right after both `Hello`s on a protocol 7 connection.
+/// Receiver side, right after both `Hello`s on a protocol 7 connection
+/// (and the change to encryption, whose `binding` it is).
 /// Returns the sender's fingerprint, `None` if it proved no key.
 pub fn prove_as_receiver<S: Read + Write>(
     conn: &mut S,
     fr: &mut FrameReader,
     key: Option<&LocalKey>,
     expect: Expect,
+    binding: Option<&Binding>,
 ) -> Result<Option<Fingerprint>, ProtoError> {
     let my_nonce = nonce();
     write_msg(
@@ -214,6 +232,7 @@ pub fn prove_as_receiver<S: Read + Write>(
     let their_fp = match (their_key, sig) {
         (Some(k), Some(sig)) => {
             let t = transcript(
+                binding,
                 b"sender",
                 &my_nonce,
                 &their_nonce,
@@ -242,6 +261,7 @@ pub fn prove_as_receiver<S: Read + Write>(
     }
     let proof = match (key, their_key) {
         (Some(k), Some(theirs)) => Some(k.sign(&transcript(
+            binding,
             b"receiver",
             &my_nonce,
             &their_nonce,
@@ -265,10 +285,12 @@ pub fn prove_as_sender<S: Read + Write>(
     key: Option<&LocalKey>,
     their_key: Option<PublicKey>,
     their_nonce: [u8; 32],
+    binding: Option<&Binding>,
 ) -> Result<Option<Fingerprint>, ProtoError> {
     let my_nonce = nonce();
     let sig = key.map(|k| {
         k.sign(&transcript(
+            binding,
             b"sender",
             &their_nonce,
             &my_nonce,
@@ -296,6 +318,7 @@ pub fn prove_as_sender<S: Read + Write>(
         return Ok(None);
     };
     let t = transcript(
+        binding,
         b"receiver",
         &their_nonce,
         &my_nonce,
@@ -327,30 +350,55 @@ mod tests {
     use super::*;
     use std::net::{TcpListener, TcpStream};
 
+    /// What each side makes of the other: the receiver, the sender.
+    type Shaken = (
+        Result<Option<Fingerprint>, ProtoError>,
+        Result<Option<Fingerprint>, ProtoError>,
+    );
+
     /// Run the handshake over a real socket pair.
     fn shake(
         sender_key: Option<LocalKey>,
         receiver_key: Option<LocalKey>,
         expect: Expect,
-    ) -> (
-        Result<Option<Fingerprint>, ProtoError>,
-        Result<Option<Fingerprint>, ProtoError>,
-    ) {
+    ) -> Shaken {
+        shake_bound(sender_key, receiver_key, expect, None, None)
+    }
+
+    /// [`shake`], on encrypted connections with these bindings.
+    fn shake_bound(
+        sender_key: Option<LocalKey>,
+        receiver_key: Option<LocalKey>,
+        expect: Expect,
+        at_receiver: Option<Binding>,
+        at_sender: Option<Binding>,
+    ) -> Shaken {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = l.local_addr().unwrap();
         let t = std::thread::spawn(move || {
             let (mut c, _) = l.accept().unwrap();
             let mut fr = FrameReader::new();
             match next(&mut fr, &mut c).unwrap() {
-                Msg::AuthHello { key, nonce } => {
-                    prove_as_sender(&mut c, &mut fr, sender_key.as_ref(), key, nonce)
-                }
+                Msg::AuthHello { key, nonce } => prove_as_sender(
+                    &mut c,
+                    &mut fr,
+                    sender_key.as_ref(),
+                    key,
+                    nonce,
+                    at_sender.as_ref(),
+                ),
                 other => panic!("{other:?}"),
             }
         });
         let mut c = TcpStream::connect(addr).unwrap();
         let mut fr = FrameReader::new();
-        let r = prove_as_receiver(&mut c, &mut fr, receiver_key.as_ref(), expect);
+        let r = prove_as_receiver(
+            &mut c,
+            &mut fr,
+            receiver_key.as_ref(),
+            expect,
+            at_receiver.as_ref(),
+        );
         drop(c);
         (r, t.join().unwrap())
     }
@@ -362,6 +410,21 @@ mod tests {
         let (at_receiver, at_sender) = shake(Some(s), Some(r), Expect::Device(sfp));
         assert_eq!(at_receiver.unwrap(), Some(sfp));
         assert_eq!(at_sender.unwrap(), Some(rfp));
+    }
+
+    #[test]
+    fn both_have_to_be_on_the_same_encrypted_connection() {
+        let try_with = |at_receiver, at_sender| {
+            let (s, r) = (LocalKey::generate(), LocalKey::generate());
+            let picked = Expect::Device(*s.fingerprint());
+            shake_bound(Some(s), Some(r), picked, at_receiver, at_sender).0
+        };
+        assert!(try_with(Some([1; 32]), Some([1; 32])).unwrap().is_some());
+        // Somebody between them, with a connection to each.
+        assert!(try_with(Some([1; 32]), Some([2; 32])).is_err());
+        // Or one that is encrypted on one side only.
+        assert!(try_with(Some([1; 32]), None).is_err());
+        assert!(try_with(None, Some([1; 32])).is_err());
     }
 
     #[test]
@@ -397,13 +460,13 @@ mod tests {
         let k = LocalKey::generate();
         let other = LocalKey::generate();
         let (n1, n2) = (nonce(), nonce());
-        let t = transcript(b"sender", &n1, &n2, None, k.public());
+        let t = transcript(None, b"sender", &n1, &n2, None, k.public());
         let sig = k.sign(&t);
         assert!(verify(k.public(), &t, &sig));
         assert!(!verify(other.public(), &t, &sig));
-        let replayed = transcript(b"sender", &nonce(), &n2, None, k.public());
+        let replayed = transcript(None, b"sender", &nonce(), &n2, None, k.public());
         assert!(!verify(k.public(), &replayed, &sig));
-        let as_receiver = transcript(b"receiver", &n1, &n2, None, k.public());
+        let as_receiver = transcript(None, b"receiver", &n1, &n2, None, k.public());
         assert!(!verify(k.public(), &as_receiver, &sig));
     }
 

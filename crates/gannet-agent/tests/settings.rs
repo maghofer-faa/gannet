@@ -511,6 +511,74 @@ async fn this_pc_has_a_stable_two_word_name_that_can_be_changed() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn either_pc_can_ask_for_encrypted_copies() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let src = tmp.path().join("src");
+    files(&src, 5, 3000);
+    let state = |name: &str| tmp.path().join(name);
+    // One that shares a folder, one that copies from it.
+    let (sender, listen) = start_sender();
+    let sharing = AgentService::builder(state("sharing"))
+        .sender(sender, listen.clone())
+        .build();
+    let (mut sharing, stop_1) = serve(sharing, &endpoint(tmp.path(), "a")).await;
+    let copying = AgentService::builder(state("copying")).build();
+    let (mut copying, stop_2) = serve(copying, &endpoint(tmp.path(), "b")).await;
+
+    let set = |c: &mut Client, encrypt: Option<bool>, exports: Vec<Export>| {
+        let mut c = c.clone();
+        async move {
+            let settings = AgentSettings {
+                encrypt,
+                exports,
+                ..Default::default()
+            };
+            let saved = c.update_settings(settings).await.unwrap().into_inner();
+            let info = c.get_agent_info(GetAgentInfoRequest {}).await.unwrap();
+            let now = info.into_inner().encrypt;
+            assert_eq!(saved.settings.unwrap().encrypt, Some(now));
+            now
+        }
+    };
+    let shared = || vec![export("src", &src)];
+    let copy = |c: &mut Client, name: &str| {
+        let (mut c, request) = (c.clone(), copy_req(&listen, "src", &tmp.path().join(name)));
+        async move {
+            let id = c.submit_job(request).await.unwrap().into_inner().id;
+            let s = wait_done(&mut c, id).await;
+            assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+            let encrypted = |l: &gannet_api::v1::LogLine| l.text.contains("is encrypted");
+            s.log.iter().any(encrypted)
+        }
+    };
+
+    assert!(!set(&mut sharing, None, shared()).await, "off by default");
+    assert!(!copy(&mut copying, "neither").await);
+    assert!(set(&mut sharing, Some(true), shared()).await);
+    assert!(copy(&mut copying, "the sharing one").await);
+    // A client that doesn't know the setting leaves it alone.
+    assert!(set(&mut sharing, None, shared()).await);
+    let file = Settings::load(&state("sharing").join(FILE_NAME)).unwrap();
+    assert!(file.encrypt);
+    assert!(!set(&mut sharing, Some(false), shared()).await);
+    assert!(set(&mut copying, Some(true), vec![]).await);
+    assert!(copy(&mut copying, "the copying one").await);
+
+    // A copy on one PC goes over no network.
+    let local = SubmitJobRequest {
+        local_source: src.to_string_lossy().into_owned(),
+        dest: tmp.path().join("local").to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    let id = copying.submit_job(local).await.unwrap().into_inner().id;
+    let s = wait_done(&mut copying, id).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert!(!s.log.iter().any(|l| l.text.contains("encrypted")));
+    stop_1.send(()).unwrap();
+    stop_2.send(()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn this_pc_is_made_visible_and_invisible_without_a_restart() {
     let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
     let state = tmp.path().join("state");

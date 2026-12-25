@@ -15,6 +15,7 @@ workspace = true
 clap = { version = "4", features = ["derive"] }
 compio = { version = "0.19", features = ["fs", "runtime"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+gannet-core.workspace = true
 gannet-sys = { workspace = true, features = ["compio"] }
 
 [dev-dependencies]

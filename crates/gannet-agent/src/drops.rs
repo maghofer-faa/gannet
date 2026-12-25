@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -242,6 +242,8 @@ pub struct Drops {
     next_offer: AtomicU64,
     /// This PC's name, sent with offers.
     name: Mutex<String>,
+    /// Only use encrypted connections.
+    encrypt: AtomicBool,
     /// The sender, told whenever the live drops change.
     sender: OnceLock<Weak<Sender>>,
     /// Told of each new offer (in its own thread), by number.
@@ -310,6 +312,7 @@ impl Drops {
             inbox: Mutex::new(BTreeMap::new()),
             next_offer: AtomicU64::new(1),
             name: Mutex::new(String::new()),
+            encrypt: AtomicBool::new(false),
             sender: OnceLock::new(),
             on_offer: OnceLock::new(),
         })
@@ -330,6 +333,11 @@ impl Drops {
     /// This PC's name, sent with offers.
     pub fn set_name(&self, name: &str) {
         *lock(&self.name) = name.to_owned();
+    }
+
+    /// Only use encrypted connections from now on, or any.
+    pub fn set_encrypt(&self, on: bool) {
+        self.encrypt.store(on, Ordering::Relaxed);
     }
 
     /// End drops past their 24 hours and forget what ended long ago.
@@ -467,6 +475,7 @@ impl Drops {
         BrowseConfig {
             key: self.key.clone(),
             expect: expect.map_or(Expect::Anyone, Expect::Device),
+            encrypt: self.encrypt.load(Ordering::Relaxed),
             ..Default::default()
         }
     }

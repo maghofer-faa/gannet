@@ -13,7 +13,7 @@
 gannet copies files and folders on one PC, or directly between PCs on your network,
 and checks every file it copies. It is made for large amounts of data: terabytes of
 footage, long image sequences, very large single files. It is not a sync tool or a
-backup program, and it does not encrypt what it sends.
+backup program.
 
 ![The gannet window with a running copy and two finished ones](docs/images/window.png)
 
@@ -48,8 +48,8 @@ ended, including copies from or to another PC.
   folders or delete files that are gone at the source.
 - **It does not replace a backup program.** It keeps no versions and no history of your
   files.
-- **It does not encrypt.** PCs prove who they are, but the data crosses the network in
-  the clear. Use gannet on a network you trust, or inside a VPN.
+- **It does not encrypt unless you ask.** PCs prove who they are, but the data crosses the
+  network in the clear. On a network you don't trust, turn on **Only copy encrypted**.
 - **It does not clone disks.** File contents and modification times are always copied,
   creation times and basic attributes if you ask. Access control lists, symbolic links
   and the times of folders are not.
@@ -204,6 +204,13 @@ PCs show the same six-digit code and a person confirms it. After that, the keys 
 checked at the start of every connection. This stops a PC that pretends to be another
 one. It does not stop someone who can read or change the traffic on your network, because
 the data itself is neither encrypted nor signed.
+
+**Who can read along.** **Only copy encrypted** in Devices & Exports sends everything
+between PCs through TLS 1.3. It is off by default. When one of two PCs has it on, copies
+between them are encrypted, and that PC refuses any other connection, so a PC with an
+older gannet can't connect to it. When the two PCs trust each other, nobody on the way can
+read or change what is copied. It costs processor time, but hardly any speed on common
+networks.
 
 ## Documentation
 

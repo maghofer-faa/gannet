@@ -8,8 +8,11 @@
 //! - `compio`: completion-based I/O (IOCP on Windows, io_uring on Linux) via
 //!   compio, with F files in flight per thread and Q blocks in flight per file.
 //!
-//! Later steps add the network benchmark and the robocopy/SMB comparison.
+//! `gannet-bench serve` and `pull` measure copies over the network, plain and
+//! encrypted.
 #![forbid(unsafe_code)]
+
+mod net;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -30,6 +33,10 @@ struct Cli {
 enum Cmd {
     /// Disk write/read throughput with unbuffered I/O.
     Disk(DiskArgs),
+    /// Offer a folder to `pull`, until stopped.
+    Serve(net::ServeArgs),
+    /// Copy what `serve` offers with gannet's engine, plain and encrypted.
+    Pull(net::PullArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -368,6 +375,8 @@ fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let res = match cli.cmd {
         Cmd::Disk(a) => disk(a),
+        Cmd::Serve(a) => net::serve(&a),
+        Cmd::Pull(a) => net::pull(&a).map_err(|e| std::io::Error::other(e.to_string())),
     };
     match res {
         Ok(()) => std::process::ExitCode::SUCCESS,

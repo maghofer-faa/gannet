@@ -676,6 +676,8 @@ message AgentInfo {
   string device_words = 14;
   // SHA-256 of its public key, lowercase hex: who it is to other agents.
   string fingerprint = 15;
+  // It only uses encrypted connections to other PCs.
+  bool encrypt = 16;
 }
 
 message GetSettingsRequest {}
@@ -701,6 +703,9 @@ message AgentSettings {
   string receive_folder = 7;
   // Ask where to put each accepted offer instead.
   bool ask_receive_folder = 8;
+  // Only copy to and from other PCs encrypted. UpdateSettings: stays as it
+  // is when not given (by a client older than this field).
+  optional bool encrypt = 9;
 }
 
 message UpdateSettingsResponse {

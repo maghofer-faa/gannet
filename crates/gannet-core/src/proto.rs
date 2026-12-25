@@ -45,10 +45,13 @@ use crate::scan::{PathProblem, validate_rel_dir, validate_rel_path};
 /// version 10 adds [`Msg::Wanted`] (how much of the manifest the receiver
 /// fetches) and [`Msg::EmptyDirs`]; version 11 adds [`Msg::Issues`] (what
 /// the scan left out, by name); version 12 adds [`Msg::MissingFrames`];
-/// version 13 adds [`Msg::CopyEnded`] (how a copy ended, for the sender).
-/// Everything else is unchanged, so protocol 2 to 12 peers still work except
+/// version 13 adds [`Msg::CopyEnded`] (how a copy ended, for the sender);
+/// version 14 adds [`Msg::Encryption`] (see [`crate::secure`]).
+/// Everything else is unchanged, so protocol 2 to 13 peers still work except
 /// for those features.
-pub const PROTO_VERSION: u32 = 13;
+pub const PROTO_VERSION: u32 = 14;
+/// First protocol version that can encrypt a connection.
+pub const ENCRYPTION_VERSION: u32 = 14;
 /// First protocol version whose receivers say how a copy ended.
 pub const ENDED_VERSION: u32 = 13;
 /// First protocol version whose senders name what they leave out.
@@ -134,6 +137,9 @@ pub enum ProtoError {
         /// Why it was rejected.
         problem: PathProblem,
     },
+    /// One side only uses encrypted connections, and the other can't.
+    #[error("{0}")]
+    NotEncrypted(&'static str),
     /// The two sides share no protocol version.
     #[error(
         "peer speaks protocol {peer_min}..={peer_max}, we speak {MIN_PROTO_VERSION}..={PROTO_VERSION}"
@@ -568,6 +574,14 @@ pub enum Msg {
         /// The job, from [`Msg::JobOpened`].
         job: u64,
         end: CopyEnd,
+    },
+    /// Both directions (protocol 14), right after `Hello`: the receiver says
+    /// whether it encrypts, the sender answers whether the connection is
+    /// encrypted from here on: when either of them does. See
+    /// [`crate::secure`].
+    Encryption {
+        /// From the receiver: it does. From the sender: TLS starts now.
+        on: bool,
     },
 }
 
@@ -1068,6 +1082,7 @@ mod tests {
                 done: true,
             },
             Msg::Ack,
+            Msg::Encryption { on: true },
         ]
     }
 
