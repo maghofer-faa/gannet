@@ -509,7 +509,9 @@ way, **Devices & Exports** and a new transfer to another PC say so, with two but
 
 With firewalld, the rules go into the zones that this PC's network cards are in. ufw shows
 its rules only to administrators, so gannet can't see whether the ports are already open
-there; close the notice if they are. Turning **Visible on the network** off leaves the rules
+there; close the notice if they are. On some systems firewalld doesn't answer without a
+password either. gannet then goes by the zone files in `/etc/firewalld/zones`, if it may
+read them. Turning **Visible on the network** off leaves the rules
 in place. The agent and the `gannet` command never touch the firewall.
 
 By hand, with firewalld (Fedora, RHEL, openSUSE):

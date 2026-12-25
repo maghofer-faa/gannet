@@ -56,7 +56,10 @@ pub fn meaning(closed: &Closed) -> String {
         (true, false, _) => {
             format!("The firewall ({name}) keeps other PCs from finding this one by themselves.")
         }
-        (false, ..) => format!(
+        (false, false, _) => format!(
+            "The firewall ({name}) is on, and may keep other PCs from finding this one by themselves."
+        ),
+        (false, true, _) => format!(
             "The firewall ({name}) is on. Unless port {port} is open in it, other PCs can't copy \
              from this one."
         ),
@@ -86,6 +89,8 @@ mod tests {
         assert!(zone(false, false).contains("can't find this one or copy from it"));
         assert!(zone(false, true).contains("blocks port 7701"));
         assert!(zone(true, false).contains("from finding this one"));
+        let maybe = Closed::in_firewalld(7701, false, &[("home", true, false)]).unwrap();
+        assert!(meaning(&maybe).contains("may keep other PCs from finding"));
         let ufw = meaning(&Closed::in_ufw(7700));
         assert!(ufw.contains("(ufw) is on. Unless port 7700 is open"));
     }
