@@ -1,9 +1,10 @@
 //! The firewalls common on Linux, firewalld and ufw: whether one keeps other
 //! PCs out, and opening what gannet needs in it.
 //!
-//! Looking never asks for a password. That is also why it can't always tell:
-//! ufw shows its rules only to an administrator, and firewalld does so on some
-//! systems ([`Closed::sure`]). Other systems have nothing to look at here.
+//! Looking never asks for a password. That is also why it can't always tell
+//! ([`Closed::sure`]): ufw shows its rules only to an administrator, and so
+//! does firewalld on some systems. Of those, some let everybody read the
+//! rules that firewalld has saved. Other systems have nothing to look at here.
 
 use std::collections::BTreeSet;
 use std::io;
@@ -176,18 +177,27 @@ fn in_firewalld(listen: SocketAddr, active: &str) -> Option<Closed> {
     let default = ask_firewalld(&["--get-default-zone"])?;
     let zones = zones_of(&network_cards(listen), active, default.trim());
     let port = listen.port();
-    if !may_read_firewalld() {
-        let unknown: Vec<_> = (zones.iter()).map(|z| (z.as_str(), false, false)).collect();
-        return Closed::in_firewalld(port, false, &unknown);
-    }
-    let known: Option<Vec<_>> = (zones.iter())
+    let ask = may_read_firewalld();
+    let mut sure = ask;
+    let open: Vec<_> = (zones.iter())
         .map(|z| {
-            let rules = ask_firewalld(&[&format!("--zone={z}"), "--list-all"])?;
-            let (listening, finding) = open_in_zone(&rules, port);
-            Some((z.as_str(), listening, finding))
+            let rules = if ask {
+                ask_firewalld(&[&format!("--zone={z}"), "--list-all"]).map(|r| Rules::listed(&r))
+            } else {
+                saved_zone(z).map(|r| Rules::saved(&r))
+            };
+            // Not known: as if closed, but not for sure. Nor is it with the
+            // saved rules: what is open until the next restart isn't there.
+            sure &= rules.is_some();
+            let rules = rules.unwrap_or_default();
+            (
+                z.as_str(),
+                rules.open(port, "tcp"),
+                rules.has_mdns() || rules.open(MDNS_PORT, "udp"),
+            )
         })
         .collect();
-    Closed::in_firewalld(port, true, &known?)
+    Closed::in_firewalld(port, sure, &open)
 }
 
 /// The network cards other PCs reach `listen` through.
@@ -265,30 +275,107 @@ fn zones_of(cards: &BTreeSet<String>, active: &str, default: &str) -> BTreeSet<S
     zones
 }
 
-/// Whether TCP `port` and mDNS are open, by a zone's `--list-all`.
-fn open_in_zone(rules: &str, port: u16) -> (bool, bool) {
-    let value = |key: &str| {
-        (rules.lines())
-            .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(':'))
-            .unwrap_or_default()
-            .trim()
-    };
-    if value("target") == "ACCEPT" {
-        return (true, true);
+/// The file of a firewalld zone, where this user may read it.
+fn saved_zone(name: &str) -> Option<String> {
+    if name.contains('/') {
+        return None;
     }
-    let open = |port: u16, protocol: &str| {
-        value("ports").split_whitespace().any(|p| {
-            let Some((range, proto)) = p.split_once('/') else {
-                return false;
+    // Only zones that were changed are in the first one.
+    let read = |dir: &str| std::fs::read_to_string(format!("{dir}/{name}.xml"));
+    match read("/etc/firewalld/zones") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => read("/usr/lib/firewalld/zones").ok(),
+        saved => saved.ok(),
+    }
+}
+
+/// What a zone of firewalld lets in, as far as it matters here.
+#[derive(Debug, Default)]
+struct Rules {
+    everything: bool,
+    services: Vec<String>,
+    /// Ports or ranges of them ("7700", "1025-65535"), and the protocol.
+    ports: Vec<(String, String)>,
+}
+
+impl Rules {
+    /// By the zone's `--list-all`.
+    fn listed(text: &str) -> Self {
+        let value = |key: &str| {
+            (text.lines())
+                .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix(':'))
+                .unwrap_or_default()
+                .trim()
+        };
+        Self {
+            everything: value("target") == "ACCEPT",
+            services: (value("services").split_whitespace())
+                .map(str::to_owned)
+                .collect(),
+            ports: (value("ports").split_whitespace())
+                .filter_map(|p| p.split_once('/'))
+                .map(|(port, protocol)| (port.to_owned(), protocol.to_owned()))
+                .collect(),
+        }
+    }
+
+    /// By the zone's file.
+    fn saved(xml: &str) -> Self {
+        let mut rules = Self::default();
+        // A rich rule has ports and services too, and may refuse them.
+        let mut in_rule = false;
+        let mut rest = xml;
+        while let Some(start) = rest.find('<') {
+            rest = &rest[start..];
+            let end = if rest.starts_with("<!--") { "-->" } else { ">" };
+            let Some((tag, after)) = rest.split_once(end) else {
+                break;
             };
-            let (from, to) = range.split_once('-').unwrap_or((range, range));
-            proto == protocol
-                && matches!((from.parse(), to.parse()), (Ok(from), Ok(to))
-                    if (from..=to).contains(&port))
-        })
-    };
-    let mdns = value("services").split_whitespace().any(|s| s == "mdns");
-    (open(port, "tcp"), mdns || open(MDNS_PORT, "udp"))
+            rest = after;
+            let name = tag[1..]
+                .split(|c: char| c.is_whitespace() || c == '/')
+                .next();
+            match name {
+                Some("rule") => in_rule = !tag.ends_with('/'),
+                // "</rule": nothing before the slash.
+                Some("") if tag == "</rule" => in_rule = false,
+                _ if in_rule => {}
+                Some("zone") => {
+                    rules.everything = attribute(tag, "target").as_deref() == Some("ACCEPT");
+                }
+                Some("service") => rules.services.extend(attribute(tag, "name")),
+                Some("port") => {
+                    rules
+                        .ports
+                        .extend(attribute(tag, "port").zip(attribute(tag, "protocol")));
+                }
+                _ => {}
+            }
+        }
+        rules
+    }
+
+    fn has_mdns(&self) -> bool {
+        self.everything || self.services.iter().any(|s| s == "mdns")
+    }
+
+    fn open(&self, port: u16, protocol: &str) -> bool {
+        self.everything
+            || self.ports.iter().any(|(range, p)| {
+                let (from, to) = range.split_once('-').unwrap_or((range, range));
+                p == protocol
+                    && matches!((from.parse(), to.parse()), (Ok(from), Ok(to))
+                        if (from..=to).contains(&port))
+            })
+    }
+}
+
+/// The value of `name` in an XML tag.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    tag.split_whitespace().find_map(|part| {
+        let value = part.strip_prefix(name)?.strip_prefix('=')?;
+        let quote = value.chars().next().filter(|c| "\"'".contains(*c))?;
+        Some(value[1..].split_once(quote)?.0.to_owned())
+    })
 }
 
 /// Whether ufw is switched on, by its `ufw.conf`.
@@ -359,7 +446,11 @@ mod tests {
                  source-ports: 7700/tcp\n  rich rules: \n"
             )
         };
-        let open = |t, s, p| open_in_zone(&zone(t, s, p), 7700);
+        let open = |t, s, p| {
+            let rules = Rules::listed(&zone(t, s, p));
+            let mdns = rules.has_mdns() || rules.open(MDNS_PORT, "udp");
+            (rules.open(7700, "tcp"), mdns)
+        };
         assert_eq!(open("default", "dhcpv6-client ssh", ""), (false, false));
         assert_eq!(open("default", "mdns ssh", "7700/tcp"), (true, true));
         assert_eq!(open("default", "", "7700/udp 5353/tcp"), (false, false));
@@ -368,6 +459,36 @@ mod tests {
         assert_eq!(open("default", "ssh", ranges), (true, true));
         assert_eq!(open("ACCEPT", "", ""), (true, true));
         assert_eq!(open("%%REJECT%%", "mdns", ""), (false, true));
+    }
+
+    #[test]
+    fn a_zones_file_says_what_is_saved() {
+        let rules = Rules::saved(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<zone>
+  <short>Public</short>
+  <!-- <port port="1-65535" protocol="tcp"/> -->
+  <service name="ssh"/>
+  <port port="7700" protocol="tcp"/>
+  <port protocol='udp' port='5353-5355' />
+  <source-port port="7705" protocol="tcp"/>
+  <rule family="ipv4">
+    <port port="7701" protocol="tcp"/>
+    <reject/>
+  </rule>
+  <port port="7702" protocol="tcp"/>
+</zone>"#,
+        );
+        assert!(rules.open(7700, "tcp") && rules.open(7702, "tcp"));
+        assert!(rules.open(5353, "udp") && !rules.has_mdns());
+        for closed in [22, 7701, 7705, 5353] {
+            assert!(!rules.open(closed, "tcp"), "{closed}");
+        }
+        assert_eq!(rules.services, ["ssh"]);
+        let trusted = Rules::saved(r#"<zone target="ACCEPT"><short>Trusted</short></zone>"#);
+        assert!(trusted.open(7700, "tcp") && trusted.has_mdns());
+        let mdns = Rules::saved(r#"<zone version="1"><service name="mdns"/></zone>"#);
+        assert!(mdns.has_mdns() && !mdns.open(7700, "tcp"));
     }
 
     #[test]

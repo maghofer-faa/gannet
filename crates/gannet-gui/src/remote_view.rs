@@ -556,8 +556,8 @@ impl RemoteView {
         );
         // Back from a terminal where the commands were run, say.
         let activation = cx.observe_window_activation(window, |this: &mut Self, window, cx| {
-            let known = this.firewall.closed.as_ref().is_some_and(|c| c.sure);
-            if window.is_window_active() && known && !this.firewall.opening {
+            let shown = this.firewall.closed.is_some();
+            if window.is_window_active() && shown && !this.firewall.opening {
                 this.look_at_firewall(cx);
             }
         });
@@ -913,15 +913,19 @@ impl RemoteView {
         let run = cx.background_executor().spawn(async move {
             (firewall.open)(&of)?;
             // Where the rules can be read, see that it worked.
-            Ok::<_, OpenError>((firewall.check)(listen).filter(|c| c.sure))
+            Ok::<_, OpenError>((firewall.check)(listen))
         });
         cx.spawn(async move |this, cx| {
             let result = run.await;
             let _ = this.update(cx, |this, cx| {
-                if result.is_ok() && !closed.sure {
-                    // Its rules can't be read next time either.
-                    this.forget_firewall(&closed, cx);
-                }
+                let result = match result {
+                    Ok(Some(c)) if !c.sure => {
+                        // Its rules can't be read, next time either.
+                        this.forget_firewall(&c, cx);
+                        Ok(None)
+                    }
+                    other => other,
+                };
                 if this.firewall.listen != Some(listen) {
                     return;
                 }
