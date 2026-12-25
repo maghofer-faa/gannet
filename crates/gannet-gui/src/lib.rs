@@ -21,6 +21,7 @@ pub mod explorer_menu;
 pub mod favorites;
 pub mod files_dialog;
 pub mod files_tree;
+pub mod firewall;
 pub mod job_detail;
 pub mod jobs_view;
 pub mod model;

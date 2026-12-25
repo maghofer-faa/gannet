@@ -77,6 +77,9 @@ pub struct Prefs {
     pub browse_to: Option<String>,
     /// The folder a checksum list was last picked in.
     pub browse_lists: Option<String>,
+    /// Firewalls not to mention again ([`gannet_sys::firewall::Closed::key`]):
+    /// opened, as far as can be known, or left to the user.
+    pub firewall_done: Vec<String>,
 }
 
 impl Global for Prefs {}
@@ -139,6 +142,9 @@ impl Prefs {
                 "browse_from" => prefs.browse_from = Some(value.to_owned()),
                 "browse_to" => prefs.browse_to = Some(value.to_owned()),
                 "browse_lists" => prefs.browse_lists = Some(value.to_owned()),
+                "firewall_done" => {
+                    prefs.firewall_done = value.split_whitespace().map(str::to_owned).collect();
+                }
                 _ => {}
             }
         }
@@ -190,6 +196,9 @@ impl Prefs {
         }
         if let Some(version) = self.update_begun {
             text += &format!("update_begun = {version}\n");
+        }
+        if !self.firewall_done.is_empty() {
+            text += &format!("firewall_done = {}\n", self.firewall_done.join(" "));
         }
         for (key, folder) in [
             ("browse_from", &self.browse_from),
@@ -296,6 +305,7 @@ mod tests {
             browse_from: Some("/mnt/scans = new".into()),
             browse_to: Some(r"\\nas\archive".into()),
             browse_lists: Some(r"D:\lists".into()),
+            firewall_done: vec!["ufw:7700".into(), "firewalld:7700:home".into()],
         };
         assert_eq!(Prefs::parse(&prefs.text()), prefs);
         let console = Prefs {

@@ -463,6 +463,10 @@ impl Agent for FakeAgent {
                 None => "gannet-agent".into(),
             },
             version: version.unwrap_or("9.9.9".into()),
+            listen: match self.visible.lock().unwrap().last() {
+                Some(true) => "0.0.0.0:7700".into(),
+                _ => String::new(),
+            },
             hostname: "fake-host".into(),
             exports: vec![Export {
                 name: "reel".into(),
@@ -1251,6 +1255,109 @@ fn settle(cx: &mut TestAppContext) {
         cx.executor().advance_clock(Duration::from_millis(100));
         cx.run_until_parked();
     }
+}
+
+/// Made visible behind a firewall that keeps other PCs out, this PC says so
+/// and opens the ports once asked to, or gives the commands for it.
+#[gpui_kit::test]
+async fn a_firewall_that_blocks_other_pcs_can_be_opened(cx: &mut TestAppContext) {
+    use gannet_gui::firewall::Firewall;
+    use gannet_sys::firewall::{Closed, OpenError};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let (open_now, asked) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicUsize::new(0)),
+    );
+    let (is_open, opens, asks) = (open_now.clone(), open_now.clone(), asked.clone());
+    cx.update(|cx| {
+        cx.set_global(Firewall {
+            check: Arc::new(move |listen| {
+                let open = is_open.load(Ordering::Relaxed);
+                Closed::in_firewalld(listen.port(), true, &[("home", open, open)])
+            }),
+            // The password is given the second time.
+            open: Arc::new(move |_| {
+                if asks.fetch_add(1, Ordering::Relaxed) == 0 {
+                    return Err(OpenError::Declined);
+                }
+                opens.store(true, Ordering::Relaxed);
+                Ok(())
+            }),
+        });
+    });
+    let (handle, view, _agent) = open(cx, "firewall", RecentPeers::load(None)).await;
+    open_devices_tab(cx, handle, &view);
+    let remote = cx.read(|cx| view.read(cx).remote_view().clone());
+    settle(cx);
+    assert!(!shown(cx, handle, "firewall-notice"), "hidden: no matter");
+
+    click(cx, handle, "visible-switch");
+    wait_until(cx, "the look at the firewall", |cx| {
+        cx.read(|cx| remote.read(cx).firewall().is_some())
+    });
+    assert!(shown(cx, handle, "firewall-notice"));
+    let state = |cx: &mut TestAppContext| label_of(cx, handle, "this-pc-state");
+    assert_eq!(state(cx), "Blocked by the firewall");
+
+    click(cx, handle, "firewall-copy");
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert_eq!(
+        copied.unwrap().lines().next(),
+        Some("sudo firewall-cmd --permanent --zone=home --add-port=7700/tcp")
+    );
+
+    // A new transfer to another PC says so too.
+    let row = cx.read(|cx| remote.read(cx).rows()[0].clone());
+    click(cx, handle, &format!("send-{}", row.key));
+    assert!(shown(cx, handle, "reach-firewall-notice"));
+    click(cx, handle, "reach-firewall-open");
+    wait_until(cx, "the refusal", |cx| {
+        shown(cx, handle, "reach-firewall-error")
+    });
+    assert!(shown(cx, handle, "reach-firewall-notice"), "still closed");
+    click(cx, handle, "reach-firewall-open");
+    wait_until(cx, "the open ports", |cx| {
+        cx.read(|cx| remote.read(cx).firewall().is_none())
+    });
+    assert_eq!(asked.load(Ordering::Relaxed), 2);
+    assert!(!shown(cx, handle, "reach-banner"));
+    open_devices_tab(cx, handle, &view);
+    assert_eq!(state(cx), "Visible");
+    assert!(shown(cx, handle, "firewall-opened"));
+    assert!(!shown(cx, handle, "firewall-notice"));
+}
+
+/// ufw doesn't show its rules, so its notice stays away once it was closed.
+#[gpui_kit::test]
+async fn a_firewall_left_to_the_user_is_not_mentioned_again(cx: &mut TestAppContext) {
+    use gannet_gui::firewall::Firewall;
+    use gannet_sys::firewall::Closed;
+    cx.update(|cx| {
+        cx.set_global(Firewall {
+            check: Arc::new(|listen| Some(Closed::in_ufw(listen.port()))),
+            open: Arc::new(|_| Ok(())),
+        });
+    });
+    let (handle, view, agent) = open(cx, "ufw", RecentPeers::load(None)).await;
+    open_devices_tab(cx, handle, &view);
+    let remote = cx.read(|cx| view.read(cx).remote_view().clone());
+    click(cx, handle, "visible-switch");
+    wait_until(cx, "the look at the firewall", |cx| {
+        cx.read(|cx| remote.read(cx).firewall().is_some())
+    });
+    assert_eq!(label_of(cx, handle, "this-pc-state"), "Visible");
+    click(cx, handle, "firewall-dismiss");
+    assert!(!shown(cx, handle, "firewall-notice"));
+    for visible in [false, true] {
+        click(cx, handle, "visible-switch");
+        wait_until(cx, "the agent's answer", |cx| {
+            cx.read(|cx| remote.read(cx).is_visible()) == visible
+        });
+    }
+    settle(cx);
+    assert!(!shown(cx, handle, "firewall-notice"));
+    assert_eq!(*agent.visible.lock().unwrap(), [true, false, true]);
 }
 
 #[gpui_kit::test]

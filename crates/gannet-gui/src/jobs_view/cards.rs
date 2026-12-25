@@ -1771,7 +1771,20 @@ impl JobsView {
                     .into_any_element(),
             )
         } else {
-            return None;
+            // Finding this PC is no matter here: it asks the other one.
+            let blocks = remote.firewall().is_some_and(|c| c.listening);
+            let notice = (blocks)
+                .then(|| remote.firewall_notice("reach-firewall", &self.remote.downgrade(), cx))
+                .flatten()?;
+            return Some(
+                div()
+                    .id("reach-banner")
+                    .test_support()
+                    .p_2()
+                    .bg(attention.opacity(0.1))
+                    .child(notice)
+                    .into_any_element(),
+            );
         };
         Some(
             h_flex()

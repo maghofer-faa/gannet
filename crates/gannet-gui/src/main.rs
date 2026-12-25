@@ -88,6 +88,7 @@ fn main() {
                 WindowBounds::Windowed(bounds)
             };
             cx.set_global(prefs);
+            cx.set_global(gannet_gui::firewall::Firewall::of_this_pc());
             // gannet draws its own title bar (with the window buttons). Linux
             // desktops have to be asked to leave theirs out: they add it by
             // default, and then the buttons in gannet's are left out.
