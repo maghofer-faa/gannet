@@ -12,6 +12,7 @@ pub mod awake;
 #[cfg(all(windows, feature = "context-menu"))]
 pub mod context_menu;
 pub mod direct;
+pub mod firewall;
 #[cfg(target_os = "linux")]
 pub mod inherited;
 #[cfg(windows)]

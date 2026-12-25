@@ -10,12 +10,14 @@
 //! carry on.
 
 use std::collections::BTreeSet;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use gannet_api::v1::{
     AgentInfo, Device, DeviceList, DropList, DropState, IncomingOffer, OfferState, PairingList,
     PairingState, SendDropRequest, SentDrop, TrustedList,
 };
+use gannet_sys::firewall::{Closed, OpenError};
 use gpui_kit::assets::IconName as Asset;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, StyledExt as _,
@@ -28,12 +30,14 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, AppContext as _, Context, Entity, ExternalPaths, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, TestSupportExt as _, Window, div, prelude::FluentBuilder as _, px,
+    AnyElement, AppContext as _, ClipboardItem, Context, Entity, ExternalPaths,
+    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, WeakEntity,
+    Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::agent_link::{AgentLink, DropCommand, TrustCommand};
+use crate::firewall::Firewall;
 use crate::model::human_bytes;
 use crate::picker::{self, Ask, Remember};
 use crate::ui::field_error;
@@ -467,8 +471,27 @@ pub struct RemoteView {
     name_error: Option<String>,
     /// Why the last change to the exports did not take, or what it needs.
     exports_note: Option<String>,
+    firewall: FirewallState,
     _address: Subscription,
     _edit: Subscription,
+    _activation: Subscription,
+}
+
+/// What is known about this PC's firewall, where it listens now.
+#[derive(Default)]
+struct FirewallState {
+    /// The address last looked for (`None`: this PC is not visible).
+    listen: Option<SocketAddr>,
+    /// It keeps other PCs out, or may.
+    closed: Option<Closed>,
+    /// The password is being asked for.
+    opening: bool,
+    /// The commands are on the clipboard.
+    copied: bool,
+    /// Why the ports were not opened.
+    error: Option<String>,
+    /// What was opened just now.
+    opened: Option<String>,
 }
 
 /// A change to one export.
@@ -531,8 +554,17 @@ impl RemoteView {
                 _ => {}
             },
         );
+        // Back from a terminal where the commands were run, say.
+        let activation = cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+            let known = this.firewall.closed.as_ref().is_some_and(|c| c.sure);
+            if window.is_window_active() && known && !this.firewall.opening {
+                this.look_at_firewall(cx);
+            }
+        });
         Self {
             link,
+            firewall: FirewallState::default(),
+            _activation: activation,
             editing: None,
             edit_input,
             name_error: None,
@@ -820,8 +852,211 @@ impl RemoteView {
             self.drops = s.drops.clone();
             self.pairings = s.pairings.clone();
             self.trusted = s.trusted.clone();
+            self.follow_listen(cx);
             cx.notify();
         }
+    }
+
+    /// Look at the firewall when this PC became visible, or listens
+    /// somewhere else.
+    fn follow_listen(&mut self, cx: &mut Context<'_, Self>) {
+        let listen = (self.info.as_ref()).and_then(|i| i.listen.parse::<SocketAddr>().ok());
+        if self.firewall.listen != listen {
+            self.firewall = FirewallState {
+                listen,
+                ..FirewallState::default()
+            };
+            self.look_at_firewall(cx);
+        }
+    }
+
+    fn look_at_firewall(&mut self, cx: &mut Context<'_, Self>) {
+        let (Some(listen), Some(firewall)) = (self.firewall.listen, Firewall::current(cx)) else {
+            return;
+        };
+        let look = (cx.background_executor()).spawn(async move { (firewall.check)(listen) });
+        cx.spawn(async move |this, cx| {
+            let found = look.await;
+            let _ = this.update(cx, |this, cx| {
+                // Not if things have moved on meanwhile.
+                if this.firewall.listen == Some(listen) && !this.firewall.opening {
+                    let done = crate::prefs::current(cx).firewall_done;
+                    this.firewall.closed = found.filter(|c| !done.contains(&c.key()));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// The firewall that keeps other PCs out, or may.
+    pub fn firewall(&self) -> Option<&Closed> {
+        self.firewall.closed.as_ref()
+    }
+
+    /// Open the ports; the system asks for a password.
+    pub fn open_firewall(&mut self, cx: &mut Context<'_, Self>) {
+        let (Some(listen), Some(closed), Some(firewall)) = (
+            self.firewall.listen,
+            self.firewall.closed.clone(),
+            Firewall::current(cx),
+        ) else {
+            return;
+        };
+        if self.firewall.opening {
+            return;
+        }
+        self.firewall.opening = true;
+        self.firewall.error = None;
+        cx.notify();
+        let of = closed.clone();
+        let run = cx.background_executor().spawn(async move {
+            (firewall.open)(&of)?;
+            // Where the rules can be read, see that it worked.
+            Ok::<_, OpenError>((firewall.check)(listen).filter(|c| c.sure))
+        });
+        cx.spawn(async move |this, cx| {
+            let result = run.await;
+            let _ = this.update(cx, |this, cx| {
+                if result.is_ok() && !closed.sure {
+                    // Its rules can't be read next time either.
+                    this.forget_firewall(&closed, cx);
+                }
+                if this.firewall.listen != Some(listen) {
+                    return;
+                }
+                this.firewall.opening = false;
+                match result {
+                    Ok(None) => {
+                        this.firewall.closed = None;
+                        this.firewall.opened = Some(format!(
+                            "Opened {} in the firewall ({}).",
+                            closed.ports(),
+                            closed.firewall
+                        ));
+                    }
+                    Ok(Some(still)) => {
+                        this.firewall.error = Some(format!("{} is still closed.", still.ports()));
+                        this.firewall.closed = Some(still);
+                    }
+                    Err(e) => this.firewall.error = Some(crate::firewall::why_not(&e)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Don't mention this firewall again.
+    pub fn dismiss_firewall(&mut self, cx: &mut Context<'_, Self>) {
+        if let Some(closed) = self.firewall.closed.take() {
+            self.forget_firewall(&closed, cx);
+            self.firewall.error = None;
+            cx.notify();
+        }
+    }
+
+    fn forget_firewall(&self, closed: &Closed, cx: &mut Context<'_, Self>) {
+        let key = closed.key();
+        crate::prefs::update(cx, |p| {
+            if !p.firewall_done.contains(&key) {
+                p.firewall_done.push(key);
+            }
+        });
+    }
+
+    /// What the firewall keeps out, with what to do about it. `id` starts the
+    /// parts' names; `view` is this view.
+    pub fn firewall_notice(
+        &self,
+        id: &str,
+        view: &WeakEntity<Self>,
+        cx: &gpui_kit::App,
+    ) -> Option<AnyElement> {
+        let state = &self.firewall;
+        let closed = state.closed.as_ref()?;
+        let attention = crate::palette::semantic(cx).attention;
+        let part = |name: &str| SharedString::from(format!("{id}-{name}"));
+        let (open, copy, dismiss) = (view.clone(), view.clone(), view.clone());
+        let buttons = h_flex()
+            .flex_none()
+            .gap_1()
+            .child(
+                Button::new(part("open"))
+                    .xsmall()
+                    .outline()
+                    .label("Open the ports…")
+                    .tooltip(format!(
+                        "Opens {} for good. Asks for an administrator's password.",
+                        closed.ports()
+                    ))
+                    .loading(state.opening)
+                    .disabled(state.opening)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = open.update(cx, |v, cx| v.open_firewall(cx));
+                    }),
+            )
+            .child(
+                Button::new(part("copy"))
+                    .xsmall()
+                    .ghost()
+                    .label(if state.copied {
+                        "Copied"
+                    } else {
+                        "Copy the commands"
+                    })
+                    .tooltip("To run in a terminal yourself")
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = copy.update(cx, |v, cx| {
+                            if let Some(closed) = &v.firewall.closed {
+                                let commands = closed.for_terminal();
+                                cx.write_to_clipboard(ClipboardItem::new_string(commands));
+                                v.firewall.copied = true;
+                                cx.notify();
+                            }
+                        });
+                    }),
+            )
+            .child(
+                Button::new(part("dismiss"))
+                    .xsmall()
+                    .ghost()
+                    .icon(IconName::Close)
+                    .tooltip("Don't show this again")
+                    .disabled(state.opening)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let _ = dismiss.update(cx, |v, cx| v.dismiss_firewall(cx));
+                    }),
+            );
+        Some(
+            v_flex()
+                .id(part("notice"))
+                .test_support()
+                .min_w_0()
+                .gap_1()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            // Next to the buttons where both fit, above them
+                            // where not.
+                            div()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(attention)
+                                .child(crate::firewall::meaning(closed)),
+                        )
+                        .child(buttons),
+                )
+                .when_some(state.error.clone(), |this, e| {
+                    this.child(field_error(part("error"), e, cx))
+                })
+                .into_any_element(),
+        )
     }
 
     /// The pairings shown.
@@ -1129,6 +1364,7 @@ impl RemoteView {
                         if let Some(info) = &mut this.info {
                             info.listen = listen;
                         }
+                        this.follow_listen(cx);
                     }
                     Err(e) => this.switch_error = Some(e),
                 }
@@ -1194,11 +1430,15 @@ impl RemoteView {
             .as_ref()
             .and_then(this_pc_card)
             .unwrap_or_else(|| ("This PC".to_owned(), String::new()));
+        // The firewall's rules say that nobody gets through.
+        let blocked = (self.firewall.closed.as_ref()).is_some_and(|c| c.sure && c.listening);
         let help = if visible && (listen.starts_with("127.") || listen.starts_with("[::1]")) {
             format!(
                 "Only programs on this PC can reach it (listening on {listen}). Let other PCs \
                  reach it in Settings, under Network."
             )
+        } else if blocked {
+            format!("Listening on {listen}.")
         } else if visible {
             format!("Other PCs find this one and can copy its exports. Listening on {listen}.")
         } else {
@@ -1210,6 +1450,7 @@ impl RemoteView {
         let sem = crate::palette::semantic(cx);
         let editing = self.editing == Some(Editing::Name);
         let (state, state_color) = match (visible, loopback) {
+            (true, false) if blocked => ("Blocked by the firewall", sem.attention),
             (true, true) => ("Visible to this PC only", sem.attention),
             (true, false) => ("Visible", sem.done),
             (false, _) => ("Hidden", sem.idle),
@@ -1293,6 +1534,20 @@ impl RemoteView {
                         .on_click(cx.listener(|_, _, _, cx| cx.emit(RemoteEvent::OpenSettings))),
                 )
             });
+        let opened = self.firewall.opened.clone().map(|text| {
+            h_flex()
+                .id("firewall-opened")
+                .test_support()
+                .gap_1()
+                .text_xs()
+                .text_color(dim)
+                .child(Icon::new(IconName::Check).xsmall().text_color(sem.done))
+                .child(text)
+                .into_any_element()
+        });
+        let firewall_row = self
+            .firewall_notice("firewall", &cx.weak_entity(), cx)
+            .or(opened);
         let receive_row = self.receive().map(|(folder, ask)| {
             let folder = if folder.trim().is_empty() {
                 "Downloads\\gannet".to_owned()
@@ -1344,6 +1599,7 @@ impl RemoteView {
             .py_1()
             .child(setting("Name", name_row, cx))
             .child(setting("Network", network_row, cx))
+            .children(firewall_row.map(|row| setting("Firewall", row, cx)))
             .children(receive_row.map(|row| setting("Received files", row, cx)))
             .when_some(self.name_error.clone(), |this, e| {
                 this.child(field_error("this-pc-name-error", e, cx))

@@ -397,7 +397,8 @@ PCs, then the others nearby) and **Exports** (the folders it shares). The
 **Visible on the network** box: on, the agent listens (on `listen`, or
 0.0.0.0:7700) and announces itself; off, it stops listening and keeps the
 address (`visible = false` in settings.toml). Both apply at once, as does a
-changed listen address; copies already running carry on. Each PC nearby
+changed listen address; copies already running carry on. On Linux, the window also
+offers to open the firewall ([Linux](#linux)). Each PC nearby
 has **Send…** (files or a folder), and files dropped onto a PC are sent
 to it. What other PCs send waits in the **Transfers** tab; select it for
 **Accept**, **Accept to…** and **Decline**. The same tab lists what this PC sent, with **Take back** while
@@ -497,7 +498,21 @@ let members of that group in). Logs go to the journal
 
 Other PCs must reach the agent's port (TCP 7700 by default) and mDNS
 (UDP 5353), or they can neither copy from it nor accept what it sends.
-With firewalld (Fedora, RHEL, openSUSE):
+
+While this PC is visible, the window looks for firewalld and ufw. Where one is in the
+way, **Devices & Exports** and a new transfer to another PC say so, with two buttons:
+
+- **Open the ports…** asks for an administrator's password and adds the rules, for good.
+  The desktop needs a program that asks for passwords (a polkit agent). GNOME, KDE and
+  COSMIC have one; a plain window manager may not.
+- **Copy the commands** puts the same commands on the clipboard, to run in a terminal.
+
+With firewalld, the rules go into the zones that this PC's network cards are in. ufw shows
+its rules only to administrators, so gannet can't see whether the ports are already open
+there; close the notice if they are. Turning **Visible on the network** off leaves the rules
+in place. The agent and the `gannet` command never touch the firewall.
+
+By hand, with firewalld (Fedora, RHEL, openSUSE):
 
 ```sh
 sudo firewall-cmd --permanent --add-port=7700/tcp
