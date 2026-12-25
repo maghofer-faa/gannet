@@ -1,14 +1,16 @@
-//! Which processes run a program, which one serves a named pipe, and whether
-//! anyone is connected to one.
+//! Which processes run a program, stopping them, which process serves a named
+//! pipe, and whether anyone is connected to one.
 
 use std::ffi::{OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::{AsRawHandle, FromRawHandle as _, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE, NO_ERROR,
+    ERROR_INSUFFICIENT_BUFFER, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
+    NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{
     GetExtendedTcpTable, MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_LISTEN, MIB_TCP6ROW_OWNER_PID,
@@ -20,7 +22,8 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    OpenProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
 };
 
 /// The process that serves `pipe`, the client's end of a named pipe.
@@ -42,9 +45,66 @@ pub fn running(exe: &Path) -> io::Result<Vec<u32>> {
     Ok(processes()?
         .into_iter()
         .filter(|(_, n)| n.eq_ignore_ascii_case(name))
-        .filter(|&(pid, _)| program_of(pid).is_ok_and(|p| same_form(&p) == place))
+        .filter(|&(pid, _)| {
+            open(pid, PROCESS_QUERY_LIMITED_INFORMATION)
+                .and_then(|process| program_of(&process))
+                .is_ok_and(|p| same_form(&p) == place)
+        })
         .map(|(pid, _)| pid)
         .collect())
+}
+
+/// End the processes that run the program file `exe`, at once and without
+/// asking them, and wait until they are gone: for all of them together no
+/// longer than `patience`, then the error is `TimedOut`.
+pub fn stop(exe: &Path, patience: Duration) -> io::Result<()> {
+    let place = same_form(exe);
+    let mut ending = Vec::new();
+    for pid in running(exe)? {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE;
+        let process = match open(pid, access) {
+            Ok(process) => process,
+            // It has ended meanwhile.
+            Err(e) if e.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) => continue,
+            Err(e) => return Err(e),
+        };
+        // It may have ended, and its id gone to another program. While the
+        // handle is open, that can't happen any more.
+        if !program_of(&process).is_ok_and(|p| same_form(&p) == place) {
+            continue;
+        }
+        // SAFETY: the process handle is open.
+        let refused = if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
+            Some(io::Error::last_os_error())
+        } else {
+            None
+        };
+        ending.push((process, refused));
+    }
+    let deadline = Instant::now() + patience;
+    for (process, refused) in ending {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match (wait(&process, left)?, refused) {
+            (true, _) => {}
+            // One that is already ending refuses too, so only now is this
+            // known to be an error.
+            (false, Some(e)) => return Err(e),
+            (false, None) => return Err(io::ErrorKind::TimedOut.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `process` ends within `patience`.
+fn wait(process: &OwnedHandle, patience: Duration) -> io::Result<bool> {
+    // u32::MAX would be no limit.
+    let ms = u32::try_from(patience.as_millis()).map_or(u32::MAX - 1, |ms| ms.min(u32::MAX - 1));
+    // SAFETY: the process handle is open.
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), ms) } {
+        WAIT_OBJECT_0 => Ok(true),
+        WAIT_TIMEOUT => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 /// One spelling for a path: links and short names resolved where the file
@@ -85,15 +145,18 @@ fn processes() -> io::Result<Vec<(u32, OsString)>> {
     Ok(found)
 }
 
-/// The program file `pid` runs.
-fn program_of(pid: u32) -> io::Result<PathBuf> {
+fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> io::Result<OwnedHandle> {
     // SAFETY: takes no pointers.
-    let raw = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    let raw = unsafe { OpenProcess(access, 0, pid) };
     if raw.is_null() {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: a new, valid handle that nothing else owns.
-    let process = unsafe { OwnedHandle::from_raw_handle(raw) };
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
+}
+
+/// The program file `process` runs.
+fn program_of(process: &OwnedHandle) -> io::Result<PathBuf> {
     // The longest path Windows has.
     let mut path = vec![0u16; 32_768];
     let mut len = path.len() as u32;
@@ -206,6 +269,7 @@ fn tcp_table<R: TcpRow>(family: u16) -> io::Result<Vec<R>> {
 #[cfg(test)]
 mod tests {
     use std::net::{TcpListener, TcpStream};
+    use std::process::{Child, Command, Stdio};
 
     use super::*;
 
@@ -218,6 +282,47 @@ mod tests {
         // The same name in another folder is another program.
         let elsewhere = std::env::temp_dir().join(me.file_name().unwrap());
         assert!(running(&elsewhere).unwrap().is_empty());
+    }
+
+    /// Not a test: what the programs run that the next one stops.
+    #[test]
+    #[ignore = "only sleeps, for stops_only_the_program_meant"]
+    fn runs_for_a_while() {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    #[test]
+    fn stops_only_the_program_meant() {
+        let dir = tempfile::tempdir().unwrap();
+        let start = |folder: &str| -> (PathBuf, Child) {
+            let folder = dir.path().join(folder);
+            std::fs::create_dir(&folder).unwrap();
+            let exe = folder.join("agent.exe");
+            std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+            let child = Command::new(&exe)
+                .args(["--ignored", "--exact", "process::tests::runs_for_a_while"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            (exe, child)
+        };
+        let (exe, mut meant) = start("it's here");
+        let (other_exe, mut other) = start("elsewhere");
+        let patience = Duration::from_secs(20);
+        let stopped = stop(&exe, patience);
+        let ended = meant.try_wait();
+        let other_runs = other.try_wait();
+        let again = stop(&exe, patience);
+        // Before anything can fail, so that none is left running.
+        let _ = meant.kill();
+        let _ = meant.wait();
+        let _ = other.kill();
+        let _ = other.wait();
+        stopped.unwrap();
+        assert_eq!(ended.unwrap().and_then(|s| s.code()), Some(1));
+        assert!(other_runs.unwrap().is_none(), "the other one ended too");
+        again.unwrap();
+        assert!(running(&other_exe).unwrap().is_empty());
     }
 
     #[tokio::test]
