@@ -1,7 +1,8 @@
 //! `gannet agent-busy`: whether an installed agent can be stopped without
-//! interrupting anything. The Windows installer asks before it replaces or
-//! removes the agent (`installer/windows/gannet.iss`), so the exit codes and
-//! the one line printed are for it.
+//! interrupting anything, and `gannet stop-agent`, which stops it. The
+//! Windows installer asks before it replaces or removes the agent, and then
+//! stops it (`installer/windows/gannet.iss`), so the exit codes and the one
+//! line printed are for it.
 
 use std::io;
 use std::path::Path;
@@ -47,6 +48,12 @@ pub async fn reason(agent: &Path, endpoint: &Endpoint) -> io::Result<Option<&'st
         }
     }
     Ok(None)
+}
+
+/// End the agents that run from the file `agent`, whatever they are doing;
+/// their copies go on when one starts again. Fine when none runs.
+pub fn stop(agent: &Path) -> io::Result<()> {
+    process::stop(agent, Duration::from_secs(20))
 }
 
 async fn ask(endpoint: &Endpoint) -> Result<Option<Busy>, ()> {

@@ -73,7 +73,8 @@ Name: "contextmenu"; Description: "Add ""Copy with gannet"" to the context menu 
 Name: "desktopicon"; Description: "Create a desktop icon"; Flags: unchecked
 
 [Files]
-; First, as an update unpacks it early to ask whether the agent is busy.
+; First, as an update unpacks it early to ask whether the agent is busy, and
+; to stop it.
 Source: "{#BinDir}\gannet.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\gannet-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#BinDir}\gannet-agent.exe"; DestDir: "{app}"; Flags: ignoreversion
@@ -151,20 +152,20 @@ end;
 
 // Stop the agent installed in {app}, and only that one (other agents, a
 // service or test agents elsewhere, keep running). Its copies continue
-// when it starts again.
-procedure StopInstalledAgent;
+// when it starts again. Gannet is the gannet.exe to do it with, which gives
+// up after a while. No Windows script does this: on some PCs, the program
+// that runs those hangs when it starts, and Setup would hang with it.
+procedure StopInstalledAgent(Gannet: String);
 var
   Code: Integer;
   Agent: String;
 begin
   Agent := ExpandConstant('{app}\gannet-agent.exe');
   if not FileExists(Agent) then Exit;
-  // Inside single quotes, PowerShell takes two for one.
-  StringChangeEx(Agent, #39, #39#39, True);
-  Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
-    '-NoProfile -NonInteractive -Command "Get-Process gannet-agent -ErrorAction SilentlyContinue | ' +
-    'Where-Object { $_.Path -eq ''' + Agent + ''' } | Stop-Process -Force"',
-    '', SW_HIDE, ewWaitUntilTerminated, Code);
+  if not Exec(Gannet, 'stop-agent "' + Agent + '"', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Log('Cannot run gannet stop-agent: ' + SysErrorMessage(Code))
+  else
+    Log(Format('gannet stop-agent ended with exit code %d', [Code]));
 end;
 
 function Given(Param: String): Boolean;
@@ -264,10 +265,12 @@ var
   Gannet, Why: String;
 begin
   Result := '';
+  Gannet := ExpandConstant('{tmp}\gannet.exe');
+  // The new one, as the installed one may not know how to stop the agent.
+  if FileExists(ExpandConstant('{app}\gannet-agent.exe')) then
+    ExtractTemporaryFile('gannet.exe');
   if not StopCopiesGiven and FileExists(ExpandConstant('{app}\gannet-agent.exe')) then
   begin
-    ExtractTemporaryFile('gannet.exe');
-    Gannet := ExpandConstant('{tmp}\gannet.exe');
     Why := BusyWith(Gannet);
     while Why <> '' do
     begin
@@ -294,7 +297,7 @@ begin
       end;
     end;
   end;
-  StopInstalledAgent;
+  StopInstalledAgent(Gannet);
   GoesAhead := True;
 end;
 
@@ -336,7 +339,7 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
-    StopInstalledAgent;
+    StopInstalledAgent(ExpandConstant('{app}\gannet.exe'));
   if CurUninstallStep = usPostUninstall then
     RemoveFromPath(ExpandConstant('{app}'));
 end;
