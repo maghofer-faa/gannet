@@ -11,6 +11,9 @@ pub mod aligned;
 pub mod awake;
 #[cfg(all(windows, feature = "paste"))]
 pub mod clipboard;
+#[cfg(all(target_os = "linux", feature = "paste"))]
+#[path = "clipboard_linux.rs"]
+pub mod clipboard;
 #[cfg(all(windows, feature = "context-menu"))]
 pub mod context_menu;
 pub mod direct;
@@ -24,6 +27,9 @@ pub mod logon;
 #[cfg(windows)]
 mod lsa;
 #[cfg(all(windows, feature = "paste"))]
+pub mod mark;
+#[cfg(all(target_os = "linux", feature = "paste"))]
+#[path = "mark_linux.rs"]
 pub mod mark;
 #[cfg(all(windows, feature = "context-menu"))]
 pub mod menu_entry;
@@ -40,6 +46,9 @@ pub mod process;
 #[cfg(windows)]
 pub mod service;
 #[cfg(all(windows, feature = "paste"))]
+pub mod tray;
+#[cfg(all(target_os = "linux", feature = "paste"))]
+#[path = "tray_linux.rs"]
 pub mod tray;
 
 pub use aligned::{ALIGN, AlignedBuf};

@@ -28,7 +28,7 @@ fn main() {
         eprintln!("{}", gannet_gui::args::USAGE);
         std::process::exit(2);
     };
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let pasted = paste_task(&args);
     let own = args.api.is_none();
     #[cfg(windows)]
@@ -46,7 +46,7 @@ fn main() {
     }
     // Pasted copies leave the notices to an open window; held until the
     // program ends.
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     let _mark = own.then(|| gannet_sys::mark::Mark::hold(gannet_gui::paste::WINDOW_MARK));
     #[cfg(windows)]
     if own && gannet_gui::paste::key_on() {
@@ -120,7 +120,7 @@ fn main() {
                     if let Some(job) = args.job {
                         view.open_detail(job, window, cx);
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     view.copy_here(pasted, window, cx);
                     view
                 })
@@ -131,12 +131,19 @@ fn main() {
 
 /// What is done without a window: such a task ends the program. Returns the
 /// files to begin a transfer with, if the window opens for some.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn paste_task(args: &Args) -> Vec<std::path::PathBuf> {
     use gannet_gui::paste;
     match &args.task {
         Task::Window | Task::StartAgent => return Vec::new(),
-        Task::Paste(folder) => paste::run(folder, args.api.as_deref()),
+        Task::Paste(folder) => {
+            // For scripts.
+            let arrived = paste::run(folder, args.api.as_deref());
+            std::process::exit(if arrived { 0 } else { 1 });
+        }
+        #[cfg(not(windows))]
+        Task::PasteKey => {}
+        #[cfg(windows)]
         Task::PasteKey => {
             if let Err(e) = paste::run_key(args.api.clone()) {
                 paste::tell(&format!(
@@ -145,10 +152,9 @@ fn paste_task(args: &Args) -> Vec<std::path::PathBuf> {
             }
         }
         Task::PasteSomewhere => match gannet_sys::clipboard::files() {
-            Ok(Some(files)) if args.api.is_some() || !paste::hand_to_window(&files.paths) => {
-                return files.paths;
-            }
-            Ok(Some(_)) => {}
+            #[cfg(windows)]
+            Ok(Some(files)) if args.api.is_none() && paste::hand_to_window(&files.paths) => {}
+            Ok(Some(files)) => return files.paths,
             Ok(None) => paste::tell("There are no files on the clipboard. Copy some first."),
             Err(e) => paste::tell(&format!("The clipboard can't be read: {e}")),
         },
