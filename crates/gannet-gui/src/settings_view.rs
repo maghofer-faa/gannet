@@ -65,6 +65,9 @@ pub struct SettingsPanel {
     /// The values as last read or saved, to tell unsaved changes.
     clean: Option<SettingsValues>,
     info: Option<AgentInfo>,
+    /// Why Ctrl+Shift+V couldn't be turned on or off.
+    #[cfg(windows)]
+    paste_error: Option<String>,
     /// Bumped on every load, so a late answer to an earlier one is ignored.
     generation: u64,
     _listen: Subscription,
@@ -106,6 +109,8 @@ impl SettingsPanel {
             saved: None,
             clean: None,
             info: None,
+            #[cfg(windows)]
+            paste_error: None,
             generation: 0,
             _listen: sub,
             _updates: watch_updates,
@@ -510,6 +515,7 @@ impl Render for SettingsPanel {
             .child(render_defaults(cx))
             .child(render_accent(cx))
             .child(render_graph(cx))
+            .children(self.render_paste(cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -707,6 +713,41 @@ fn render_graph(cx: &Context<'_, SettingsPanel>) -> AnyElement {
                 .on_click(|on: &bool, _, cx| prefs::update(cx, |p| p.no_smooth_graph = !on)),
         )
         .into_any_element()
+}
+
+impl SettingsPanel {
+    /// The shortcut that pastes with gannet. Applies at once.
+    #[cfg(windows)]
+    fn render_paste(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        let switch = gpui_kit::component::checkbox::Checkbox::new("settings-paste-key")
+            .label("Ctrl+Shift+V pastes with gannet")
+            .checked(crate::paste::key_on())
+            .on_click(cx.listener(|this, on: &bool, _, cx| {
+                this.paste_error = crate::paste::set_key(*on).err();
+                cx.notify();
+            }));
+        Some(
+            v_flex()
+                .gap_2()
+                .child(section_title(
+                    "Paste with gannet",
+                    "Copy files with Ctrl+C as usual, then press Ctrl+Shift+V in Explorer or \
+                     Arke: gannet copies them into the open folder. Ctrl+V stays as it is.",
+                    cx,
+                ))
+                .child(switch)
+                .when_some(self.paste_error.clone(), |this, e| {
+                    this.child(self.error_line("settings-paste-error".into(), e.into(), cx))
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// Only on Windows so far.
+    #[cfg(not(windows))]
+    fn render_paste(&self, _: &Context<'_, Self>) -> Option<AnyElement> {
+        None
+    }
 }
 
 /// Open the Settings sheet with the listen address unfolded.

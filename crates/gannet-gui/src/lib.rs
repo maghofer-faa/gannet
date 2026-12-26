@@ -11,6 +11,7 @@
 
 pub mod agent_link;
 pub mod agent_update;
+pub mod args;
 pub mod autostart;
 pub mod check_dialog;
 pub mod checksums_dialog;
@@ -27,6 +28,7 @@ pub mod jobs_view;
 pub mod model;
 pub mod new_copy;
 pub mod palette;
+pub mod paste;
 pub mod picker;
 pub mod pin;
 pub mod prefs;

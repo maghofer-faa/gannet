@@ -58,6 +58,24 @@ windows-sys = { version = "0.61", features = [
 compio = ["dep:compio-buf"]
 # The program behind an entry in Explorer's context menu (the window's).
 context-menu = ["dep:windows", "dep:windows-core"]
+# Pasting copied files with gannet (the window's): the clipboard, the shortcut
+# and the icon beside the clock.
+paste = [
+    "dep:windows",
+    "dep:windows-core",
+    "windows/Win32_Graphics_Gdi",
+    "windows/Win32_Security",
+    "windows/Win32_System_DataExchange",
+    "windows/Win32_System_LibraryLoader",
+    "windows/Win32_System_Memory",
+    "windows/Win32_System_Ole",
+    "windows/Win32_System_Registry",
+    "windows/Win32_System_Threading",
+    "windows/Win32_System_Variant",
+    "windows/Win32_UI_Accessibility",
+    "windows/Win32_UI_Input_KeyboardAndMouse",
+    "windows/Win32_UI_WindowsAndMessaging",
+]
 
 [dev-dependencies]
 tempfile = "3"

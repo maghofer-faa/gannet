@@ -74,7 +74,8 @@ Download gannet from the [releases page](https://github.com/maghofer/gannet/rele
 
 **Windows:** run `gannet-…-windows-x86_64-setup.exe`. Unless you untick them, it also
 adds the `gannet` command to PATH, starts gannet's background agent when you log in, and
-puts **Copy with gannet…** in the right-click menu of files and folders. To run gannet
+puts **Copy with gannet…** and **Paste with gannet** in the right-click menu of files
+and folders. To run gannet
 without installing it, unpack the `.zip` and open `gannet-gui.exe`.
 
 **Linux:** make the AppImage executable and open it:
