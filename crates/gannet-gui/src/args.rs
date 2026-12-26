@@ -34,6 +34,8 @@ pub struct Args {
 /// How the program is used.
 pub const USAGE: &str = if cfg!(windows) {
     "usage: gannet-gui [--api PATH] [--job ID | --paste [FOLDER] | --paste-key] | --start-agent"
+} else if cfg!(target_os = "linux") {
+    "usage: gannet-gui [--api PATH] [--job ID | --paste [FOLDER]] | --start-agent"
 } else {
     "usage: gannet-gui [--api PATH] [--job ID] | --start-agent"
 };
@@ -58,7 +60,7 @@ impl Args {
                 "--start-agent" if read.api.is_none() => read.task = Task::StartAgent,
                 "--job" => read.job = Some(args.next()?.to_str()?.parse().ok()?),
                 "--paste-key" if cfg!(windows) => read.task = Task::PasteKey,
-                "--paste" if cfg!(windows) => {
+                "--paste" if cfg!(any(windows, target_os = "linux")) => {
                     read.task = match args.next() {
                         Some(folder) => Task::Paste(folder_of(folder)),
                         None => Task::PasteSomewhere,
@@ -79,8 +81,8 @@ impl Args {
 /// what arrives is `D:"`. No name has a quote in it.
 fn folder_of(arg: OsString) -> PathBuf {
     match arg.to_str().and_then(|a| a.strip_suffix('"')) {
-        Some(cut) => format!("{cut}\\").into(),
-        None => arg.into(),
+        Some(cut) if cfg!(windows) => format!("{cut}\\").into(),
+        _ => arg.into(),
     }
 }
 
@@ -126,5 +128,16 @@ mod tests {
         assert_eq!(task(&["--paste-key"]), Some(Task::PasteKey));
         assert_eq!(task(&["-Embedding"]), Some(Task::Window));
         assert_eq!(task(&["--paste", "a", "b"]), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_paste_takes_a_folder_as_it_is_on_linux() {
+        let into = |p: &str| Some(Task::Paste(p.into()));
+        assert_eq!(task(&["--paste", "/data/reel 1"]), into("/data/reel 1"));
+        // A name may have a quote in it here.
+        assert_eq!(task(&["--paste", "/data/5\""]), into("/data/5\""));
+        assert_eq!(task(&["--paste"]), Some(Task::PasteSomewhere));
+        assert_eq!(task(&["--paste-key"]), None);
     }
 }

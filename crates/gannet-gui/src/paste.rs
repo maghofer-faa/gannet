@@ -98,28 +98,26 @@ pub fn arke_folder(state: &str, window: usize) -> Option<PathBuf> {
     Some(location.get("path")?.as_str()?.into())
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub use here::{run, tell};
 #[cfg(windows)]
-pub use here::{
-    change_keys, ensure_key, hand_to_window, key_on, press_key, run, run_key, set_key, tell,
-};
+pub use key::{change_keys, ensure_key, hand_to_window, key_on, press_key, run_key, set_key};
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 mod here {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
     use std::time::{Duration, Instant};
 
     use gannet_api::Endpoint;
     use gannet_api::v1::{JobRef, JobStatus};
     use gannet_sys::clipboard;
-    use gannet_sys::paste_key::Front;
     use gannet_sys::tray::Tray;
     use tokio_stream::StreamExt as _;
 
-    use super::{End, LOGON_NAME, WINDOW_MARK, arke_folder, end_of, spec};
+    use super::{End, WINDOW_MARK, end_of, spec};
     use crate::model::JobRow;
     use crate::prefs::{self, Prefs};
-    use crate::shortcut::Shortcut;
 
     /// A copy that is over sooner shows no icon.
     const ICON_AFTER: Duration = Duration::from_secs(2);
@@ -128,20 +126,24 @@ mod here {
     /// How long the icon stays for its notice.
     const NOTICE_STAYS: Duration = Duration::from_secs(15);
 
-    /// Say `text` in a small window of Windows' own.
+    /// Say `text` in a small window of Windows' own, or a notice on Linux.
     pub fn tell(text: &str) {
         gannet_sys::tray::tell("gannet", text);
     }
 
     /// Paste what is on the clipboard into `dest` and stay until that is
-    /// done. `api` is the agent's endpoint, if not the user's own.
-    pub fn run(dest: &Path, api: Option<&Path>) {
-        if let Err(why) = paste(dest, api) {
+    /// done. `api` is the agent's endpoint, if not the user's own. Returns
+    /// whether everything arrived.
+    pub fn run(dest: &Path, api: Option<&Path>) -> bool {
+        paste(dest, api).unwrap_or_else(|why| {
             tell(&why);
-        }
+            false
+        })
     }
 
-    fn paste(dest: &Path, api: Option<&Path>) -> Result<(), String> {
+    fn paste(dest: &Path, api: Option<&Path>) -> Result<bool, String> {
+        // The agent works in another folder.
+        let dest = &std::path::absolute(dest).map_err(|e| e.to_string())?;
         let files = clipboard::files()
             .map_err(|e| format!("The clipboard can't be read: {e}"))?
             .ok_or("There are no files on the clipboard. Copy some first.")?;
@@ -169,13 +171,12 @@ mod here {
             .build()
             .map_err(|e| e.to_string())?
             .block_on(copy(spec, &endpoint, api))
-            .map(|moved| {
-                if !(files.cut && moved) {
-                    return;
+            .inspect(|arrived| {
+                if files.cut && *arrived {
+                    // They are not there any more. If this fails, the next
+                    // paste says so.
+                    let _ = clipboard::clear(&files);
                 }
-                // They are not there any more. If this fails, the next paste
-                // says so.
-                let _ = clipboard::clear(&files);
             })
     }
 
@@ -281,18 +282,47 @@ mod here {
 
     /// Start this program again with `args`, and let its window come to the
     /// front.
-    fn start(
+    pub(super) fn start(
         api: Option<&Path>,
         args: impl IntoIterator<Item = std::ffi::OsString>,
     ) -> std::io::Result<()> {
-        let mut command = Command::new(std::env::current_exe()?);
+        let mut command = Command::new(this_program()?);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt as _;
+            // The terminal this was started from may close.
+            command.process_group(0);
+        }
         if let Some(api) = api {
             command.arg("--api").arg(api);
         }
-        let child = command.args(args).spawn()?;
-        gannet_sys::paste_key::let_to_front(child.id());
+        let _child = command.args(args).spawn()?;
+        #[cfg(windows)]
+        gannet_sys::paste_key::let_to_front(_child.id());
         Ok(())
     }
+
+    /// What starts this program. What is in an AppImage is gone once this one
+    /// ends.
+    fn this_program() -> std::io::Result<std::path::PathBuf> {
+        match std::env::var_os("APPIMAGE") {
+            Some(image) if cfg!(target_os = "linux") => Ok(image.into()),
+            _ => std::env::current_exe(),
+        }
+    }
+}
+
+/// The shortcut that pastes.
+#[cfg(windows)]
+mod key {
+    use std::path::{Path, PathBuf};
+
+    use gannet_sys::paste_key::Front;
+
+    use super::here::{start, tell};
+    use super::{LOGON_NAME, WINDOW_MARK, arke_folder};
+    use crate::prefs::{self, Prefs};
+    use crate::shortcut::Shortcut;
 
     /// The keys to wait for.
     fn keys_kept() -> Shortcut {

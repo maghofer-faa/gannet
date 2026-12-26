@@ -271,6 +271,10 @@ Ctrl+V stays as it is; you choose each time which of the two copies.
   in Settings › Context menu with
   `"%LOCALAPPDATA%\Programs\gannet\gannet-gui.exe" --paste {dir}`.
 
+On Linux there is no such shortcut or entry, but the same command. [Using gannet from
+scripts, shortcuts and file managers](scripting.md) shows how to put it on a key or in a
+file manager's menu.
+
 No window opens. If the copy takes longer than two seconds, an icon beside the clock
 shows how far it is; a click on it opens gannet. A copy uses the options new transfers
 start with, except that files that are there already and differ are never replaced
