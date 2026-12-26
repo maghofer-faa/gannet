@@ -65,6 +65,9 @@ pub struct SettingsPanel {
     /// The values as last read or saved, to tell unsaved changes.
     clean: Option<SettingsValues>,
     info: Option<AgentInfo>,
+    /// Why an entry couldn't be put into Explorer's menu, or taken out.
+    #[cfg(windows)]
+    menu_error: Option<String>,
     /// Why the shortcut that pastes couldn't be turned on, off or changed.
     #[cfg(windows)]
     paste_error: Option<String>,
@@ -112,6 +115,8 @@ impl SettingsPanel {
             saved: None,
             clean: None,
             info: None,
+            #[cfg(windows)]
+            menu_error: None,
             #[cfg(windows)]
             paste_error: None,
             #[cfg(windows)]
@@ -174,6 +179,7 @@ impl SettingsPanel {
         {
             self.choosing_keys = None;
             self.paste_error = None;
+            self.menu_error = None;
         }
         self.info = self.link.snapshot().info;
         cx.notify();
@@ -525,6 +531,7 @@ impl Render for SettingsPanel {
             .child(render_defaults(cx))
             .child(render_accent(cx))
             .child(render_graph(cx))
+            .children(self.render_menu(cx))
             .children(self.render_paste(cx))
             .child(
                 v_flex()
@@ -726,6 +733,49 @@ fn render_graph(cx: &Context<'_, SettingsPanel>) -> AnyElement {
 }
 
 impl SettingsPanel {
+    /// gannet's entries in Explorer's context menu. Apply at once.
+    #[cfg(windows)]
+    fn render_menu(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
+        use crate::explorer_menu::{COPY, PASTE};
+        let entries = [
+            ("copy", COPY, "for files and folders"),
+            ("paste", PASTE, "for folders, drives and the space in them"),
+        ];
+        let entries = entries.map(|(id, entry, place)| {
+            gpui_kit::component::checkbox::Checkbox::new(SharedString::from(format!(
+                "settings-menu-{id}"
+            )))
+            .label(format!("{} ({place})", entry.text))
+            .checked(entry.is_on())
+            .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                let done = crate::explorer_menu::set(&entry, *on);
+                this.menu_error = done.err().map(|e| format!("Couldn't change the menu: {e}"));
+                cx.notify();
+            }))
+        });
+        Some(
+            v_flex()
+                .gap_2()
+                .child(section_title(
+                    "Right-click menu",
+                    "What gannet adds to the menu of Explorer and of other file managers that \
+                     show the same entries. Windows 11 has them under Show more options.",
+                    cx,
+                ))
+                .children(entries)
+                .when_some(self.menu_error.clone(), |this, e| {
+                    this.child(self.error_line("settings-menu-error".into(), e.into(), cx))
+                })
+                .into_any_element(),
+        )
+    }
+
+    /// Only on Windows so far.
+    #[cfg(not(windows))]
+    fn render_menu(&self, _: &Context<'_, Self>) -> Option<AnyElement> {
+        None
+    }
+
     /// The shortcut that pastes with gannet. Applies at once.
     #[cfg(windows)]
     fn render_paste(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {

@@ -104,27 +104,35 @@ Name: "{autodesktop}\gannet"; Filename: "{app}\gannet-gui.exe"; Tasks: desktopic
 ; hidden and exits.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "gannet agent"; ValueData: """{app}\gannet-gui.exe"" --start-agent"; Flags: uninsdeletevalue; Tasks: agentlogon
 ; The context menu, for this user or for everyone. Unticked in a later Setup,
-; it goes away.
+; it goes away, unless gannet's settings turned it on. What they turned off
+; stays hidden: a value in the user's key does that (LegacyDisable), and
+; nothing here removes it (crates/gannet-sys/src/menu_entry.rs).
 Root: HKA; Subkey: "{#MenuKey}"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Copy with gannet…"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "{#MenuKey}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
 Root: HKA; Subkey: "{#MenuKey}"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"; Tasks: contextmenu
 Root: HKA; Subkey: "{#MenuKey}\command"; ValueType: string; ValueName: "DelegateExecute"; ValueData: "{#MenuClass}"; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}"; ValueType: string; ValueData: "Copy with gannet"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}\LocalServer32"; ValueType: string; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
-Root: HKA; Subkey: "{#MenuKey}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
-Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
+Root: HKA; Subkey: "{#MenuKey}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu; Check: not FromSettings('{#MenuKey}')
+Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu; Check: not FromSettings('{#MenuKey}')
 Root: HKA; Subkey: "{#PasteFolder}"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Paste with gannet"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "{#PasteFolder}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
 Root: HKA; Subkey: "{#PasteFolder}\command"; ValueType: string; ValueData: """{app}\gannet-gui.exe"" --paste ""%V"""; Tasks: contextmenu
-Root: HKA; Subkey: "{#PasteFolder}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
+Root: HKA; Subkey: "{#PasteFolder}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu; Check: not FromSettings('{#PasteFolder}')
 Root: HKA; Subkey: "{#PasteInside}"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Paste with gannet"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "{#PasteInside}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
 Root: HKA; Subkey: "{#PasteInside}\command"; ValueType: string; ValueData: """{app}\gannet-gui.exe"" --paste ""%V"""; Tasks: contextmenu
-Root: HKA; Subkey: "{#PasteInside}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
+Root: HKA; Subkey: "{#PasteInside}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu; Check: not FromSettings('{#PasteInside}')
 Root: HKA; Subkey: "{#PasteDrive}"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Paste with gannet"; Flags: uninsdeletekey; Tasks: contextmenu
 Root: HKA; Subkey: "{#PasteDrive}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
 Root: HKA; Subkey: "{#PasteDrive}\command"; ValueType: string; ValueData: """{app}\gannet-gui.exe"" --paste ""%V"""; Tasks: contextmenu
-Root: HKA; Subkey: "{#PasteDrive}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
+Root: HKA; Subkey: "{#PasteDrive}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu; Check: not FromSettings('{#PasteDrive}')
+; What Settings turned on or off goes with an uninstall too.
+Root: HKCU; Subkey: "{#MenuKey}"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "Software\Classes\CLSID\{#MenuClass}"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "{#PasteFolder}"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "{#PasteInside}"; ValueType: none; Flags: uninsdeletekey dontcreatekey
+Root: HKCU; Subkey: "{#PasteDrive}"; ValueType: none; Flags: uninsdeletekey dontcreatekey
 Root: HKCU; Subkey: "{#RunKey}"; ValueType: none; ValueName: "{#PasteKeyName}"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
@@ -193,6 +201,12 @@ begin
     Log('Cannot run gannet stop-agent: ' + SysErrorMessage(Code))
   else
     Log(Format('gannet stop-agent ended with exit code %d', [Code]));
+end;
+
+// Whether gannet's settings put the entry in Key into the context menu.
+function FromSettings(Key: String): Boolean;
+begin
+  Result := RegValueExists(HKEY_CURRENT_USER, Key, 'FromSettings');
 end;
 
 // Whether Ctrl+Shift+V is on in gannet's settings.

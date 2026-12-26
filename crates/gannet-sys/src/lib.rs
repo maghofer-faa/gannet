@@ -31,6 +31,8 @@ pub mod mark;
 #[cfg(all(target_os = "linux", feature = "paste"))]
 #[path = "mark_linux.rs"]
 pub mod mark;
+#[cfg(all(windows, feature = "context-menu"))]
+pub mod menu_entry;
 pub mod meta;
 pub mod net;
 #[cfg(all(windows, feature = "paste"))]
