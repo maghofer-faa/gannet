@@ -20,8 +20,8 @@ use gannet_api::v1::{
 use gannet_api::v1::{
     AgentSettings, ConflictPolicy, DeviceAddress, DeviceList, GetAgentInfoRequest,
     GetSettingsRequest, JobFiles, JobFilesRequest, JobRef, JobRefs, LeftOut, ListDevicesRequest,
-    ListJobsRequest, PeerDir, PeerDirRequest, PeerRef, ResolveConflictsRequest, SubmitJobRequest,
-    Visibility,
+    ListJobsRequest, PeerDir, PeerDirRequest, PeerRef, QuitRequest, ResolveConflictsRequest,
+    SubmitJobRequest, UpdateSettingsResponse, Visibility,
 };
 use gannet_api::v1::{
     CheckFilesRequest, CheckPlan, ChecksumsPlan, PlanCheckRequest, PlanChecksumsRequest,
@@ -122,6 +122,8 @@ pub enum Command {
     UpdateSettings(Box<AgentSettings>, oneshot::Sender<SaveResult>),
     /// Make this PC visible or not; the answer is where it listens now.
     SetVisible(bool, oneshot::Sender<Result<String, String>>),
+    /// Stop the agent.
+    Quit(oneshot::Sender<Result<(), String>>),
     /// Add (true) or forget (false) a device by address.
     Device(bool, String, oneshot::Sender<Result<DeviceList, String>>),
     /// Send, accept, decline or take back a drop; the answer is the job
@@ -374,6 +376,40 @@ impl AgentLink {
             .send(Command::UpdateSettings(Box::new(settings), tx))
         {
             let _ = tx.send(Err(SaveError::general(LINK_ENDED)));
+        }
+        rx
+    }
+
+    /// Change the agent's settings file: read it fresh (another part of the
+    /// window may have saved since), apply `change`, save. The answer has the
+    /// settings as saved.
+    pub fn change_settings(
+        &self,
+        change: impl FnOnce(&mut AgentSettings) + 'static,
+    ) -> impl Future<Output = Result<UpdateSettingsResponse, String>> + 'static {
+        const NO_ANSWER: &str = "the agent did not answer";
+        let (fresh, link) = (self.settings(), self.clone());
+        async move {
+            let mut settings = fresh.await.map_err(|_| NO_ANSWER)??;
+            change(&mut settings);
+            let mut saved = link
+                .update_settings(settings.clone())
+                .await
+                .map_err(|_| NO_ANSWER)?
+                .map_err(|e| e.message)?;
+            saved.settings.get_or_insert(settings);
+            Ok(saved)
+        }
+    }
+
+    /// Stop the agent. The channel gets why it doesn't, or that it does: its
+    /// copies wind down first.
+    pub fn quit_agent(&self) -> oneshot::Receiver<Result<(), String>> {
+        let (tx, rx) = oneshot::channel();
+        if let Err(mpsc::error::SendError(Command::Quit(tx))) =
+            self.commands.send(Command::Quit(tx))
+        {
+            let _ = tx.send(Err(LINK_ENDED.into()));
         }
         rx
     }
@@ -845,6 +881,16 @@ async fn serve(
                     // The header and Remote show the change at once.
                     info_tick.reset_immediately();
                 }
+                Command::Quit(reply) => {
+                    let mut c = client.clone();
+                    let answer =
+                        tokio::time::timeout(CALL_TIMEOUT, c.quit(QuitRequest {})).await;
+                    let _ = reply.send(match answer {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(status)) => Err(gannet_api::status_text(&status)),
+                        Err(_) => Err("the agent did not answer in time".into()),
+                    });
+                }
                 Command::Device(add, address, reply) => {
                     let mut c = client.clone();
                     let request = DeviceAddress { address };
@@ -1161,6 +1207,9 @@ fn drain(
                 let _ = reply.send(Err(SaveError::general(why)));
             }
             Command::SetVisible(_, reply) => {
+                let _ = reply.send(Err(why.to_owned()));
+            }
+            Command::Quit(reply) => {
                 let _ = reply.send(Err(why.to_owned()));
             }
             Command::Device(_, _, reply) => {

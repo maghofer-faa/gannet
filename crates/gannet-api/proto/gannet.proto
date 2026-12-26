@@ -78,6 +78,10 @@ service Agent {
   // saved listen address or 0.0.0.0:7700) or not; kept across restarts.
   // Copies already running carry on either way.
   rpc SetVisible(Visibility) returns (Visibility);
+  // Stop the agent. Running copies stop too, and the next start goes on with
+  // those that allow it. Refused (FAILED_PRECONDITION) by a Windows service:
+  // those are stopped by Windows.
+  rpc Quit(QuitRequest) returns (QuitResponse);
   // The devices this PC trusts (trusted.toml), by name.
   rpc ListTrusted(ListTrustedRequest) returns (TrustedList);
   // Stop trusting a device; it loses access to exports for trusted devices
@@ -530,6 +534,10 @@ message Visibility {
   string listen = 2;
 }
 
+message QuitRequest {}
+
+message QuitResponse {}
+
 message ListDevicesRequest {
   // Wait (a few seconds at most) for the PCs asked by address to answer.
   // Without it they are asked in the background and show a call later.
@@ -706,6 +714,9 @@ message AgentSettings {
   // Only copy to and from other PCs encrypted. UpdateSettings: stays as it
   // is when not given (by a client older than this field).
   optional bool encrypt = 9;
+  // Keep the PC from going to sleep by itself while files are copied.
+  // UpdateSettings: stays as it is when not given.
+  optional bool keep_awake = 10;
 }
 
 message UpdateSettingsResponse {

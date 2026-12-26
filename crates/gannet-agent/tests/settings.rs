@@ -14,7 +14,7 @@ use gannet_api::tonic::transport::Channel;
 use gannet_api::v1::agent_client::AgentClient;
 use gannet_api::v1::{
     AgentSettings, Export, GetAgentInfoRequest, GetSettingsRequest, JobRef, JobState, JobStatus,
-    ListJobsRequest, SubmitJobRequest, Visibility,
+    ListJobsRequest, QuitRequest, SubmitJobRequest, Visibility,
 };
 use gannet_api::{Endpoint, SettingField};
 use gannet_core::sender::{Sender, SenderConfig};
@@ -508,6 +508,49 @@ async fn this_pc_has_a_stable_two_word_name_that_can_be_changed() {
     // The next start is the same PC.
     let again = Identity::load_or_create(&state).unwrap();
     assert_eq!(again.fingerprint(), identity.fingerprint());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keeping_the_pc_awake_can_be_turned_off_and_on() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let svc = AgentService::builder(tmp.path()).build();
+    let (client, stop) = serve(svc, &endpoint(tmp.path(), "a")).await;
+    let set = |keep_awake: Option<bool>| {
+        let mut client = client.clone();
+        async move {
+            let settings = AgentSettings {
+                keep_awake,
+                ..Default::default()
+            };
+            client.update_settings(settings).await.unwrap();
+            let now = client.get_settings(GetSettingsRequest {}).await.unwrap();
+            now.into_inner().keep_awake
+        }
+    };
+    let file = || Settings::load(&tmp.path().join(FILE_NAME)).unwrap();
+
+    assert_eq!(set(None).await, Some(true), "on by default");
+    assert_eq!(set(Some(false)).await, Some(false));
+    assert_eq!(file().keep_awake, Some(false));
+    // A client that doesn't know the setting leaves it alone.
+    assert_eq!(set(None).await, Some(false));
+    assert_eq!(set(Some(true)).await, Some(true));
+    assert_eq!(file().keep_awake, None);
+    stop.send(()).unwrap();
+}
+
+/// Windows stops its services itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_is_not_stopped_by_a_client() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+    let svc = AgentService::builder(tmp.path())
+        .service("gannet-agent", tmp.path().join("agent.log"))
+        .build();
+    let (mut client, stop) = serve(svc, &endpoint(tmp.path(), "a")).await;
+    let err = client.quit(QuitRequest {}).await.unwrap_err();
+    assert_eq!(err.code(), Code::FailedPrecondition);
+    assert!(err.message().contains("gannet-agent"), "{err}");
+    stop.send(()).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -14,6 +14,27 @@ use std::time::{Duration, Instant};
 
 use gannet_api::Endpoint;
 
+/// What Windows starts the agent under at logon. The installer knows it too
+/// (`installer/windows/gannet.iss`).
+#[cfg(windows)]
+pub const LOGON_NAME: &str = "gannet agent";
+
+/// Whether the agent starts when this user logs in.
+#[cfg(windows)]
+pub fn at_logon() -> bool {
+    gannet_sys::logon::has(LOGON_NAME)
+}
+
+/// Start it at each logon from now on, or no longer. One that runs goes on.
+#[cfg(windows)]
+pub fn set_at_logon(on: bool) -> std::io::Result<()> {
+    if !on {
+        return gannet_sys::logon::remove(LOGON_NAME);
+    }
+    let exe = std::env::current_exe()?;
+    gannet_sys::logon::set(LOGON_NAME, &format!("\"{}\" --start-agent", exe.display()))
+}
+
 /// How long to wait for a started agent to answer.
 const ANSWER_WITHIN: Duration = Duration::from_secs(3);
 
@@ -121,6 +142,14 @@ pub fn ensure_agent(endpoint: &Endpoint) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The installer adds and removes the same value.
+    #[cfg(windows)]
+    #[test]
+    fn the_installer_knows_the_name() {
+        let iss = include_str!("../../../installer/windows/gannet.iss");
+        assert!(iss.contains(&format!("#define AgentName \"{LOGON_NAME}\"")));
+    }
 
     #[test]
     fn nothing_answers_on_an_unused_endpoint() {
