@@ -567,8 +567,11 @@ async fn install(
     cx.update(|cx| prefs::update(cx, |p| p.update_begun = Some(version)));
     let (installer, file) = (installer.clone(), file.to_owned());
     let run = cx.background_executor();
+    // On Linux the next window is there before this one has closed.
+    crate::one_window::give_way(true);
     let went = run.spawn(async move { installer.install(&file) }).await;
     if went != Installed::Done {
+        crate::one_window::give_way(false);
         cx.update(|cx| prefs::update(cx, |p| p.update_begun = None));
     }
     went

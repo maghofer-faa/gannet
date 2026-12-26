@@ -987,6 +987,32 @@ impl JobsView {
         .detach();
     }
 
+    /// Show what each start of gannet asks of the window that is open (see
+    /// [`crate::one_window`]), and bring it to the front.
+    pub fn show_what_comes(
+        &mut self,
+        mut asks: tokio::sync::mpsc::UnboundedReceiver<crate::one_window::Ask>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            while let Some(ask) = asks.recv().await {
+                let shown = this.update_in(cx, |this, window, cx| {
+                    if let Some(job) = ask.job {
+                        this.open_detail(job, window, cx);
+                    }
+                    let files = ask.files.into_iter().map(Into::into).collect();
+                    this.copy_here(files, window, cx);
+                    window.activate_window();
+                });
+                if shown.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     /// The draft shown, if nothing was set in it, gives way to a new one.
     fn drop_empty_draft(&mut self, cx: &mut Context<'_, Self>) {
         let Some(id) = self.panel_draft else { return };

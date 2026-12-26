@@ -77,6 +77,9 @@ the `AppId` in both `installer/windows/gannet.iss` and
 The file names and the `AppId` are what installed versions look for. If they
 change, those versions can no longer update themselves.
 
+A build of the window run without `--api` only brings an installed gannet to the front
+if that is open. Close it first, or give the build an agent of its own.
+
 ## Release
 
 Set `version` in `Cargo.toml`, merge, then push a version tag from main:

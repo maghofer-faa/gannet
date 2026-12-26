@@ -50,6 +50,11 @@ pub mod tray;
 #[cfg(all(target_os = "linux", feature = "paste"))]
 #[path = "tray_linux.rs"]
 pub mod tray;
+#[cfg(all(windows, feature = "paste"))]
+pub mod word;
+#[cfg(all(target_os = "linux", feature = "paste"))]
+#[path = "word_linux.rs"]
+pub mod word;
 
 pub use aligned::{ALIGN, AlignedBuf};
 pub use direct::{DirectFile, IoMode, is_network_path};

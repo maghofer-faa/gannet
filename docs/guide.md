@@ -281,16 +281,18 @@ scripts, shortcuts and file managers](scripting.md) shows how to put it on a key
 file manager's menu.
 
 No window opens. If the copy takes longer than two seconds, an icon beside the clock
-shows how far it is; a click on it opens gannet. A copy uses the options new transfers
+shows how far it is; a click on it opens gannet, or brings the window that is open to
+the front. A copy uses the options new transfers
 start with, except that files that are there already and differ are never replaced
 without asking: they stay as they are, and gannet opens when the rest is copied and
 asks. It also opens if something failed. Files cut with Ctrl+X are moved: gannet deletes
 the originals after it has read the copies back. Within one drive, Ctrl+V moves faster,
 as it only renames.
 
-`gannet-gui --api PATH` talks to an agent on another pipe or socket; the context
-menu does not reach such a window. `gannet-gui --job ID` opens with that transfer
-selected. Recent senders are offered as shortcuts
+There is one window: starting `gannet-gui` again brings it to the front (some Linux
+desktops only highlight it in the panel). `gannet-gui --job ID` selects that transfer in
+it. `gannet-gui --api PATH` talks to an agent on another pipe or socket and always opens
+a window of its own, which the context menu does not reach. Recent senders are offered as shortcuts
 (kept in `%LOCALAPPDATA%\gannet\gui\recent-peers.txt`, or
 `~/.local/state/gannet/gui/` elsewhere). In the same folder, `favorites.txt`
 keeps the favorites, one path per line, and `prefs.txt` the window's place and

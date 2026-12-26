@@ -117,6 +117,7 @@ mod here {
 
     use super::{End, WINDOW_MARK, end_of, spec};
     use crate::model::JobRow;
+    use crate::one_window::{self, Ask};
     use crate::prefs::{self, Prefs};
 
     /// A copy that is over sooner shows no icon.
@@ -271,8 +272,16 @@ mod here {
         format!("gannet: {}\n{}", JobRow::new(job, false).progress, job.dest)
     }
 
-    /// Open gannet's window, with transfer `job` if one is given.
+    /// Open gannet's window, or bring the one that is open to the front, with
+    /// transfer `job` if one is given.
     fn open_window(api: Option<&Path>, job: Option<u64>) -> std::io::Result<()> {
+        let ask = Ask {
+            job,
+            ..Ask::default()
+        };
+        if api.is_none() && one_window::hand_over(&ask) {
+            return Ok(());
+        }
         let mut args: Vec<std::ffi::OsString> = Vec::new();
         if let Some(job) = job {
             args.extend(["--job".into(), job.to_string().into()]);
