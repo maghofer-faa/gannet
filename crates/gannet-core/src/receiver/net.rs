@@ -15,7 +15,8 @@
 //! matched to journal rows by path, so files added or removed at the source
 //! (which renumber the sender's IDs) do not confuse resume. A row whose
 //! size or mtime changed at the source, and every `Failed` row, is reset and
-//! fetched again; unchanged `Committed` rows are skipped.
+//! fetched again; unchanged `Committed` rows are skipped, unless
+//! the file at the destination is no longer the one copied.
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};

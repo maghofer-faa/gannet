@@ -354,6 +354,38 @@ async fn conflicts_of_a_local_folder_copy_resolve_into_the_same_folder() {
         vec![1u8; 5000]
     );
     assert!(!dest.join("reel1").join("reel1").exists());
+
+    // Changed at the target since: that is a new question, which the answer
+    // from before doesn't settle.
+    let there = dest.join("reel1").join("a.dpx");
+    std::fs::write(&there, b"edited").unwrap();
+    let id = c
+        .submit_job(SubmitJobRequest {
+            local_source: reel.display().to_string(),
+            dest: dest.display().to_string(),
+            on_conflict: ConflictPolicy::Ask as i32,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    let s = last_status(&mut c, id).await;
+    assert_eq!(s.conflicts, ["a.dpx"], "{s:?}");
+    assert_eq!(std::fs::read(&there).unwrap(), b"edited");
+    let again = c
+        .resolve_conflicts(ResolveConflictsRequest {
+            job: id,
+            decision: ConflictPolicy::Overwrite as i32,
+            paths: vec![],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .id;
+    let s = last_status(&mut c, again).await;
+    assert_eq!(s.state, JobState::Done as i32, "{s:?}");
+    assert_eq!(std::fs::read(&there).unwrap(), vec![1u8; 5000]);
 }
 
 async fn submit(c: &mut AgentClient<Channel>, source: &Path, dest: &Path) -> u64 {

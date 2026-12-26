@@ -5,9 +5,30 @@
 use std::sync::atomic::AtomicBool;
 
 use gannet_core::Error;
+use gannet_core::journal::Journal;
+use gannet_core::lifecycle::FileState;
 use gannet_core::receiver::{OnConnected, OnEnded, Target, TargetOptions, receive_all};
 
 use super::*;
+
+/// Forget the decisions about files that were copied since. Each was about the
+/// file found there then: one that somebody changes later is a new question.
+fn forget_used_decisions(path: &Path, journal: &mut SqliteJournal) -> Result<(), String> {
+    let mut decisions = load_decisions(path);
+    if decisions.is_empty() {
+        return Ok(());
+    }
+    let before = decisions.len();
+    for r in journal.records().map_err(|e| e.to_string())? {
+        if r.state == FileState::Committed {
+            decisions.remove(&r.entry.rel_path);
+        }
+    }
+    if decisions.len() == before {
+        return Ok(());
+    }
+    save_decisions(path, &decisions).map_err(|e| format!("cannot save decisions: {e}"))
+}
 
 /// Whether a copy that broke off is tried again by itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -279,8 +300,13 @@ impl Copying {
         if let Some(dir) = journal.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("state dir: {e}"))?;
         }
+        let mut journal = SqliteJournal::open(&journal).map_err(|e| e.to_string())?;
+        forget_used_decisions(
+            &AgentService::decisions_path(&self.inner, &job.key),
+            &mut journal,
+        )?;
         Ok(Opened {
-            journal: SqliteJournal::open(&journal).map_err(|e| e.to_string())?,
+            journal,
             fs: StdFs::new(dest),
             sink: DirectSink::new(dest, WRITE_BLOCK),
         })

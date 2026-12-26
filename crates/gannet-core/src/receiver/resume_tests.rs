@@ -328,6 +328,18 @@ fn committed_file_deleted_from_destination_is_refetched() {
 }
 
 #[test]
+fn committed_file_changed_at_the_destination_is_refetched() {
+    let mut w = World::new(&[100, 200], 64);
+    w.run().unwrap();
+    let path = w.entries[1].final_path().to_string();
+    w.fs.write_at(&path, 0, &[1, 2, 3]).unwrap();
+    w.fs.set_meta(&path, 5, &Default::default()).unwrap();
+    let report = w.run().unwrap();
+    assert_eq!((report.verified, report.skipped), (1, 1));
+    w.assert_done("changed");
+}
+
+#[test]
 fn journal_rejects_illegal_transitions() {
     let mut j = MemJournal::default();
     let e = ManifestEntry {
