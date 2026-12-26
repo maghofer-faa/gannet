@@ -8,12 +8,12 @@
 //! commits: `Verified`, `Committing`, rename, directory sync, mtime,
 //! `Committed`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use super::commit::recover;
+use super::commit::{as_copied, recover};
 use super::net::{
     ConflictDetail, Event, FinishedFile, OnFinished, Progress, ReceiveConfig, ReceiveReport,
     SourceHashes, Stop, TargetOptions, lock,
@@ -246,8 +246,9 @@ impl<J: Journal, F: DestFs> Run<'_, J, F> {
     fn keep(&mut self, rx: &mpsc::Receiver<Kept>) -> Result<()> {
         // Settle anything a crash left in flight; the manifest is matched
         // against the journal batch by batch as it streams in.
-        recover(self.keeper.journal, self.keeper.fs)?;
+        let in_doubt = recover(self.keeper.journal, self.keeper.fs)?;
         let mut planner = Planner::new(self.keeper.journal)?;
+        planner.in_doubt = in_doubt;
         // Read while gathering a commit group, handled next.
         let mut held = None;
         while let Some(kept) = held.take().or_else(|| rx.recv().ok()) {
@@ -349,6 +350,7 @@ impl<J: Journal, F: DestFs> Run<'_, J, F> {
 
     /// What of `entries` this target lacks.
     fn plan(&mut self, planner: &mut Planner, entries: &[ManifestEntry]) -> Result<Vec<Plan>> {
+        self.changed_since(planner, entries)?;
         let progress = &*self.keeper.target.progress;
         let (plans, mut skipped, clashes) = planner.batch(self.keeper.journal, entries)?;
         Progress::add(&progress.files_failed, clashes.len() as u64);
@@ -368,6 +370,27 @@ impl<J: Journal, F: DestFs> Run<'_, J, F> {
         Progress::add(&progress.bytes_skipped, total - pending);
         self.report.skipped += skipped;
         Ok(plans)
+    }
+
+    /// Files of `entries` that an earlier run copied and somebody changed at
+    /// the destination since are to be copied again: the conflict policy then
+    /// decides, as for any other file there.
+    fn changed_since(&mut self, planner: &mut Planner, entries: &[ManifestEntry]) -> Result<()> {
+        let mut changed = Vec::new();
+        for entry in entries {
+            let Some(row) = planner.in_doubt(entry) else {
+                continue;
+            };
+            // Each is read as a whole.
+            if self.keeper.target.progress.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
+            if !as_copied(self.keeper.fs, row)? {
+                row.state = FileState::Pending;
+                changed.push((row.entry.id, FileState::Pending, None));
+            }
+        }
+        self.keeper.journal.set_states(&changed)
     }
 
     /// Apply the conflict policy to files about to be fetched whose final
@@ -644,6 +667,8 @@ pub(super) struct Planner {
     rows: Vec<FileRecord>,
     by_path: HashMap<String, usize>,
     next_id: FileId,
+    /// What [`recover`] says may have changed at the destination.
+    in_doubt: HashSet<FileId>,
     /// Every path of this run's manifest, by how the destination compares
     /// names (case-insensitively on Windows and macOS), with the path as
     /// listed: a second file under the same name would share the first
@@ -675,8 +700,17 @@ impl Planner {
             rows,
             by_path,
             next_id,
+            in_doubt: HashSet::new(),
             seen: HashMap::new(),
         })
+    }
+
+    /// The row of `entry`, if that file was copied as it is now at the source,
+    /// but may have changed at the destination.
+    fn in_doubt(&mut self, entry: &ManifestEntry) -> Option<&mut FileRecord> {
+        let row = &mut self.rows[*self.by_path.get(&entry.rel_path)?];
+        let same = row.entry.size == entry.size && row.entry.mtime == entry.mtime;
+        (same && self.in_doubt.contains(&row.entry.id)).then_some(row)
     }
 
     /// Plan a manifest batch. Returns the files to fetch (in manifest

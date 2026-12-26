@@ -1169,6 +1169,87 @@ fn conflict_ask_waits_for_a_decision_per_file() {
     assert_eq!(dst_bytes(&e, "r/c.dpx"), b"third");
 }
 
+/// A finished copy of `r/a.dpx` and `r/b.dpx`, with `b` changed at the
+/// destination since.
+fn edited_env(edit: &[u8]) -> (Env, MemJournal) {
+    let e = env(&[("r/a.dpx", 3000), ("r/b.dpx", 4000)]);
+    let mut j = MemJournal::default();
+    assert_eq!(e.run(&mut j, 2).unwrap().verified, 2);
+    put_dst(&e, "r/b.dpx", edit, false);
+    (e, j)
+}
+
+#[test]
+fn a_file_changed_at_the_destination_since_is_up_to_the_policy() {
+    // Of another size, and of the same.
+    for edit in [b"edited".to_vec(), vec![7u8; 4000]] {
+        for policy in [ConflictPolicy::SkipIdentical, ConflictPolicy::Overwrite] {
+            let (e, mut j) = edited_env(&edit);
+            let r = run_policy(&e, &mut j, policy);
+            assert_eq!((r.verified, r.skipped), (1, 1), "{policy:?}");
+            e.assert_mirrored();
+            let r = run_policy(&e, &mut j, policy);
+            assert_eq!((r.verified, r.skipped), (0, 2), "{policy:?}");
+        }
+
+        let (e, mut j) = edited_env(&edit);
+        for _ in 0..2 {
+            let r = run_policy(&e, &mut j, ConflictPolicy::Skip);
+            assert_eq!((r.verified, r.skipped), (0, 1));
+            assert_eq!(r.kept, ["r/b.dpx"]);
+            let r = run_policy(&e, &mut j, ConflictPolicy::Ask);
+            assert_eq!((r.verified, r.skipped), (0, 1));
+            assert_eq!(r.conflicts, ["r/b.dpx"]);
+            assert_eq!(dst_bytes(&e, "r/b.dpx"), edit);
+        }
+
+        let r = run_policy(&e, &mut j, ConflictPolicy::Rename);
+        assert_eq!((r.verified, r.skipped), (1, 1));
+        assert_eq!(dst_bytes(&e, "r/b.dpx"), content("r/b.dpx", 4000));
+        assert_eq!(dst_bytes(&e, "r/b (old).dpx"), edit);
+    }
+}
+
+/// Some disks don't keep times, and some programs change nothing else.
+#[test]
+fn a_copied_file_with_another_time_only_is_still_done() {
+    for policy in [
+        ConflictPolicy::SkipIdentical,
+        ConflictPolicy::Overwrite,
+        ConflictPolicy::Ask,
+        ConflictPolicy::Rename,
+    ] {
+        let (e, mut j) = edited_env(&content("r/b.dpx", 4000));
+        let r = run_policy(&e, &mut j, policy);
+        assert_eq!((r.verified, r.skipped), (0, 2), "{policy:?}");
+        assert!(r.conflicts.is_empty() && r.renamed.is_empty());
+    }
+}
+
+/// Only what a run copies is looked at: the rest is none of its business.
+#[test]
+fn a_changed_file_that_the_filter_leaves_out_stays_as_it_is() {
+    let (e, mut j) = edited_env(b"edited");
+    let cfg = ReceiveConfig {
+        streams: 2,
+        filter: crate::filter::Filter {
+            exclude: vec![crate::filter::Glob::new("b.dpx").unwrap()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let r = receive(
+        &e.remote(),
+        &mut j,
+        &mut StdFs::new(&e.dst),
+        &DirectSink::new(&e.dst, 8192),
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!((r.verified, r.skipped, r.filtered), (0, 1, 1));
+    assert_eq!(dst_bytes(&e, "r/b.dpx"), b"edited");
+}
+
 #[test]
 fn compare_by_hash_looks_at_contents_not_times() {
     // a.dpx: same size and time, other bytes -> differs by hash.
