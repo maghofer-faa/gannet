@@ -223,6 +223,8 @@ speed on common networks ([details](docs/guide.md#encryption)).
 
 - The [guide](docs/guide.md) covers filters, existing files, sharing, trust, all settings
   and running the agent as a service.
+- [Using gannet from scripts](docs/scripting.md) shows how to paste with gannet from a
+  keyboard shortcut or a file manager's menu on Linux, and how to copy in a script.
 - The [development notes](docs/development.md) cover the crates, the build and the
   release steps.
 - The [releases page](https://github.com/maghofer/gannet/releases) says what changed in
