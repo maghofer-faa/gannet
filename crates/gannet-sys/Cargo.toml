@@ -19,6 +19,17 @@ if-addrs = "0.15"
 [target."cfg(unix)".dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# An icon in the panel. Without its default, Tokio: zbus would then use that in
+# the whole program, and GPUI calls zbus outside of it.
+ksni = { version = "0.4", default-features = false, features = ["zruntime"], optional = true }
+notify-rust = { version = "4", optional = true }
+png = { version = "0.18", optional = true }
+tokio = { version = "1", features = ["rt", "sync"], optional = true }
+url = { version = "2", optional = true }
+wl-clipboard-rs = { version = "0.9", optional = true }
+x11-clipboard = { version = "0.9", optional = true }
+
 [target."cfg(windows)".dependencies]
 tokio = { version = "1", features = ["net"] }
 # COM objects; the version GPUI uses.
@@ -58,9 +69,16 @@ windows-sys = { version = "0.61", features = [
 compio = ["dep:compio-buf"]
 # The program behind an entry in Explorer's context menu (the window's).
 context-menu = ["dep:windows", "dep:windows-core"]
-# Pasting copied files with gannet (the window's): the clipboard, the shortcut
-# and the icon beside the clock.
+# Pasting copied files with gannet (the window's), on Windows and Linux: the
+# clipboard, the icon beside the clock and, on Windows, the shortcut.
 paste = [
+    "dep:ksni",
+    "dep:notify-rust",
+    "dep:png",
+    "dep:tokio",
+    "dep:url",
+    "dep:wl-clipboard-rs",
+    "dep:x11-clipboard",
     "dep:windows",
     "dep:windows-core",
     "windows/Win32_Graphics_Gdi",

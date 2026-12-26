@@ -29,6 +29,10 @@ raw-window-handle = "0.6"
 # older agent (the AppImage's updates).
 gannet-sys.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Pasting copied files with gannet.
+gannet-sys = { workspace = true, features = ["paste"] }
+
 [target.'cfg(windows)'.dependencies]
 # "Copy with gannet…" in Explorer's context menu, and "Paste with gannet".
 gannet-sys = { workspace = true, features = ["context-menu", "paste"] }
