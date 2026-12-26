@@ -1,10 +1,11 @@
 //! The Settings sheet: what new transfers start with, the accent color, the
-//! speed graph, updates, where this PC listens (advanced), who may use the agent, and how the
+//! speed graph, what the background agent does by itself, updates, where this
+//! PC listens (advanced), who may use the agent, and how the
 //! agent runs. This PC's name, exports and received files live in Devices &
 //! Exports.
 //!
 //! Transfer defaults, the accent, the graph and updates apply at once and are
-//! kept on this PC.
+//! kept on this PC; what the background agent does applies at once too.
 //! The rest is the agent's settings file: the sheet reads it each time it
 //! opens and sends all of it with Save (what it does not show, as read).
 //! The agent checks it; a refused value shows its message under its own
@@ -65,6 +66,13 @@ pub struct SettingsPanel {
     /// The values as last read or saved, to tell unsaved changes.
     clean: Option<SettingsValues>,
     info: Option<AgentInfo>,
+    /// Whether the agent keeps this PC awake while it copies; `None` from
+    /// one that can't be told here.
+    keep_awake: Option<bool>,
+    /// A change to it, or Quit, waits for the agent.
+    asking_agent: bool,
+    /// Why the last of these, or starting at logon, didn't work.
+    agent_error: Option<String>,
     /// Why an entry couldn't be put into Explorer's menu, or taken out.
     #[cfg(windows)]
     menu_error: Option<String>,
@@ -115,6 +123,9 @@ impl SettingsPanel {
             saved: None,
             clean: None,
             info: None,
+            keep_awake: None,
+            asking_agent: false,
+            agent_error: None,
             #[cfg(windows)]
             menu_error: None,
             #[cfg(windows)]
@@ -147,6 +158,11 @@ impl SettingsPanel {
         self.saving
     }
 
+    /// Whether a switch of the background agent, or Quit, waits for it.
+    pub fn is_asking_agent(&self) -> bool {
+        self.asking_agent
+    }
+
     /// Why the last save was refused, if it was.
     pub fn error(&self) -> Option<&SaveError> {
         self.error.as_ref()
@@ -175,6 +191,7 @@ impl SettingsPanel {
         self.load_error = None;
         self.error = None;
         self.saved = None;
+        self.agent_error = None;
         #[cfg(windows)]
         {
             self.choosing_keys = None;
@@ -195,6 +212,7 @@ impl SettingsPanel {
                     Ok(s) => {
                         let values = SettingsValues::from_api(&s);
                         this.set_values(&values, window, cx);
+                        this.keep_awake = s.keep_awake;
                         this.clean = Some(this.values(cx));
                     }
                     Err(e) => this.load_error = Some(format!("Couldn't read the settings: {e}")),
@@ -533,6 +551,7 @@ impl Render for SettingsPanel {
             .child(render_graph(cx))
             .children(self.render_menu(cx))
             .children(self.render_paste(cx))
+            .child(self.render_background(cx))
             .child(
                 v_flex()
                     .gap_2()
@@ -733,6 +752,130 @@ fn render_graph(cx: &Context<'_, SettingsPanel>) -> AnyElement {
 }
 
 impl SettingsPanel {
+    /// What the agent does by itself, and its end. Applies at once.
+    fn render_background(&self, cx: &Context<'_, Self>) -> AnyElement {
+        use gpui_kit::component::checkbox::Checkbox;
+        // Windows starts and stops a service.
+        let service = self.info.as_ref().map(|i| i.service.as_str());
+        let service = service.filter(|s| !s.is_empty());
+        #[cfg(windows)]
+        let at_logon = service.is_none().then(|| {
+            Checkbox::new("settings-agent-logon")
+                .label("Start when I log in to Windows")
+                .checked(crate::autostart::at_logon())
+                .on_click(cx.listener(|this, on: &bool, _, cx| {
+                    let done = crate::autostart::set_at_logon(*on);
+                    this.agent_error = done.err().map(|e| format!("Couldn't change this: {e}"));
+                    cx.notify();
+                }))
+        });
+        #[cfg(not(windows))]
+        let at_logon = None::<Checkbox>;
+        let awake = self.keep_awake.map(|on| {
+            Checkbox::new("settings-keep-awake")
+                .label("Keep this PC awake while files are copied")
+                .checked(on)
+                .disabled(self.asking_agent)
+                .on_click(cx.listener(|this, on: &bool, _, cx| this.set_keep_awake(*on, cx)))
+        });
+        let dim = cx.theme().muted_foreground;
+        let note = |text: String| div().text_xs().text_color(dim).child(text);
+        let end = match service {
+            Some(name) => note(format!(
+                "It runs as the Windows service {name}, which Windows starts and stops."
+            ))
+            .into_any_element(),
+            None => h_flex()
+                .gap_2()
+                .child(
+                    Button::new("settings-quit")
+                        .small()
+                        .outline()
+                        .label("Quit gannet")
+                        .loading(self.asking_agent)
+                        .disabled(self.asking_agent)
+                        .on_click(cx.listener(|this, _, window, cx| this.quit(window, cx))),
+                )
+                .child(note(quit_note(shortcut_on())).flex_1().min_w_0())
+                .into_any_element(),
+        };
+        v_flex()
+            .gap_2()
+            .child(section_title(
+                "Background agent",
+                "It does the copying and answers other PCs, also while this window is closed.",
+                cx,
+            ))
+            .children(at_logon)
+            .children(awake)
+            .child(end)
+            .when_some(self.agent_error.clone(), |this, e| {
+                this.child(self.error_line("settings-agent-error".into(), e.into(), cx))
+            })
+            .into_any_element()
+    }
+
+    fn set_keep_awake(&mut self, on: bool, cx: &mut Context<'_, Self>) {
+        self.asking_agent = true;
+        self.agent_error = None;
+        cx.notify();
+        let saving = self.link.change_settings(move |s| s.keep_awake = Some(on));
+        cx.spawn(async move |this, cx| {
+            let result = saving.await;
+            let _ = this.update(cx, |this, cx| {
+                this.asking_agent = false;
+                match result {
+                    Ok(saved) => this.keep_awake = saved.settings.and_then(|s| s.keep_awake),
+                    Err(e) => this.agent_error = Some(format!("Couldn't change this: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Stop the agent and close the window; asks first if that interrupts
+    /// something.
+    fn quit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(loses) = crate::agent_update::quitting_interrupts(&self.link.snapshot()) else {
+            self.quit_now(cx);
+            return;
+        };
+        let this = cx.weak_entity();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title("Quit gannet now?")
+                .description(loses)
+                .ok_text("Quit")
+                .cancel_text("Keep running")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |this, cx| this.quit_now(cx));
+                    true
+                })
+        });
+    }
+
+    fn quit_now(&mut self, cx: &mut Context<'_, Self>) {
+        self.asking_agent = true;
+        self.agent_error = None;
+        cx.notify();
+        let answer = self.link.quit_agent();
+        cx.spawn(async move |this, cx| {
+            let result = answer.await.unwrap_or_else(|_| Err(LINK_ENDED.into()));
+            let _ = this.update(cx, |this, cx| {
+                this.asking_agent = false;
+                match result {
+                    Ok(()) => cx.quit(),
+                    Err(e) => this.agent_error = Some(format!("Couldn't stop the agent: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// gannet's entries in Explorer's context menu. Apply at once.
     #[cfg(windows)]
     fn render_menu(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
@@ -900,6 +1043,25 @@ impl SettingsPanel {
     fn render_paste(&self, _: &Context<'_, Self>) -> Option<AnyElement> {
         None
     }
+}
+
+/// Whether the shortcut that pastes waits for its keys, without a window.
+fn shortcut_on() -> bool {
+    #[cfg(windows)]
+    return crate::paste::key_on();
+    #[cfg(not(windows))]
+    false
+}
+
+/// What Quit does, beside its button.
+fn quit_note(shortcut: bool) -> String {
+    let mut text = "Stops the agent and closes this window. Copies that aren't done go on when \
+                    gannet starts again."
+        .to_owned();
+    if shortcut {
+        text += " The shortcut that pastes stays on and starts the agent when you use it.";
+    }
+    text
 }
 
 /// Open the Settings sheet with the listen address unfolded.

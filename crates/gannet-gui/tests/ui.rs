@@ -70,6 +70,8 @@ struct FakeAgent {
     left_out: Arc<Mutex<Vec<u64>>>,
     /// Its version, when it is one started beside a window (else a service).
     version: Arc<Mutex<Option<String>>>,
+    /// How often it was asked to stop.
+    quits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// What the fake agent says about a second export.
@@ -493,8 +495,18 @@ impl Agent for FakeAgent {
                 ..Default::default()
             }],
             encrypt: Some(false),
+            keep_awake: Some(true),
             ..Default::default()
         }))
+    }
+
+    async fn quit(
+        &self,
+        _: Request<gannet_api::v1::QuitRequest>,
+    ) -> Result<Response<gannet_api::v1::QuitResponse>, Status> {
+        self.quits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(Response::new(Default::default()))
     }
 
     async fn update_settings(
@@ -2314,6 +2326,56 @@ async fn the_window_is_dark_in_the_accent_chosen(cx: &mut TestAppContext) {
     assert!(!glides(cx));
     click(cx, handle, "settings-smooth-graph");
     assert!(glides(cx));
+}
+
+/// Keeping the PC awake is a switch in Settings, and Quit stops the agent,
+/// after a question while something is copied.
+#[gpui_kit::test]
+async fn the_background_agent_is_changed_and_stopped_in_settings(cx: &mut TestAppContext) {
+    let agent = FakeAgent::default();
+    *agent.version.lock().unwrap() = Some("9.9.9".into());
+    let (handle, view, agent) = open_on(cx, "quit", RecentPeers::default(), agent).await;
+    pump(cx, &view, |v| v.has_jobs());
+    let panel = cx.read(|cx| view.read(cx).settings_panel().clone());
+    click(cx, handle, "settings");
+    wait_until(cx, "the settings to load", |cx| {
+        cx.read(|cx| !panel.read(cx).is_loading())
+    });
+    click(cx, handle, "settings-keep-awake");
+    wait_until(cx, "the change", |_| {
+        let saved = agent.saved.lock().unwrap();
+        // All else stays as it was.
+        saved
+            .last()
+            .is_some_and(|s| s.keep_awake == Some(false) && s.exports.len() == 1)
+    });
+    cx.read(|cx| assert!(!panel.read(cx).has_unsaved_changes(cx)));
+
+    let quits = || agent.quits.load(std::sync::atomic::Ordering::Relaxed);
+    wait_until(cx, "the button", |cx| {
+        shown(cx, handle, "settings-quit") && cx.read(|cx| !panel.read(cx).is_asking_agent())
+    });
+    click(cx, handle, "settings-quit");
+    assert_eq!(quits(), 0, "job 1 still runs: asks first");
+    press(cx, handle, "escape");
+    settle(cx);
+    assert_eq!(quits(), 0);
+
+    agent
+        .fresh
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    agent.paired.lock().unwrap().push(("7f3a".into(), true));
+    let until = Instant::now() + Duration::from_secs(5);
+    pump(cx, &view, |_| Instant::now() > until);
+    settle(cx);
+    if !shown(cx, handle, "settings-quit") {
+        click(cx, handle, "settings");
+        wait_until(cx, "the settings to load", |cx| {
+            cx.read(|cx| !panel.read(cx).is_loading())
+        });
+    }
+    click(cx, handle, "settings-quit");
+    wait_until(cx, "the agent to be asked", |_| quits() == 1);
 }
 
 #[gpui_kit::test]

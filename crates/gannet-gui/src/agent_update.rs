@@ -57,6 +57,30 @@ pub fn waits_for(s: &Snapshot) -> Option<&'static str> {
     })
 }
 
+/// What stopping the agent now interrupts, for whoever wants to quit; `None`
+/// when nothing.
+pub fn quitting_interrupts(s: &Snapshot) -> Option<&'static str> {
+    let busy = busy::busy(
+        s.jobs.values(),
+        &s.outbound,
+        s.drops.as_ref(),
+        s.pairings.as_ref(),
+    )?;
+    Some(match busy {
+        Busy::Copying => {
+            "gannet is copying files to or from this PC. What it copies to this PC goes on when \
+             gannet starts again. Another PC that copies from this one may have to start again."
+        }
+        Busy::OfferWaits => {
+            "An offer from another PC waits for your answer. It is lost if you quit now."
+        }
+        Busy::PairingWaits => "A request to pair waits for an answer. It is lost if you quit now.",
+        Busy::Preparing => {
+            "gannet is preparing something you send to another PC. That stops if you quit now."
+        }
+    })
+}
+
 #[cfg(target_os = "linux")]
 pub use appimage::AppImageAgent;
 

@@ -50,6 +50,11 @@
 #define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
 #define PasteKeyName "gannet paste key"
 
+; The agent at logon: a tick in Setup, and a switch in gannet's settings
+; (LOGON_NAME in crates/gannet-gui/src/autostart.rs). In an update, the tick is
+; as the switch was left.
+#define AgentName "gannet agent"
+
 ; What `gannet agent-busy` ends with when the agent should not be stopped.
 #define BusyCode 3
 
@@ -102,7 +107,8 @@ Name: "{autodesktop}\gannet"; Filename: "{app}\gannet-gui.exe"; Tasks: desktopic
 [Registry]
 ; The agent at logon, for the user who installs: the window starts it
 ; hidden and exits.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "gannet agent"; ValueData: """{app}\gannet-gui.exe"" --start-agent"; Flags: uninsdeletevalue; Tasks: agentlogon
+Root: HKCU; Subkey: "{#RunKey}"; ValueType: string; ValueName: "{#AgentName}"; ValueData: """{app}\gannet-gui.exe"" --start-agent"; Flags: uninsdeletevalue; Tasks: agentlogon
+Root: HKCU; Subkey: "{#RunKey}"; ValueType: none; ValueName: "{#AgentName}"; Flags: deletevalue uninsdeletevalue dontcreatekey; Tasks: not agentlogon
 ; The context menu, for this user or for everyone. Unticked in a later Setup,
 ; it goes away, unless gannet's settings turned it on. What they turned off
 ; stays hidden: a value in the user's key does that (LegacyDisable), and
@@ -207,6 +213,24 @@ end;
 function FromSettings(Key: String): Boolean;
 begin
   Result := RegValueExists(HKEY_CURRENT_USER, Key, 'FromSettings');
+end;
+
+var
+  LogonTickSet: Boolean;
+
+// In an update, whether the agent starts at logon is ticked as it is now, and
+// not as it was in the last Setup: gannet's settings may have changed it since.
+// Tasks given on the command line win.
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (CurPageID <> wpSelectTasks) or LogonTickSet then Exit;
+  LogonTickSet := True;
+  if not FileExists(ExpandConstant('{app}\gannet-agent.exe')) then Exit;
+  if (ExpandConstant('{param:tasks|-}') <> '-') or (ExpandConstant('{param:mergetasks|-}') <> '-') then Exit;
+  if RegValueExists(HKEY_CURRENT_USER, '{#RunKey}', '{#AgentName}') then
+    WizardSelectTasks('agentlogon')
+  else
+    WizardSelectTasks('!agentlogon');
 end;
 
 // Whether Ctrl+Shift+V is on in gannet's settings.

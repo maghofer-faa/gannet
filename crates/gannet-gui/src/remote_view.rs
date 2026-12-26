@@ -631,8 +631,7 @@ impl RemoteView {
         self.save_settings(SaveSlot::Receive, change, window, cx);
     }
 
-    /// Change the agent's settings file: read it fresh (Settings may have
-    /// saved since), apply `change`, save; the answer shows at `slot`.
+    /// Change the agent's settings file; the answer shows at `slot`.
     fn save_settings(
         &mut self,
         slot: SaveSlot,
@@ -643,33 +642,17 @@ impl RemoteView {
         self.saving_receive = true;
         self.set_note(slot, None);
         cx.notify();
-        let (fresh, link) = (self.link.settings(), self.link.clone());
+        let saving = self.link.change_settings(change);
         cx.spawn_in(window, async move |this, cx| {
-            let result = async {
-                let mut settings = fresh
-                    .await
-                    .map_err(|_| "the agent did not answer".to_owned())??;
-                change(&mut settings);
-                let saved = link
-                    .update_settings(settings.clone())
-                    .await
-                    .map_err(|_| "the agent did not answer".to_owned())?
-                    .map_err(|e| e.message)?;
-                Ok::<_, String>((
-                    saved.settings.unwrap_or(settings),
-                    saved.restart_needed,
-                    saved.message,
-                ))
-            }
-            .await;
+            let result = saving.await;
             let _ = this.update(cx, |this, cx| {
                 this.saving_receive = false;
                 match result {
-                    Ok((settings, restart, message)) => {
-                        this.settings = Some(settings);
+                    Ok(saved) => {
+                        this.settings = saved.settings;
                         this.editing = None;
-                        if restart {
-                            this.set_note(slot, Some(format!("Saved. {message}")));
+                        if saved.restart_needed {
+                            this.set_note(slot, Some(format!("Saved. {}", saved.message)));
                         }
                     }
                     Err(e) => this.set_note(slot, Some(format!("Couldn't change this: {e}."))),

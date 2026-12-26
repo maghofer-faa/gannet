@@ -27,8 +27,8 @@ use gannet_api::v1::{
 };
 use gannet_api::v1::{CheckFilesRequest, CheckPlan, CopyEnd as ApiCopyEnd, PlanCheckRequest};
 use gannet_api::v1::{
-    ChecksumFormat, ChecksumsPlan, PlanChecksumsRequest, SaveChecksumsRequest, SaveChecksumsUpdate,
-    SavedChecksums,
+    ChecksumFormat, ChecksumsPlan, PlanChecksumsRequest, QuitRequest, QuitResponse,
+    SaveChecksumsRequest, SaveChecksumsUpdate, SavedChecksums,
 };
 use gannet_core::auth::LocalKey;
 use gannet_core::checksums::check::CheckError;
@@ -301,6 +301,8 @@ struct Inner {
     /// The agent is stopping: jobs it cancels now write no report, so they
     /// stay interrupted and the next start continues them.
     stopping: std::sync::atomic::AtomicBool,
+    /// A client asked the agent to stop.
+    quit: tokio::sync::Notify,
     on_error: ErrorSink,
 }
 
@@ -496,6 +498,7 @@ impl AgentBuilder {
                 local: Mutex::new(None),
                 started: Instant::now(),
                 stopping: std::sync::atomic::AtomicBool::new(false),
+                quit: tokio::sync::Notify::new(),
                 on_error: self.on_error,
             }),
         };
@@ -521,15 +524,17 @@ impl AgentBuilder {
                     }
                 });
         }
-        if lock(&service.inner.settings).keep_awake != Some(false) {
+        {
             let weak = Arc::downgrade(&service.inner);
             let _ = std::thread::Builder::new()
                 .name("gannet-awake".into())
                 .spawn(move || {
                     let mut awake = Awake::new(|| StayAwake::new("gannet is copying files"));
                     while let Some(inner) = weak.upgrade() {
-                        let copying = AgentService { inner }.is_copying();
-                        if let Some(e) = awake.set(copying, SystemTime::now()) {
+                        let service = AgentService { inner };
+                        let wanted = service.keeps_awake() && service.is_copying();
+                        drop(service);
+                        if let Some(e) = awake.set(wanted, SystemTime::now()) {
                             eprintln!(
                                 "cannot keep this PC awake while files are copied \
                                  (it may go to sleep during a copy): {e}"
@@ -1535,6 +1540,11 @@ impl AgentService {
         let jobs = lock(&self.inner.jobs);
         jobs.values().any(|j| j.is_running() && !j.is_queued())
             || self.inner.sender.as_ref().is_some_and(|s| s.is_sending())
+    }
+
+    /// Whether the PC is kept awake while that is so.
+    fn keeps_awake(&self) -> bool {
+        lock(&self.inner.settings).keep_awake != Some(false)
     }
 
     /// Whether this PC trusts `fp`.
@@ -3147,6 +3157,11 @@ fn disk_of(dest: &Path) -> String {
 }
 
 impl AgentService {
+    /// Wait until a client asks the agent to stop (`Quit`).
+    pub async fn quit_asked(&self) {
+        self.inner.quit.notified().await;
+    }
+
     /// Stop: cancel the running jobs and wait (at most `wait`) for them to
     /// end. Their journals keep what was done; they write no report, so
     /// the next start sees them as interrupted and continues those that
@@ -3744,7 +3759,11 @@ impl Agent for AgentService {
                 name: (!name.is_empty()).then_some(name),
                 listen: (!listen.is_empty()).then(|| listen.clone()),
                 visible: current.visible,
-                keep_awake: current.keep_awake,
+                // On unless the file says otherwise.
+                keep_awake: match r.keep_awake {
+                    Some(on) => (!on).then_some(false),
+                    None => current.keep_awake,
+                },
                 exports,
                 audiences,
                 allowed_users,
@@ -3825,6 +3844,17 @@ impl Agent for AgentService {
             restart_needed,
             message: notes.join(" "),
         }))
+    }
+
+    async fn quit(&self, _: Request<QuitRequest>) -> Result<Response<QuitResponse>, Status> {
+        if !self.inner.service.is_empty() {
+            return Err(Status::failed_precondition(format!(
+                "the agent runs as the Windows service {}; stop it there",
+                self.inner.service
+            )));
+        }
+        self.inner.quit.notify_one();
+        Ok(Response::new(QuitResponse {}))
     }
 
     async fn set_visible(&self, req: Request<Visibility>) -> Result<Response<Visibility>, Status> {
@@ -4271,6 +4301,7 @@ fn to_api(s: &Settings) -> AgentSettings {
             .unwrap_or_default(),
         ask_receive_folder: s.ask_receive_folder,
         encrypt: Some(s.encrypt),
+        keep_awake: Some(s.keep_awake != Some(false)),
         ..Default::default()
     }
 }

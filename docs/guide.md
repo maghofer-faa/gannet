@@ -294,8 +294,7 @@ size and the folders last picked in.
 While gannet copies or checks files, or another PC copies from this one, it keeps the
 PC from going to sleep by itself. The screen may still turn off. Transfers that only
 wait (paused, queued, or trying again because the other PC went away) don't keep it
-awake. `keep_awake = false` in `settings.toml` switches this off, from the agent's next
-start.
+awake. **Settings** switches this off (`keep_awake = false` in `settings.toml`).
 
 - **Windows:** closing the lid or choosing Sleep works as before and interrupts the
   copy, which goes on when the PC is awake again. A laptop with Modern Standby that runs on battery
@@ -348,6 +347,12 @@ account, state folder, settings file, log). Save asks the agent to check and
 save everything; a refused value shows its reason under its field, and a
 change that needs a restart says so, with the `gannet-agent service stop` /
 `start` commands when the agent is a service.
+
+**Settings** also says what the background agent does by itself. On Windows, a switch
+starts it when you log in; it is the same as the box in Setup, and an update leaves it as
+it is. **Quit gannet** stops the agent and closes the window, and asks first if that
+interrupts something. Copies to this PC go on when gannet starts again. An agent that runs
+as a Windows service is started and stopped by Windows instead.
 
 The window looks for a new version a few seconds after it opens, and once a day
 while it stays open: one request to `api.github.com` for the newest release, with

@@ -180,9 +180,10 @@ fn run_console(args: Args) -> anyhow::Result<()> {
 /// How long stopping waits for running jobs to wind down.
 const STOP_JOBS_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Run the agent until `shutdown` resolves, then stop its jobs so the next
-/// start can continue them. `service`: the Windows service name and its log
-/// file, when the service control manager runs the agent.
+/// Run the agent until `shutdown` resolves or a client asks it to stop, then
+/// stop its jobs so the next start can continue them. `service`: the Windows
+/// service name and its log file, when the service control manager runs the
+/// agent.
 async fn run_agent(
     args: Args,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
@@ -306,15 +307,31 @@ async fn run_agent(
     if !resumed.is_empty() {
         eprintln!("resumed {} interrupted copies", resumed.len());
     }
+    // The jobs stop first: the API ends only after all who follow one have
+    // seen its end.
     let stopping = service.clone();
+    let shutdown = async move {
+        tokio::select! {
+            () = shutdown => {}
+            () = stopping.quit_asked() => {}
+        }
+        eprintln!("stopping");
+        discovery.withdraw();
+        stop_jobs(stopping).await;
+    };
+    let last = service.clone();
     let served = gannet_api::serve_with_access(&endpoint, &access, service, shutdown)
         .await
         .with_context(|| format!("API endpoint {endpoint}"));
-    eprintln!("stopping");
-    discovery.withdraw();
-    let left = tokio::task::spawn_blocking(move || stopping.shutdown(STOP_JOBS_WAIT)).await?;
+    // Those started meanwhile, or all if the API failed.
+    stop_jobs(last).await;
+    served
+}
+
+async fn stop_jobs(service: AgentService) {
+    let stop = move || service.shutdown(STOP_JOBS_WAIT);
+    let left = tokio::task::spawn_blocking(stop).await.unwrap_or(0);
     if left > 0 {
         eprintln!("stopped {left} running copies; they continue at the next start");
     }
-    served
 }
