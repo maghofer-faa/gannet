@@ -16,7 +16,7 @@ pub enum Task {
     /// Open the window with the files on the clipboard; the target is chosen
     /// there.
     PasteSomewhere,
-    /// Wait for Ctrl+Shift+V, without a window.
+    /// Wait for the shortcut that pastes, without a window.
     PasteKey,
 }
 

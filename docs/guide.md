@@ -259,12 +259,12 @@ entries of other programs have it too. Drives don't have it.
 On Windows, gannet can also paste what you copied with Ctrl+C in a file manager.
 Ctrl+V stays as it is; you choose each time which of the two copies.
 
-- **Ctrl+Shift+V**, once **Ctrl+Shift+V pastes with gannet** is on in Settings. It works
-  in Explorer, on the desktop and in [Arke](https://github.com/Koimsurai/Arke), in the
-  folder that is open. gannet only takes these keys while one of them is in front and
-  files are on the clipboard; everywhere else they do what they always did. In a place
-  that is no folder, such as This PC, gannet opens with a new transfer and asks for the
-  target.
+- **Ctrl+Shift+V**, once **Ctrl+Shift+V pastes with gannet** is on in Settings. **Change
+  keys…** beside it takes other keys. It works in Explorer, on the desktop and in
+  [Arke](https://github.com/Koimsurai/Arke), in the folder that is open. gannet only takes
+  these keys while one of them is in front and files are on the clipboard; everywhere else
+  they do what they always did. In a place that is no folder, such as This PC, gannet
+  opens with a new transfer and asks for the target.
 - **Paste with gannet** in the context menu of a folder, a drive, or the empty space in
   one. The installer adds it together with **Copy with gannet…**.
 - `gannet-gui --paste FOLDER`, for a file manager's own commands. In Arke, add a command

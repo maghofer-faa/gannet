@@ -65,9 +65,12 @@ pub struct SettingsPanel {
     /// The values as last read or saved, to tell unsaved changes.
     clean: Option<SettingsValues>,
     info: Option<AgentInfo>,
-    /// Why Ctrl+Shift+V couldn't be turned on or off.
+    /// Why the shortcut that pastes couldn't be turned on, off or changed.
     #[cfg(windows)]
     paste_error: Option<String>,
+    /// While new keys for it are chosen: takes every key press.
+    #[cfg(windows)]
+    choosing_keys: Option<Subscription>,
     /// Bumped on every load, so a late answer to an earlier one is ignored.
     generation: u64,
     _listen: Subscription,
@@ -111,6 +114,8 @@ impl SettingsPanel {
             info: None,
             #[cfg(windows)]
             paste_error: None,
+            #[cfg(windows)]
+            choosing_keys: None,
             generation: 0,
             _listen: sub,
             _updates: watch_updates,
@@ -165,6 +170,11 @@ impl SettingsPanel {
         self.load_error = None;
         self.error = None;
         self.saved = None;
+        #[cfg(windows)]
+        {
+            self.choosing_keys = None;
+            self.paste_error = None;
+        }
         self.info = self.link.snapshot().info;
         cx.notify();
         let answer = self.link.settings();
@@ -719,28 +729,120 @@ impl SettingsPanel {
     /// The shortcut that pastes with gannet. Applies at once.
     #[cfg(windows)]
     fn render_paste(&self, cx: &Context<'_, Self>) -> Option<AnyElement> {
-        let switch = gpui_kit::component::checkbox::Checkbox::new("settings-paste-key")
-            .label("Ctrl+Shift+V pastes with gannet")
-            .checked(crate::paste::key_on())
-            .on_click(cx.listener(|this, on: &bool, _, cx| {
-                this.paste_error = crate::paste::set_key(*on).err();
-                cx.notify();
-            }));
+        let keys = prefs::current(cx).paste_keys.unwrap_or_default();
+        let usual = crate::shortcut::Shortcut::default();
+        let help = format!(
+            "Copy files with Ctrl+C as usual, then press {keys} in Explorer or Arke: gannet \
+             copies them into the open folder. Ctrl+V stays as it is."
+        );
+        // Four keys held make a long label.
+        let row = h_flex().flex_wrap().gap_x_3().gap_y_1().items_center();
+        let row = if self.choosing_keys.is_some() {
+            row.child(
+                div()
+                    .text_sm()
+                    .child("Press the new keys. Esc keeps the ones before."),
+            )
+            .child(
+                Button::new("settings-paste-cancel")
+                    .small()
+                    .outline()
+                    .label("Cancel")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.choosing_keys = None;
+                        this.paste_error = None;
+                        cx.notify();
+                    })),
+            )
+        } else {
+            let to_usual = usual.clone();
+            row.child(
+                gpui_kit::component::checkbox::Checkbox::new("settings-paste-key")
+                    .label(format!("{keys} pastes with gannet"))
+                    .checked(crate::paste::key_on())
+                    .on_click(cx.listener(move |this, on: &bool, _, cx| {
+                        this.paste_error = crate::paste::set_key(*on, &keys).err();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("settings-paste-change")
+                    .small()
+                    .outline()
+                    .label("Change keys…")
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_keys(cx))),
+            )
+            .when(prefs::current(cx).paste_keys.is_some(), |row| {
+                row.child(
+                    Button::new("settings-paste-usual")
+                        .small()
+                        .ghost()
+                        .label(format!("Back to {usual}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.paste_error = crate::paste::change_keys(&to_usual, cx).err();
+                            cx.notify();
+                        })),
+                )
+            })
+        };
         Some(
             v_flex()
                 .gap_2()
-                .child(section_title(
-                    "Paste with gannet",
-                    "Copy files with Ctrl+C as usual, then press Ctrl+Shift+V in Explorer or \
-                     Arke: gannet copies them into the open folder. Ctrl+V stays as it is.",
-                    cx,
-                ))
-                .child(switch)
+                .child(section_title("Paste with gannet", &help, cx))
+                .child(row)
+                .when(
+                    self.choosing_keys.is_some() && self.paste_error.is_none(),
+                    |this| {
+                        // Windows gives a press of such keys only to that program.
+                        this.child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("If nothing happens, another program has taken these keys."),
+                        )
+                    },
+                )
                 .when_some(self.paste_error.clone(), |this, e| {
                     this.child(self.error_line("settings-paste-error".into(), e.into(), cx))
                 })
                 .into_any_element(),
         )
+    }
+
+    /// Take the next keys pressed in the window as the shortcut, before
+    /// anything else gets them.
+    #[cfg(windows)]
+    fn choose_keys(&mut self, cx: &mut Context<'_, Self>) {
+        self.paste_error = None;
+        let this = cx.weak_entity();
+        self.choosing_keys = Some(cx.intercept_keystrokes(move |event, window, cx| {
+            let keys = event.keystroke.clone();
+            let shown = window.has_active_sheet(cx);
+            let _ = this.update(cx, |this, cx| {
+                if this.choosing_keys.is_none() {
+                    return;
+                }
+                if !shown {
+                    // Settings was closed meanwhile.
+                    this.choosing_keys = None;
+                    return;
+                }
+                cx.stop_propagation();
+                if keys.key == "escape" {
+                    this.choosing_keys = None;
+                    this.paste_error = None;
+                } else if let Some(pressed) = crate::shortcut::Shortcut::pressed(&keys) {
+                    let changed = pressed.and_then(|k| crate::paste::change_keys(&k, cx));
+                    // After a refusal, others can be pressed right away.
+                    if changed.is_ok() {
+                        this.choosing_keys = None;
+                    }
+                    this.paste_error = changed.err();
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     /// Only on Windows so far.

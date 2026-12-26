@@ -1,10 +1,11 @@
 //! "Paste with gannet": copies the files on the clipboard into a folder.
 //!
-//! It is what Ctrl+Shift+V, the entry in a folder's context menu and a file
-//! manager's own command run (`gannet-gui --paste FOLDER`). No window opens:
-//! an icon beside the clock says how far the copy is, and goes when it is
-//! done. Only when the user has something to decide, or something went wrong,
-//! does gannet's window open, with that transfer.
+//! It is what the shortcut (Ctrl+Shift+V, unless changed), the entry in a
+//! folder's context menu and a file manager's own command run
+//! (`gannet-gui --paste FOLDER`). No window opens: an icon beside the clock
+//! says how far the copy is, and goes when it is done. Only when the user has
+//! something to decide, or something went wrong, does gannet's window open,
+//! with that transfer.
 
 use std::path::{Path, PathBuf};
 
@@ -98,7 +99,9 @@ pub fn arke_folder(state: &str, window: usize) -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-pub use here::{ensure_key, hand_to_window, key_on, press_key, run, run_key, set_key, tell};
+pub use here::{
+    change_keys, ensure_key, hand_to_window, key_on, press_key, run, run_key, set_key, tell,
+};
 
 #[cfg(windows)]
 mod here {
@@ -116,6 +119,7 @@ mod here {
     use super::{End, LOGON_NAME, WINDOW_MARK, arke_folder, end_of, spec};
     use crate::model::JobRow;
     use crate::prefs::{self, Prefs};
+    use crate::shortcut::Shortcut;
 
     /// A copy that is over sooner shows no icon.
     const ICON_AFTER: Duration = Duration::from_secs(2);
@@ -290,13 +294,21 @@ mod here {
         Ok(())
     }
 
-    /// Wait for Ctrl+Shift+V in a file manager until told to stop, and paste
-    /// for each. Returns at once if another gannet does already.
-    pub fn run_key(api: Option<PathBuf>) -> std::io::Result<()> {
-        gannet_sys::paste_key::run(move |front| press_key(front, api.as_deref()))
+    /// The keys to wait for.
+    fn keys_kept() -> Shortcut {
+        let prefs = Prefs::load(prefs::default_path());
+        prefs.paste_keys.unwrap_or_default()
     }
 
-    /// Ctrl+Shift+V was pressed in `front`.
+    /// Wait for the shortcut in a file manager until told to stop, and paste
+    /// for each. Returns at once if another gannet does already.
+    pub fn run_key(api: Option<PathBuf>) -> std::io::Result<()> {
+        gannet_sys::paste_key::run(keys_kept().keys(), move |front| {
+            press_key(front, api.as_deref());
+        })
+    }
+
+    /// The shortcut was pressed in `front`.
     pub fn press_key(front: Front, api: Option<&Path>) {
         let folder = match front {
             Front::Explorer(folder) => folder,
@@ -315,24 +327,46 @@ mod here {
         gannet_sys::mark::held(WINDOW_MARK) && crate::explorer_menu::hand_over(paths).is_ok()
     }
 
-    /// Whether Ctrl+Shift+V is on.
+    /// Whether the shortcut is on.
     pub fn key_on() -> bool {
         gannet_sys::logon::has(LOGON_NAME)
     }
 
-    /// Turn Ctrl+Shift+V on or off, now and at each logon.
-    pub fn set_key(on: bool) -> Result<(), String> {
+    /// Turn the shortcut `keys` on or off, now and at each logon.
+    pub fn set_key(on: bool, keys: &Shortcut) -> Result<(), String> {
         if !on {
             gannet_sys::logon::remove(LOGON_NAME).map_err(|e| e.to_string())?;
             return gannet_sys::paste_key::stop().map_err(|e| e.to_string());
         }
-        if !gannet_sys::paste_key::free() {
-            return Err("Another program uses Ctrl+Shift+V everywhere, so gannet can't.".into());
-        }
+        // One that runs already may be an earlier program, or know other keys.
+        gannet_sys::paste_key::stop().map_err(|e| e.to_string())?;
+        can_be_had(keys)?;
         let exe = std::env::current_exe().map_err(|e| e.to_string())?;
         let command = format!("\"{}\" --paste-key", exe.display());
         gannet_sys::logon::set(LOGON_NAME, &command).map_err(|e| e.to_string())?;
         ensure_key().map_err(|e| e.to_string())
+    }
+
+    /// Paste with `keys` from now on; what waits for them starts again if the
+    /// shortcut is on. If they can't be had, the ones before stay.
+    pub fn change_keys(keys: &Shortcut, cx: &mut gpui_kit::App) -> Result<(), String> {
+        gannet_sys::paste_key::stop().map_err(|e| e.to_string())?;
+        let had = can_be_had(keys);
+        if had.is_ok() {
+            let changed = (*keys != Shortcut::default()).then(|| keys.clone());
+            prefs::update(cx, |p| p.paste_keys = changed);
+        }
+        let started = if key_on() { ensure_key() } else { Ok(()) };
+        had.and(started.map_err(|e| e.to_string()))
+    }
+
+    fn can_be_had(keys: &Shortcut) -> Result<(), String> {
+        if gannet_sys::paste_key::free(keys.keys()) {
+            return Ok(());
+        }
+        Err(format!(
+            "Another program uses {keys} everywhere, so gannet can't."
+        ))
     }
 
     /// Start what waits for the keys, unless it runs.

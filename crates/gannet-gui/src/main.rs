@@ -139,7 +139,9 @@ fn paste_task(args: &Args) -> Vec<std::path::PathBuf> {
         Task::Paste(folder) => paste::run(folder, args.api.as_deref()),
         Task::PasteKey => {
             if let Err(e) = paste::run_key(args.api.clone()) {
-                paste::tell(&format!("Ctrl+Shift+V doesn't work for gannet: {e}"));
+                paste::tell(&format!(
+                    "The shortcut that pastes with gannet doesn't work: {e}"
+                ));
             }
         }
         Task::PasteSomewhere => match gannet_sys::clipboard::files() {

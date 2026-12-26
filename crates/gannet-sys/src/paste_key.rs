@@ -1,4 +1,4 @@
-//! Ctrl+Shift+V as "paste with gannet", in every file manager this knows.
+//! A shortcut that pastes with gannet, in every file manager this knows.
 //!
 //! The shortcut is taken from other programs only while it means something: a
 //! window of a file manager is in front and files are on the clipboard. At
@@ -14,6 +14,7 @@ use std::ffi::{OsString, c_void};
 use std::io;
 use std::os::windows::ffi::OsStringExt as _;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{
@@ -24,7 +25,7 @@ use windows::Win32::System::DataExchange::{AddClipboardFormatListener, COPYDATAS
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, RegisterHotKey, UnregisterHotKey, VK_V,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey, UnregisterHotKey,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, IFolderView, IPersistFolder2, IShellBrowser, IShellWindows, KF_FLAG_DEFAULT,
@@ -52,11 +53,55 @@ const FRONT_CHANGED: u32 = WM_APP + 1;
 const AGAIN: usize = 1;
 const AGAIN_AFTER_MS: u32 = 200;
 
+/// How long the program that waits for the shortcut may take to end.
+const ENDS_WITHIN: Duration = Duration::from_secs(3);
+
 /// What marks a message as Arke's ("ARKE").
 const ARKE: usize = 0x454B_5241;
 const ARKE_ASKED: &[u8] = br#"{"v":1,"cmd":"state","selection":false}"#;
 /// How long Arke may take to answer.
 const ARKE_ANSWERS_MS: u32 = 1000;
+
+/// The keys of the shortcut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Keys {
+    /// Held with it: Ctrl.
+    pub ctrl: bool,
+    /// Alt.
+    pub alt: bool,
+    /// Shift.
+    pub shift: bool,
+    /// The Windows key.
+    pub win: bool,
+    /// The key itself, by Windows' number (a virtual-key code).
+    pub key: u16,
+}
+
+impl Keys {
+    /// Take them from all other programs, for `window` of this thread or for
+    /// the thread itself. An error if another program has them.
+    fn take(self, window: Option<HWND>) -> windows::core::Result<()> {
+        let mut held = MOD_NOREPEAT;
+        for (is_held, key) in [
+            (self.ctrl, MOD_CONTROL),
+            (self.alt, MOD_ALT),
+            (self.shift, MOD_SHIFT),
+            (self.win, MOD_WIN),
+        ] {
+            if is_held {
+                held |= key;
+            }
+        }
+        // SAFETY: takes numbers, and a window of this thread or none.
+        unsafe { RegisterHotKey(window, KEY, held, u32::from(self.key)) }
+    }
+
+    /// Give back what [`Self::take`] took.
+    fn give_back(window: Option<HWND>) {
+        // SAFETY: as in `take`; an error only means that there was nothing.
+        let _ = unsafe { UnregisterHotKey(window, KEY) };
+    }
+}
 
 /// The file manager's window the shortcut was pressed in.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,9 +128,9 @@ thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(HWND(std::ptr::null_mut())) };
 }
 
-/// Call `pressed` whenever the shortcut is pressed, until [`stop`]. Returns
+/// Call `pressed` whenever `keys` are pressed, until [`stop`]. Returns
 /// at once if a program does so already.
-pub fn run(pressed: impl Fn(Front) + 'static) -> io::Result<()> {
+pub fn run(keys: Keys, pressed: impl Fn(Front) + 'static) -> io::Result<()> {
     let (_mark, before) = crate::mark::Mark::hold(CLASS)?;
     if before {
         return Ok(());
@@ -99,9 +144,9 @@ pub fn run(pressed: impl Fn(Front) + 'static) -> io::Result<()> {
         CLASS,
         Box::new(move |window, message, _, l| {
             match message {
-                WM_CLIPBOARDUPDATE => take_key(window, &taken),
+                WM_CLIPBOARDUPDATE => take_key(window, keys, &taken),
                 FRONT_CHANGED => {
-                    take_key(window, &taken);
+                    take_key(window, keys, &taken);
                     // SAFETY: a timer of this thread's window, without a
                     // procedure; set again, it starts anew.
                     unsafe { SetTimer(Some(window), AGAIN, AGAIN_AFTER_MS, None) };
@@ -109,12 +154,12 @@ pub fn run(pressed: impl Fn(Front) + 'static) -> io::Result<()> {
                 WM_TIMER => {
                     // SAFETY: the timer set above.
                     let _ = unsafe { KillTimer(Some(window), AGAIN) };
-                    take_key(window, &taken);
+                    take_key(window, keys, &taken);
                 }
                 WM_HOTKEY => match in_front(window, &answer) {
                     Some(front) => pressed(front),
                     // The keys should be free here.
-                    None => take_key(window, &taken),
+                    None => take_key(window, keys, &taken),
                 },
                 WM_COPYDATA => {
                     // SAFETY: with this message Windows gives a description
@@ -169,37 +214,31 @@ pub fn running() -> bool {
     crate::mark::held(CLASS)
 }
 
-/// Tell the program that waits for the shortcut to end.
+/// Tell the program that waits for the shortcut to end, and wait until it has.
 pub fn stop() -> io::Result<()> {
-    // SAFETY: the name is valid for the call.
-    match unsafe { FindWindowW(&HSTRING::from(CLASS), None) } {
-        Ok(window) => hidden_window::post(window, WM_CLOSE),
-        // None is there.
-        Err(_) => Ok(()),
+    let until = Instant::now() + ENDS_WITHIN;
+    while running() {
+        // SAFETY: the name is valid for the call.
+        if let Ok(window) = unsafe { FindWindowW(&HSTRING::from(CLASS), None) } {
+            // It may be gone by now.
+            let _ = hidden_window::post(window, WM_CLOSE);
+        }
+        if Instant::now() > until {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
+    Ok(())
 }
 
-/// Whether the shortcut can be had: `false` if another program has taken it
-/// for itself, everywhere.
-pub fn free() -> bool {
-    if running() {
-        return true;
+/// Whether `keys` can be had: `false` if another program has taken them for
+/// itself, everywhere. Only asked while no program waits for them here.
+pub fn free(keys: Keys) -> bool {
+    let had = keys.take(None).is_ok();
+    if had {
+        Keys::give_back(None);
     }
-    // SAFETY: registers for this thread, without a window, and gives it back
-    // at once.
-    unsafe {
-        let had = RegisterHotKey(
-            None,
-            KEY,
-            MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-            u32::from(VK_V.0),
-        )
-        .is_ok();
-        if had {
-            let _ = UnregisterHotKey(None, KEY);
-        }
-        had
-    }
+    had
 }
 
 /// Let the program `process` bring its window to the front. Windows lets a
@@ -212,7 +251,7 @@ pub fn let_to_front(process: u32) {
 }
 
 /// Take the keys if they mean something now, or else give them back.
-fn take_key(window: HWND, taken: &Cell<bool>) {
+fn take_key(window: HWND, keys: Keys, taken: &Cell<bool>) {
     // SAFETY: only asks.
     let wanted = manager(unsafe { GetForegroundWindow() }).is_some() && clipboard::has_files();
     if wanted == taken.get() {
@@ -220,19 +259,9 @@ fn take_key(window: HWND, taken: &Cell<bool>) {
     }
     if wanted {
         // Another program may have them: tried again at the next change.
-        // SAFETY: registers for a window of this thread.
-        let had = unsafe {
-            RegisterHotKey(
-                Some(window),
-                KEY,
-                MOD_CONTROL | MOD_SHIFT | MOD_NOREPEAT,
-                u32::from(VK_V.0),
-            )
-        };
-        taken.set(had.is_ok());
+        taken.set(keys.take(Some(window)).is_ok());
     } else {
-        // SAFETY: registered above.
-        let _ = unsafe { UnregisterHotKey(Some(window), KEY) };
+        Keys::give_back(Some(window));
         taken.set(false);
     }
 }
