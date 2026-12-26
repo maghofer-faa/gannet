@@ -1545,6 +1545,45 @@ async fn a_click_in_explorers_menu_makes_a_new_transfer(cx: &mut TestAppContext)
     assert!(agent.submitted.lock().unwrap().is_empty());
 }
 
+/// Starting gannet again, or a click on the icon of a pasted copy, reaches
+/// the window that is open.
+#[gpui_kit::test]
+async fn another_start_shows_what_it_was_for_in_this_window(cx: &mut TestAppContext) {
+    use gannet_gui::one_window::Ask;
+    let (handle, view, _agent) = open(cx, "onewindow", RecentPeers::load(None)).await;
+    let (send, asks) = tokio::sync::mpsc::unbounded_channel();
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.show_what_comes(asks, window, cx));
+    })
+    .unwrap();
+    let drafts = |cx: &mut TestAppContext| cx.read(|cx| view.read(cx).drafts().len());
+    let detail = |cx: &mut TestAppContext| cx.read(|cx| view.read(cx).job_detail().read(cx).id());
+
+    // From the start menu: nothing changes but which window is in front.
+    send.send(Ask::default()).unwrap();
+    settle(cx);
+    assert_eq!((drafts(cx), detail(cx)), (0, None));
+
+    let job = Some(1);
+    send.send(Ask {
+        job,
+        ..Ask::default()
+    })
+    .unwrap();
+    settle(cx);
+    assert_eq!((drafts(cx), detail(cx)), (0, job));
+
+    let files = vec!["/scans/reel1".to_owned()];
+    send.send(Ask { job: None, files }).unwrap();
+    settle(cx);
+    assert_eq!(drafts(cx), 1);
+    cx.read(|cx| {
+        let v = view.read(cx);
+        assert_eq!(v.shown_draft(), Some(v.drafts()[0].id));
+        assert_eq!(v.drafts()[0].values.local_sources, ["/scans/reel1"]);
+    });
+}
+
 #[gpui_kit::test]
 async fn files_dropped_on_the_window_become_one_local_job(cx: &mut TestAppContext) {
     let (handle, view, agent) = open(cx, "local", RecentPeers::load(None)).await;

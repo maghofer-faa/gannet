@@ -10,6 +10,8 @@ use gannet_gui::agent_link::AgentLink;
 use gannet_gui::agent_update::AgentUpdater;
 use gannet_gui::args::{Args, Task};
 use gannet_gui::jobs_view::{AgentStarter, JobsView};
+#[cfg(any(windows, target_os = "linux"))]
+use gannet_gui::one_window::{Ask, First};
 use gannet_gui::prefs::{self, DEFAULT_SIZE, MIN_SIZE, Prefs};
 use gannet_gui::updates::{self, Updater};
 use gpui_kit::{
@@ -31,6 +33,15 @@ fn main() {
     #[cfg(any(windows, target_os = "linux"))]
     let pasted = paste_task(&args);
     let own = args.api.is_none();
+    // Before anything that takes a while: a second start is soon over, and
+    // what it asks for waits here until the window is there.
+    #[cfg(any(windows, target_os = "linux"))]
+    let first = (own && args.task != Task::StartAgent)
+        .then(|| first_window(&args, &pasted))
+        .flatten();
+    // The mark is held until the program ends.
+    #[cfg(any(windows, target_os = "linux"))]
+    let (_one, asks) = first.unzip();
     #[cfg(windows)]
     let clicks = (own && args.task != Task::StartAgent)
         .then(explorer_clicks)
@@ -121,12 +132,41 @@ fn main() {
                         view.open_detail(job, window, cx);
                     }
                     #[cfg(any(windows, target_os = "linux"))]
-                    view.copy_here(pasted, window, cx);
+                    {
+                        view.copy_here(pasted, window, cx);
+                        if let Some(asks) = asks {
+                            view.show_what_comes(asks, window, cx);
+                        }
+                    }
                     view
                 })
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// Makes this the one window. If there is one already, that shows what this
+/// was started for, and this program ends. `None` if this window stands by
+/// itself.
+#[cfg(any(windows, target_os = "linux"))]
+fn first_window(args: &Args, pasted: &[std::path::PathBuf]) -> Option<First> {
+    let ask = Ask {
+        job: args.job,
+        files: pasted
+            .iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect(),
+    };
+    match gannet_gui::one_window::claim(&ask) {
+        Ok(Some(first)) => Some(first),
+        // Windows has a click for this program, and found no other to take it.
+        Ok(None) if args.for_click => None,
+        Ok(None) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("gannet-gui: can't tell whether a window is open: {e}");
+            None
+        }
+    }
 }
 
 /// What is done without a window: such a task ends the program. Returns the

@@ -29,6 +29,9 @@ pub struct Args {
     pub task: Task,
     /// The job the window shows at first.
     pub job: Option<u64>,
+    /// Windows started it for a click in Explorer's menu, and waits until it
+    /// takes that.
+    pub for_click: bool,
 }
 
 /// How the program is used.
@@ -48,6 +51,7 @@ impl Args {
             api: None,
             task: Task::Window,
             job: None,
+            for_click: false,
         };
         let mut args = args.into_iter();
         while let Some(arg) = args.next() {
@@ -68,7 +72,7 @@ impl Args {
                 }
                 // What Windows adds when a click on "Copy with gannet…"
                 // starts the program.
-                "-Embedding" if cfg!(windows) => {}
+                "-Embedding" if cfg!(windows) => read.for_click = true,
                 _ => return None,
             }
         }

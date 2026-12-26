@@ -25,8 +25,8 @@ gannet-gui --paste /mnt/archive/reels
   when the rest is copied, and asks.
 - Files that were cut are moved. The originals go once the copies have been read back.
 - The exit code is 0 if everything arrived, and 1 if not. A script can wait for it.
-- Without a folder, `gannet-gui --paste` opens gannet with a new transfer that holds the
-  copied files, and you choose the target there.
+- Without a folder, `gannet-gui --paste` opens gannet, or uses the window that is open, with a
+  new transfer that holds the copied files, and you choose the target there.
 
 ### File managers on Windows
 

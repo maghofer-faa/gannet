@@ -69,7 +69,7 @@ foreach ($exe in "gannet-agent.exe", "gannet.exe", "gannet-gui.exe") {
 
 if ($MyAgent) {
     Start-Process (Join-Path $out "gannet-gui.exe")
-    Write-Host "Opened the window ($commit) on your usual agent."
+    Write-Host "Opened the window ($commit) on your usual agent. If another gannet came to the front, close it and run this again."
 } else {
     Start-Process -WindowStyle Hidden (Join-Path $out "gannet-agent.exe") `
         -ArgumentList "--api", $pipe, "--state-dir", (Join-Path $out "state")

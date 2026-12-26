@@ -29,6 +29,12 @@ impl Mark {
         let before = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
         Ok((Self(handle), before))
     }
+
+    /// Hold `name` if nobody does.
+    pub fn only(name: &str) -> io::Result<Option<Self>> {
+        let (mark, before) = Self::hold(name)?;
+        Ok((!before).then_some(mark))
+    }
 }
 
 impl Drop for Mark {
@@ -69,6 +75,17 @@ mod tests {
         drop(first);
         assert!(held(&name));
         drop(second);
+        assert!(!held(&name));
+    }
+
+    #[test]
+    fn a_name_for_one_is_free_again_once_that_one_lets_go() {
+        let name = format!("gannet-test-one-{}", std::process::id());
+        let only = Mark::only(&name).unwrap().unwrap();
+        assert!(held(&name));
+        assert!(Mark::only(&name).unwrap().is_none());
+        drop(only);
+        assert!(Mark::only(&name).unwrap().is_some());
         assert!(!held(&name));
     }
 }
