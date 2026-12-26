@@ -254,8 +254,34 @@ target is left to choose. In Explorer on Windows 11 it is under **Show more
 options** (Shift+right-click goes there directly). File managers that show the
 entries of other programs have it too. Drives don't have it.
 
+### Paste with gannet
+
+On Windows, gannet can also paste what you copied with Ctrl+C in a file manager.
+Ctrl+V stays as it is; you choose each time which of the two copies.
+
+- **Ctrl+Shift+V**, once **Ctrl+Shift+V pastes with gannet** is on in Settings. **Change
+  keys…** beside it takes other keys. It works in Explorer, on the desktop and in
+  [Arke](https://github.com/Koimsurai/Arke), in the folder that is open. gannet only takes
+  these keys while one of them is in front and files are on the clipboard; everywhere else
+  they do what they always did. In a place that is no folder, such as This PC, gannet
+  opens with a new transfer and asks for the target.
+- **Paste with gannet** in the context menu of a folder, a drive, or the empty space in
+  one. The installer adds it together with **Copy with gannet…**.
+- `gannet-gui --paste FOLDER`, for a file manager's own commands. In Arke, add a command
+  in Settings › Context menu with
+  `"%LOCALAPPDATA%\Programs\gannet\gannet-gui.exe" --paste {dir}`.
+
+No window opens. If the copy takes longer than two seconds, an icon beside the clock
+shows how far it is; a click on it opens gannet. A copy uses the options new transfers
+start with, except that files that are there already and differ are never replaced
+without asking: they stay as they are, and gannet opens when the rest is copied and
+asks. It also opens if something failed. Files cut with Ctrl+X are moved: gannet deletes
+the originals after it has read the copies back. Within one drive, Ctrl+V moves faster,
+as it only renames.
+
 `gannet-gui --api PATH` talks to an agent on another pipe or socket; the context
-menu does not reach such a window. Recent senders are offered as shortcuts
+menu does not reach such a window. `gannet-gui --job ID` opens with that transfer
+selected. Recent senders are offered as shortcuts
 (kept in `%LOCALAPPDATA%\gannet\gui\recent-peers.txt`, or
 `~/.local/state/gannet/gui/` elsewhere). In the same folder, `favorites.txt`
 keeps the favorites, one path per line, and `prefs.txt` the window's place and

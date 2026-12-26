@@ -8,6 +8,7 @@
 use gannet_api::Endpoint;
 use gannet_gui::agent_link::AgentLink;
 use gannet_gui::agent_update::AgentUpdater;
+use gannet_gui::args::{Args, Task};
 use gannet_gui::jobs_view::{AgentStarter, JobsView};
 use gannet_gui::prefs::{self, DEFAULT_SIZE, MIN_SIZE, Prefs};
 use gannet_gui::updates::{self, Updater};
@@ -23,34 +24,34 @@ fn main() {
     if let Err(e) = gannet_sys::inherited::keep_from_children() {
         eprintln!("gannet-gui: {e}");
     }
-    // `--api PATH`: talk to the agent on another pipe or socket (as the
-    // CLI's --api does). `--start-agent`: only start the agent installed
-    // beside the window, if none runs (what the installer runs at logon).
-    // `-Embedding`: a click in Explorer's menu starts the window with this.
-    let mut args = std::env::args().skip(1);
-    let first = args.next();
+    let Some(args) = Args::read(std::env::args_os().skip(1)) else {
+        eprintln!("{}", gannet_gui::args::USAGE);
+        std::process::exit(2);
+    };
     #[cfg(windows)]
-    let first = first.filter(|a| a != gannet_gui::explorer_menu::STARTED_BY_CLICK);
+    let pasted = paste_task(&args);
+    let own = args.api.is_none();
     #[cfg(windows)]
-    let clicks = first.is_none().then(explorer_clicks).flatten();
+    let clicks = (own && args.task != Task::StartAgent)
+        .then(explorer_clicks)
+        .flatten();
     #[cfg(not(windows))]
     let clicks = None;
-    let endpoint = match (first.as_deref(), args.next()) {
-        (None, _) => {
-            let endpoint = Endpoint::default_for_user();
-            gannet_gui::autostart::ensure_agent(&endpoint);
-            endpoint
+    let endpoint = args.api.map_or_else(Endpoint::default_for_user, Endpoint);
+    if own {
+        let runs = gannet_gui::autostart::ensure_agent(&endpoint);
+        if args.task == Task::StartAgent {
+            std::process::exit(if runs { 0 } else { 1 });
         }
-        (Some("--start-agent"), None) => {
-            let ok = gannet_gui::autostart::ensure_agent(&Endpoint::default_for_user());
-            std::process::exit(if ok { 0 } else { 1 });
-        }
-        (Some("--api"), Some(path)) => Endpoint(path.into()),
-        _ => {
-            eprintln!("usage: gannet-gui [--api PATH | --start-agent]");
-            std::process::exit(2);
-        }
-    };
+    }
+    // Pasted copies leave the notices to an open window; held until the
+    // program ends.
+    #[cfg(windows)]
+    let _mark = own.then(|| gannet_sys::mark::Mark::hold(gannet_gui::paste::WINDOW_MARK));
+    #[cfg(windows)]
+    if own && gannet_gui::paste::key_on() {
+        let _ = gannet_gui::paste::ensure_key();
+    }
     // Only the user's own agent can be started from here: one given with
     // --api was started some other way.
     let starter = (endpoint == Endpoint::default_for_user()
@@ -116,11 +117,43 @@ fn main() {
                     if let Some(clicks) = clicks {
                         view.copy_what_comes(clicks, window, cx);
                     }
+                    if let Some(job) = args.job {
+                        view.open_detail(job, window, cx);
+                    }
+                    #[cfg(windows)]
+                    view.copy_here(pasted, window, cx);
                     view
                 })
             })
             .detach_and_log_err(cx);
         });
+}
+
+/// What is done without a window: such a task ends the program. Returns the
+/// files to begin a transfer with, if the window opens for some.
+#[cfg(windows)]
+fn paste_task(args: &Args) -> Vec<std::path::PathBuf> {
+    use gannet_gui::paste;
+    match &args.task {
+        Task::Window | Task::StartAgent => return Vec::new(),
+        Task::Paste(folder) => paste::run(folder, args.api.as_deref()),
+        Task::PasteKey => {
+            if let Err(e) = paste::run_key(args.api.clone()) {
+                paste::tell(&format!(
+                    "The shortcut that pastes with gannet doesn't work: {e}"
+                ));
+            }
+        }
+        Task::PasteSomewhere => match gannet_sys::clipboard::files() {
+            Ok(Some(files)) if args.api.is_some() || !paste::hand_to_window(&files.paths) => {
+                return files.paths;
+            }
+            Ok(Some(_)) => {}
+            Ok(None) => paste::tell("There are no files on the clipboard. Copy some first."),
+            Err(e) => paste::tell(&format!("The clipboard can't be read: {e}")),
+        },
+    }
+    std::process::exit(0);
 }
 
 /// What is selected when the entry in Explorer's menu is clicked. Asked for

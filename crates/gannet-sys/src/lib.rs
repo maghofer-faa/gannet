@@ -9,16 +9,26 @@
 pub mod access;
 pub mod aligned;
 pub mod awake;
+#[cfg(all(windows, feature = "paste"))]
+pub mod clipboard;
 #[cfg(all(windows, feature = "context-menu"))]
 pub mod context_menu;
 pub mod direct;
 pub mod firewall;
+#[cfg(all(windows, feature = "paste"))]
+mod hidden_window;
 #[cfg(target_os = "linux")]
 pub mod inherited;
+#[cfg(all(windows, feature = "paste"))]
+pub mod logon;
 #[cfg(windows)]
 mod lsa;
+#[cfg(all(windows, feature = "paste"))]
+pub mod mark;
 pub mod meta;
 pub mod net;
+#[cfg(all(windows, feature = "paste"))]
+pub mod paste_key;
 pub mod places;
 #[cfg(unix)]
 pub mod process;
@@ -27,6 +37,8 @@ pub mod process;
 pub mod process;
 #[cfg(windows)]
 pub mod service;
+#[cfg(all(windows, feature = "paste"))]
+pub mod tray;
 
 pub use aligned::{ALIGN, AlignedBuf};
 pub use direct::{DirectFile, IoMode, is_network_path};

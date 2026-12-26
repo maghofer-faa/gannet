@@ -427,7 +427,7 @@ fn sent_notice(way: &Way, ended: &[Sent]) -> Notice {
 
 /// What the notice says about `ended`: its title, its text, and whether all
 /// went well.
-fn finished_text(ended: &[JobStatus]) -> (&'static str, String, bool) {
+pub(crate) fn finished_text(ended: &[JobStatus]) -> (&'static str, String, bool) {
     let (checks, copies): (Vec<JobStatus>, Vec<JobStatus>) =
         ended.iter().cloned().partition(crate::model::is_check);
     match (&checks[..], &copies[..]) {

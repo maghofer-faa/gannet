@@ -16,14 +16,18 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 
 use windows::Win32::Foundation::{CLASS_E_NOAGGREGATION, E_FAIL, E_NOTIMPL, E_POINTER, POINT};
 use windows::Win32::System::Com::{
-    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoInitializeEx, CoRegisterClassObject,
-    CoTaskMemFree, IClassFactory, IClassFactory_Impl, REGCLS_MULTIPLEUSE,
+    CLSCTX_LOCAL_SERVER, COINIT_MULTITHREADED, CoAllowSetForegroundWindow, CoCreateInstance,
+    CoInitializeEx, CoRegisterClassObject, CoTaskMemFree, IClassFactory, IClassFactory_Impl,
+    REGCLS_MULTIPLEUSE,
 };
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    IExecuteCommand, IExecuteCommand_Impl, IObjectWithSelection, IObjectWithSelection_Impl,
-    IShellItemArray, SIGDN_FILESYSPATH,
+    IExecuteCommand, IExecuteCommand_Impl, ILFree, IObjectWithSelection, IObjectWithSelection_Impl,
+    IShellItemArray, SHCreateShellItemArrayFromIDLists, SHParseDisplayName, SIGDN_FILESYSPATH,
 };
-use windows::core::{BOOL, GUID, IUnknown, Interface as _, PCWSTR, Ref, Result, implement};
+use windows::core::{
+    BOOL, GUID, HSTRING, IUnknown, Interface as _, PCWSTR, Ref, Result, implement,
+};
 
 /// Takes the selected files and folders; `false` if it can't any more.
 type Take = Arc<dyn Fn(Vec<PathBuf>) -> bool + Send + Sync>;
@@ -54,6 +58,41 @@ pub fn serve(
         .recv()
         .map_err(io::Error::other)?
         .map_err(io::Error::from)
+}
+
+/// Hand `paths` to the program that serves the object `class`, as a click on
+/// the entry does. Windows starts it when none runs and it is installed; when
+/// one does, it may come to the front.
+pub fn hand_over(class: u128, paths: &[PathBuf]) -> io::Result<()> {
+    let mut lists: Vec<*const ITEMIDLIST> = Vec::with_capacity(paths.len());
+    // SAFETY: COM is set up for this thread first (it may have been, in either
+    // way). Every ID list comes from Windows, is used while it is valid, and
+    // is freed once.
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let mut handed = Ok(());
+        for path in paths {
+            let mut list = std::ptr::null_mut();
+            handed = SHParseDisplayName(&HSTRING::from(path.as_path()), None, &mut list, 0, None);
+            if handed.is_err() {
+                break;
+            }
+            lists.push(list.cast_const());
+        }
+        let handed = handed.and_then(|()| {
+            let items = SHCreateShellItemArrayFromIDLists(&lists)?;
+            let click: IExecuteCommand =
+                CoCreateInstance(&GUID::from_u128(class), None, CLSCTX_LOCAL_SERVER)?;
+            click.cast::<IObjectWithSelection>()?.SetSelection(&items)?;
+            // An error only means that the window stays behind.
+            let _ = CoAllowSetForegroundWindow(&click, None);
+            click.Execute()
+        });
+        for list in lists {
+            ILFree(Some(list));
+        }
+        handed.map_err(io::Error::from)
+    }
 }
 
 fn register(class: &GUID, take: Take) -> Result<()> {
@@ -198,12 +237,6 @@ fn paths(items: &IShellItemArray) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::System::Com::CoCreateInstance;
-    use windows::Win32::UI::Shell::{
-        Common::ITEMIDLIST, ILFree, SHCreateShellItemArrayFromIDLists, SHParseDisplayName,
-    };
-    use windows::core::HSTRING;
-
     use super::*;
 
     /// As Explorer does it, only that the program runs already.
@@ -225,38 +258,16 @@ mod tests {
         selected.push(dir.path().join("reel 1"));
         std::fs::create_dir(&selected[40]).unwrap();
 
-        // SAFETY: COM is set up for this thread first; every ID list comes
-        // from Windows, is used while it is valid, and is freed once.
-        unsafe {
-            CoInitializeEx(None, COINIT_MULTITHREADED).ok().unwrap();
-            let lists: Vec<*const ITEMIDLIST> = selected
-                .iter()
-                .map(|path| {
-                    let mut list = std::ptr::null_mut();
-                    SHParseDisplayName(&HSTRING::from(path.as_path()), None, &mut list, 0, None)
-                        .unwrap();
-                    list.cast_const()
-                })
-                .collect();
-            let items = SHCreateShellItemArrayFromIDLists(&lists).unwrap();
-            for list in lists {
-                ILFree(Some(list));
-            }
-            let click: IExecuteCommand =
-                CoCreateInstance(&GUID::from_u128(class), None, CLSCTX_LOCAL_SERVER).unwrap();
-            let selection: IObjectWithSelection = click.cast().unwrap();
-            selection.SetSelection(&items).unwrap();
-            click.Execute().unwrap();
-            // Windows writes out short names (RUNNER~1) in the paths it gives.
-            let full = |paths: &[PathBuf]| -> Vec<PathBuf> {
-                paths.iter().map(|p| p.canonicalize().unwrap()).collect()
-            };
-            assert_eq!(full(&clicks.try_recv().unwrap()), full(&selected));
-            assert!(clicks.try_recv().is_err(), "one call for all");
+        hand_over(class, &selected).unwrap();
+        // Windows writes out short names (RUNNER~1) in the paths it gives.
+        let full = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            paths.iter().map(|p| p.canonicalize().unwrap()).collect()
+        };
+        assert_eq!(full(&clicks.try_recv().unwrap()), full(&selected));
+        assert!(clicks.try_recv().is_err(), "one call for all");
 
-            // The window is gone: Explorer hears that it did not work.
-            drop(clicks);
-            assert!(click.Execute().is_err());
-        }
+        // The window is gone: Explorer hears that it did not work.
+        drop(clicks);
+        assert!(hand_over(class, &selected).is_err());
     }
 }

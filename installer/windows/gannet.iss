@@ -37,6 +37,19 @@
 #define MenuClass "{{C1385FDB-20E1-4067-9828-22633533C4EA}"
 #define MenuKey "Software\Classes\AllFilesystemObjects\shell\gannet"
 
+; "Paste with gannet" in the menu of a folder, a drive, and the empty space in
+; one (the desktop too). It copies what is on the clipboard there without
+; opening a window (crates/gannet-gui/src/paste.rs).
+#define PasteFolder "Software\Classes\Directory\shell\gannet.paste"
+#define PasteInside "Software\Classes\Directory\Background\shell\gannet.paste"
+#define PasteDrive "Software\Classes\Drive\shell\gannet.paste"
+
+; Ctrl+Shift+V is turned on in gannet's settings, not here: the window then
+; adds this value to what Windows starts at logon (LOGON_NAME in paste.rs).
+; It is started again after an update, and goes with an uninstall.
+#define RunKey "Software\Microsoft\Windows\CurrentVersion\Run"
+#define PasteKeyName "gannet paste key"
+
 ; What `gannet agent-busy` ends with when the agent should not be stopped.
 #define BusyCode 3
 
@@ -69,7 +82,7 @@ WizardStyle=modern
 [Tasks]
 Name: "agentlogon"; Description: "Start the gannet agent when I log in (copies continue after a restart)"
 Name: "addpath"; Description: "Add the gannet command to PATH"
-Name: "contextmenu"; Description: "Add ""Copy with gannet"" to the context menu of files and folders"
+Name: "contextmenu"; Description: "Add ""Copy with gannet"" and ""Paste with gannet"" to the context menu of files and folders"
 Name: "desktopicon"; Description: "Create a desktop icon"; Flags: unchecked
 
 [Files]
@@ -100,8 +113,22 @@ Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}"; ValueType: string; Val
 Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}\LocalServer32"; ValueType: string; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
 Root: HKA; Subkey: "{#MenuKey}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
 Root: HKA; Subkey: "Software\Classes\CLSID\{#MenuClass}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
+Root: HKA; Subkey: "{#PasteFolder}"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Paste with gannet"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "{#PasteFolder}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
+Root: HKA; Subkey: "{#PasteFolder}\command"; ValueType: string; ValueData: """{app}\gannet-gui.exe"" --paste ""%V"""; Tasks: contextmenu
+Root: HKA; Subkey: "{#PasteFolder}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
+Root: HKA; Subkey: "{#PasteInside}"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Paste with gannet"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "{#PasteInside}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
+Root: HKA; Subkey: "{#PasteInside}\command"; ValueType: string; ValueData: """{app}\gannet-gui.exe"" --paste ""%V"""; Tasks: contextmenu
+Root: HKA; Subkey: "{#PasteInside}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
+Root: HKA; Subkey: "{#PasteDrive}"; ValueType: string; ValueName: "MUIVerb"; ValueData: "Paste with gannet"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKA; Subkey: "{#PasteDrive}"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\gannet-gui.exe"""; Tasks: contextmenu
+Root: HKA; Subkey: "{#PasteDrive}\command"; ValueType: string; ValueData: """{app}\gannet-gui.exe"" --paste ""%V"""; Tasks: contextmenu
+Root: HKA; Subkey: "{#PasteDrive}"; ValueType: none; Flags: deletekey dontcreatekey; Tasks: not contextmenu
+Root: HKCU; Subkey: "{#RunKey}"; ValueType: none; ValueName: "{#PasteKeyName}"; Flags: uninsdeletevalue dontcreatekey
 
 [Run]
+Filename: "{app}\gannet-gui.exe"; Parameters: "--paste-key"; Flags: nowait runasoriginaluser; Check: PasteKeyOn
 Filename: "{app}\gannet-gui.exe"; Parameters: "--start-agent"; Flags: runhidden nowait; Tasks: agentlogon
 Filename: "{app}\gannet-gui.exe"; Description: "Open gannet"; Flags: nowait postinstall skipifsilent
 
@@ -166,6 +193,38 @@ begin
     Log('Cannot run gannet stop-agent: ' + SysErrorMessage(Code))
   else
     Log(Format('gannet stop-agent ended with exit code %d', [Code]));
+end;
+
+// Whether Ctrl+Shift+V is on in gannet's settings.
+function PasteKeyOn: Boolean;
+begin
+  Result := RegValueExists(HKEY_CURRENT_USER, '{#RunKey}', '{#PasteKeyName}');
+end;
+
+// End what runs of gannet-gui.exe without a window that shows: what waits for
+// Ctrl+Shift+V, and the icons of pasted copies (the agent makes those, and
+// goes on with them later). The classes are CLASS in
+// crates/gannet-sys/src/paste_key.rs and tray.rs.
+procedure StopPasting;
+var
+  I: Integer;
+  Window: HWND;
+  Name: String;
+begin
+  for I := 1 to 50 do
+  begin
+    Name := 'gannet.paste-key';
+    Window := FindWindowByClassName(Name);
+    if Window = 0 then
+    begin
+      Name := 'gannet.paste';
+      Window := FindWindowByClassName(Name);
+    end;
+    if Window = 0 then Exit;
+    PostMessage(Window, 16 { WM_CLOSE }, 0, 0);
+    Sleep(100);
+  end;
+  Log('Still there: ' + Name);
 end;
 
 function Given(Param: String): Boolean;
@@ -298,6 +357,7 @@ begin
     end;
   end;
   StopInstalledAgent(Gannet);
+  StopPasting;
   GoesAhead := True;
 end;
 
@@ -339,7 +399,10 @@ end;
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 begin
   if CurUninstallStep = usUninstall then
+  begin
     StopInstalledAgent(ExpandConstant('{app}\gannet.exe'));
+    StopPasting;
+  end;
   if CurUninstallStep = usPostUninstall then
     RemoveFromPath(ExpandConstant('{app}'));
 end;

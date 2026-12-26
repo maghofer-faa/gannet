@@ -3448,7 +3448,8 @@ async fn clear_all_empties_the_list(cx: &mut TestAppContext) {
 async fn rows_are_selected_decided_and_started(cx: &mut TestAppContext) {
     use gannet_api::v1::ConflictPolicy;
     let (handle, view, agent) = open(cx, "cards", RecentPeers::default()).await;
-    pump(cx, &view, |v| v.has_jobs());
+    // Jobs and offers arrive one after the other.
+    pump(cx, &view, |v| v.row_ids().len() == 5);
     // What waits for a decision (the offer, then job 5's conflicts) comes
     // before what is under way: what is copied from this PC and the running
     // job, then what it sent and nobody has taken yet.

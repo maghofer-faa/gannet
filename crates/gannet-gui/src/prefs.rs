@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use gannet_update::Version;
 use gpui_kit::{App, Bounds, Global, Pixels, point, px, size};
 
+use crate::shortcut::Shortcut;
+
 /// The window's size when nothing is remembered.
 pub const DEFAULT_SIZE: (f32, f32) = (1100., 700.);
 /// The smallest window at which every sheet still shows its main action.
@@ -77,6 +79,8 @@ pub struct Prefs {
     pub browse_to: Option<String>,
     /// The folder a checksum list was last picked in.
     pub browse_lists: Option<String>,
+    /// The keys that paste with gannet, if they were changed.
+    pub paste_keys: Option<Shortcut>,
     /// Firewalls not to mention again ([`gannet_sys::firewall::Closed::key`]):
     /// opened, as far as can be known, or left to the user.
     pub firewall_done: Vec<String>,
@@ -142,6 +146,7 @@ impl Prefs {
                 "browse_from" => prefs.browse_from = Some(value.to_owned()),
                 "browse_to" => prefs.browse_to = Some(value.to_owned()),
                 "browse_lists" => prefs.browse_lists = Some(value.to_owned()),
+                "paste_keys" => prefs.paste_keys = Shortcut::parse(value),
                 "firewall_done" => {
                     prefs.firewall_done = value.split_whitespace().map(str::to_owned).collect();
                 }
@@ -196,6 +201,9 @@ impl Prefs {
         }
         if let Some(version) = self.update_begun {
             text += &format!("update_begun = {version}\n");
+        }
+        if let Some(keys) = &self.paste_keys {
+            text += &format!("paste_keys = {keys}\n");
         }
         if !self.firewall_done.is_empty() {
             text += &format!("firewall_done = {}\n", self.firewall_done.join(" "));
@@ -305,6 +313,7 @@ mod tests {
             browse_from: Some("/mnt/scans = new".into()),
             browse_to: Some(r"\\nas\archive".into()),
             browse_lists: Some(r"D:\lists".into()),
+            paste_keys: Shortcut::parse("Ctrl+Alt+F8"),
             firewall_done: vec!["ufw:7700".into(), "firewalld:7700:home".into()],
         };
         assert_eq!(Prefs::parse(&prefs.text()), prefs);

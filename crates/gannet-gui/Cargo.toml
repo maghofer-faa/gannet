@@ -30,8 +30,8 @@ raw-window-handle = "0.6"
 gannet-sys.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-# "Copy with gannet…" in Explorer's context menu.
-gannet-sys = { workspace = true, features = ["context-menu"] }
+# "Copy with gannet…" in Explorer's context menu, and "Paste with gannet".
+gannet-sys = { workspace = true, features = ["context-menu", "paste"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [build-dependencies]
