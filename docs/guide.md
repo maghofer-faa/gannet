@@ -248,7 +248,8 @@ from one PC. A device lists about 50,000 files of a folder (5000 with gannet 0.5
 older); one with more is copied whole.
 
 On Windows, the installer adds **Copy with gannet…** to the context menu of files
-and folders (a box in Setup, ticked at first). It opens gannet with a new transfer that
+and folders (a box in Setup, ticked at first; **Settings** turns the entry on and off,
+and an update leaves it that way). It opens gannet with a new transfer that
 holds everything selected, or adds one to the window that is already open; only the
 target is left to choose. In Explorer on Windows 11 it is under **Show more
 options** (Shift+right-click goes there directly). File managers that show the
@@ -266,7 +267,8 @@ Ctrl+V stays as it is; you choose each time which of the two copies.
   they do what they always did. In a place that is no folder, such as This PC, gannet
   opens with a new transfer and asks for the target.
 - **Paste with gannet** in the context menu of a folder, a drive, or the empty space in
-  one. The installer adds it together with **Copy with gannet…**.
+  one. The installer adds it together with **Copy with gannet…**, and **Settings** turns
+  it on and off by itself.
 - `gannet-gui --paste FOLDER`, for a file manager's own commands. In Arke, add a command
   in Settings › Context menu with
   `"%LOCALAPPDATA%\Programs\gannet\gannet-gui.exe" --paste {dir}`.

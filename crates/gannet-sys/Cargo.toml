@@ -56,8 +56,8 @@ windows-sys = { version = "0.61", features = [
 [features]
 # IoBuf/IoBufMut impls so AlignedBuf can be used with compio.
 compio = ["dep:compio-buf"]
-# The program behind an entry in Explorer's context menu (the window's).
-context-menu = ["dep:windows", "dep:windows-core"]
+# Entries in Explorer's context menu and the program behind them (the window's).
+context-menu = ["dep:windows", "dep:windows-core", "windows/Win32_System_Registry"]
 # Pasting copied files with gannet (the window's): the clipboard, the shortcut
 # and the icon beside the clock.
 paste = [
